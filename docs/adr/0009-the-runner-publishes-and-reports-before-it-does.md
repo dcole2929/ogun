@@ -149,10 +149,25 @@ about the container applied one level out, and has no condition yet.
 - **The policies are read from the blob at the pinned base**, like `tests.command` already
   is. The workspace is a tree the modifier can write, and a cap a patch can raise is not a
   cap. An unreadable config refuses rather than falling back to the defaults.
-- **Branch names are built, never passed through.** `ogun/<worker>/<run>`, out of an
-  allowlist, re-checked against a shape before use. Nothing here goes near a shell, so the
-  quoting attack is already dead; argument injection is not — a ref beginning with `-` is
-  an option to git, and `--upload-pack=<command>` on a push is arbitrary code.
+- **Branch names are built, never passed through.** `ogun/<ticket>-<what>-<run>`, out of
+  an allowlist, re-checked against a shape before use. Nothing here goes near a shell, so
+  the quoting attack is already dead; argument injection is not — a ref beginning with `-`
+  is an option to git, and `--upload-pack=<command>` on a push is arbitrary code.
+
+  [amended] The superseded shape is `ogun/<worker>/<run>`, which named the modifier (on
+  the pull request already) and a run id (in the database), and so said nothing to
+  somebody reading a list of branches. It is the ticket and the first commit's subject
+  now.
+
+  **That makes the agent's own words part of a branch name**, which is why this bullet
+  matters more than it did. A commit subject is written by the party every other guard
+  here exists to not trust, so it goes through the same allowlist the worker name always
+  did, and a test commits `--upload-pack=touch <canary>` as a *subject* and asserts the
+  canary is absent after a real push.
+
+  The run id stays, shortened and at the end. `publish` pushes without `--force`, so two
+  runs against one ticket — a manual trigger beside a source emission — would otherwise
+  mint one name twice and the second would be refused for a reason that reads like a bug.
 - **The same git hardening as extraction.** `git am` runs hooks and refreshes the index,
   and a worktree shares `.git/config` and `core.hooksPath` with the repository it came
   from. `GIT_ENV`'s blanking of the host's global config is deliberately *not* applied to

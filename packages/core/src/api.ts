@@ -129,6 +129,17 @@ export const claimedJobSchema = z.object({
    */
   bootstrap: z.enum(BOOTSTRAP_KINDS).optional(),
   /**
+   * What this run answers to, as a person writes it: `HEI-35`, or `owner/repo#42`.
+   *
+   * For the branch name, and nothing else. Absent on a scheduled run and on a manual
+   * trigger, because neither came from a ticket — and a branch for one of those falls
+   * back to naming the worker, which is what every branch did before.
+   *
+   * The ledger's `externalKey`, not its `externalId`: the id is a Linear UUID, and a
+   * branch named after a UUID is the problem this field exists to fix.
+   */
+  ticket: z.string().optional(),
+  /**
    * The pull request this job is a revision of (§4.13, ADR-0009).
    *
    * Absent on every ordinary job, which is the safe direction and what a runner older

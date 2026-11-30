@@ -214,7 +214,14 @@ export type PublishRemote = {
 const MAX_COMPONENT = 40
 
 /** The only branch names this module is allowed to emit, checked after they are built. */
-const BRANCH_SHAPE = /^ogun\/[a-z0-9][a-z0-9._-]*\/[a-z0-9]{4,}$/
+/**
+ * `ogun/<what>-<run>`, where `<what>` may itself contain `-` and `.`.
+ *
+ * One path separator, not two. The old shape was `ogun/<worker>/<run>`, which put the
+ * worker's name in a directory component nobody was reading — `ogun/implement/` told you
+ * which of two modifiers made the branch, and that is on the pull request.
+ */
+const BRANCH_SHAPE = /^ogun\/[a-z0-9][a-z0-9._-]*-[a-z0-9]{6,}$/
 
 /** A base commit is a hex object name and nothing else — it is also handed to git. */
 const SHA_SHAPE = /^[0-9a-f]{7,40}$/
@@ -246,12 +253,52 @@ function slug(raw: string): string {
  * person can tell what opened it, and the run id so two nights of the same worker never
  * collide. Nothing is derived from the diff or from anything the agent wrote.
  */
-export function branchFor(input: { workerName: string; runId: string }): string {
-  // `modifier` rather than a throw: a worker whose entire name is punctuation is a silly
-  // config, not a reason to strand a patch that already passed every gate.
-  const worker = slug(input.workerName) || 'modifier'
-  const run = input.runId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)
-  const branch = `${BRANCH_PREFIX}${worker}/${run}`
+export function branchFor(input: {
+  workerName: string
+  runId: string
+  /** `HEI-35`. Absent on a scheduled run, which answers to no ticket. */
+  ticket?: string
+  /** The commits' subjects, newest last. The first is what the branch is named after. */
+  subjects?: string[]
+}): string {
+  /**
+   * What the branch is *about*, in the order somebody would want to read it: the ticket
+   * first, because that is the thing being searched for, then a few words of what was
+   * done.
+   *
+   * `ogun/implement/cdba0f87811b` said two things and neither was useful — which modifier
+   * ran, which is on the pull request, and a run id, which is in the database. A branch
+   * name is read in a list of branches, in a pull request title, and in `git log --all`,
+   * and in all three the question is "what is this".
+   *
+   * The subject is the agent's own first commit message, already sanitised by `slug` for
+   * git's ref rules. It is the best short description of the work that exists at this
+   * point and it costs nothing to use — `publishPatch` has already read the log.
+   *
+   * Falls back to the worker's name, which is what every branch used to be named after,
+   * for a run with no ticket and no readable subject. `modifier` rather than a throw if
+   * even that sanitises to nothing: a worker whose entire name is punctuation is a silly
+   * config, not a reason to strand a patch that already passed every gate.
+   */
+  const about =
+    [input.ticket, input.subjects?.[0]]
+      .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+      .map((part) => slug(part))
+      .filter(Boolean)
+      .join('-')
+      .slice(0, MAX_COMPONENT) || slug(input.workerName) || 'modifier'
+
+  /**
+   * And the run, still — shortened, and at the end where it reads as a disambiguator
+   * rather than as the name.
+   *
+   * Not decoration. `publish` pushes without `--force`, so a branch that already exists
+   * fails the publish; two runs against one ticket — a manual trigger beside a source
+   * emission, or a ticket re-emitted after an edit — would otherwise collide and the
+   * second would be refused for a reason that reads like a bug.
+   */
+  const run = input.runId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)
+  const branch = `${BRANCH_PREFIX}${about}-${run}`
   if (!BRANCH_SHAPE.test(branch)) {
     // Reached only if the sanitizer above stops doing its job, which is the case worth
     // failing loudly on — a branch name that got here unsanitised is an argument to git.
@@ -269,6 +316,8 @@ export async function publishPatch(input: {
   workerName: string
   /** What the pull request targets, and what must never be pushed to. */
   defaultBranch: string
+  /** `HEI-35` — what the branch is named after. Absent on a run with no ticket. */
+  ticket?: string
   /**
    * The pull request this run revises, when it revises one (§4.13).
    *
@@ -316,14 +365,6 @@ export async function publishPatch(input: {
   // Narrowed by `refuseBefore`, which returns a reason when it is absent.
   const policies = input.policies!
 
-  /**
-   * A revision pushes to the branch the pull request already has; everything else mints
-   * one. `branchFor` is not consulted in the revision case, because a new name is exactly
-   * what must not happen — a fresh branch is a fresh pull request, which is the bug.
-   */
-  const branch = input.changeRequest
-    ? input.changeRequest.branch
-    : branchFor({ workerName: input.workerName, runId: input.runId })
 
   /**
    * The prefix already makes this impossible, and it is checked anyway. **Kept
@@ -352,11 +393,24 @@ export async function publishPatch(input: {
    * `ogun project sync` says it out loud (`inertPolicies`) — a flag that silently does
    * nothing being the exact failure this file's neighbours were fixed for.
    */
-  if (!policies.directPush && branch === input.defaultBranch) {
+  /**
+   * Asked of the *prefix* rather than of a finished branch name, because the name is now
+   * minted further down — it is built from the commits, which do not exist until the
+   * patch has been applied into a worktree.
+   *
+   * The same question either way, and the paragraph above says so: the only way a minted
+   * branch could be this project's default branch is a project whose default branch is
+   * itself under `ogun/`. Asking it here keeps the refusal where it was, before any work.
+   */
+  const target = input.changeRequest?.branch
+  if (
+    !policies.directPush &&
+    (target === undefined ? input.defaultBranch.startsWith(BRANCH_PREFIX) : target === input.defaultBranch)
+  ) {
     return {
       refused:
-        `refusing to publish onto "${branch}", which is this project's default branch, ` +
-        'because policies.directPush is false',
+        `refusing to publish onto "${input.defaultBranch}", which is this project's ` +
+        'default branch, because policies.directPush is false',
     }
   }
 
@@ -459,6 +513,21 @@ export async function publishPatch(input: {
     const subjects = (await gitIn(worktree, ['log', '--reverse', '--format=%s', range])).stdout
       .split('\n')
       .filter(Boolean)
+
+    /**
+     * Named here, after the commits exist, because the name is made out of them.
+     *
+     * A revision keeps the branch the pull request already has: a fresh name would be a
+     * fresh pull request, which is the bug revisions exist to fix.
+     */
+    const branch =
+      input.changeRequest?.branch ??
+      branchFor({
+        workerName: input.workerName,
+        runId: input.runId,
+        ...(input.ticket ? { ticket: input.ticket } : {}),
+        subjects,
+      })
 
     /**
      * A revision moves the branch and says so; it does not open anything.

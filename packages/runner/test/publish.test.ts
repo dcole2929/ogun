@@ -381,18 +381,72 @@ test('a branch name cannot be made into an argument, a path, or an illegal ref',
     '🙂',
     '',
   ]
-  for (const workerName of hostile) {
-    const branch = branchFor({ workerName, runId: '9f3c2a10-4b5e-4c1d-8a77-000000000001' })
-    assert.match(branch, /^ogun\/[a-z0-9][a-z0-9._-]*\/[a-z0-9]{4,}$/, `${workerName} -> ${branch}`)
+  const run = '9f3c2a10-4b5e-4c1d-8a77-000000000001'
+  const safe = (branch: string, from: string) => {
+    assert.match(branch, /^ogun\/[a-z0-9][a-z0-9._-]*-[a-z0-9]{6,}$/, `${from} -> ${branch}`)
     assert.ok(!branch.includes('..'), branch)
     assert.ok(!branch.split('/').some((part) => part.startsWith('-') || part.endsWith('.lock')))
   }
 
-  // Two runs of one worker never collide; one run always names itself the same way.
+  for (const workerName of hostile) safe(branchFor({ workerName, runId: run }), workerName)
+
+  /**
+   * The ticket and the subject are new ways into this string, and the second one is the
+   * one that matters: **a commit subject is written by the agent**, which is the party
+   * this sanitiser exists to not trust. A prompt-injected modifier writing
+   * `--upload-pack=sh` as its commit message would otherwise be handing an argument to
+   * `git push`.
+   *
+   * The ticket is less exciting and not safe either — it is whatever Linear returns as an
+   * identifier, through a poll, through a database column.
+   */
+  for (const bad of hostile) {
+    safe(branchFor({ workerName: 'fixer', runId: run, ticket: bad }), `ticket ${bad}`)
+    safe(branchFor({ workerName: 'fixer', runId: run, subjects: [bad] }), `subject ${bad}`)
+    safe(branchFor({ workerName: 'fixer', runId: run, ticket: bad, subjects: [bad] }), bad)
+  }
+
+  // Two runs never collide; one run always names itself the same way.
   const a = branchFor({ workerName: 'fixer', runId: 'aaaaaaaa-0000-0000-0000-000000000001' })
   const b = branchFor({ workerName: 'fixer', runId: 'bbbbbbbb-0000-0000-0000-000000000002' })
   assert.notEqual(a, b)
   assert.equal(a, branchFor({ workerName: 'fixer', runId: 'aaaaaaaa-0000-0000-0000-000000000001' }))
+
+  // Including two runs on one ticket, which is why the run id is still in the name: a
+  // manual trigger beside a source emission would otherwise mint one branch twice, and
+  // `publish` pushes without `--force`.
+  assert.notEqual(
+    branchFor({
+      workerName: 'fixer',
+      runId: 'aaaaaaaa-0000-0000-0000-000000000001',
+      ticket: 'HEI-35',
+    }),
+    branchFor({
+      workerName: 'fixer',
+      runId: 'bbbbbbbb-0000-0000-0000-000000000002',
+      ticket: 'HEI-35',
+    }),
+  )
+})
+
+/**
+ * What a branch is called when everything is ordinary, which is the whole point of the
+ * change: `ogun/implement/cdba0f87811b` said which modifier ran and nothing else.
+ */
+test('a branch is named after its ticket and what was done', () => {
+  const branch = branchFor({
+    workerName: 'implement',
+    runId: 'cdba0f87-811b-4c1d-8a77-000000000001',
+    ticket: 'HEI-35',
+    subjects: ['Share a document by email', 'Fix the test that assumed otherwise'],
+  })
+  assert.match(branch, /^ogun\/hei-35-share-a-document-by-email-cdba0f87$/)
+
+  // No ticket — a scheduled run — falls back to the worker, which is what it always was.
+  assert.match(
+    branchFor({ workerName: 'nightly-review', runId: 'cdba0f87-811b-4c1d-8a77-000000000001' }),
+    /^ogun\/nightly-review-cdba0f87$/,
+  )
 })
 
 test('git accepts every branch name the sanitizer produces', async () => {
@@ -409,11 +463,59 @@ test('git accepts every branch name the sanitizer produces', async () => {
 test('a hostile worker name publishes to an ordinary branch and runs nothing', async () => {
   const { fixture, go } = await publishing()
   const canary = join(fixture.root, 'EXECUTED')
+  // No ticket and no usable subject would be needed to reach the worker-name fallback;
+  // what this asserts is that the name cannot execute wherever it lands.
   const published = await go({ workerName: `--upload-pack=touch ${canary}` })
 
   assert.ok(published.pr, published.refused)
   assert.equal(existsSync(canary), false, 'the worker name was executed as a git option')
-  assert.match(published.pr!.branch, /^ogun\/upload-pack-touch-/)
+  assert.match(published.pr!.branch, /^ogun\/[a-z0-9][a-z0-9._-]*-[a-z0-9]{6,}$/)
+  assert.ok((await remoteBranches(fixture.origin)).includes(published.pr!.branch))
+})
+
+/**
+ * And the input that actually reaches a branch name now: **the agent's own commit
+ * subject**.
+ *
+ * Naming a branch after the work means naming it after a string the agent wrote, and the
+ * agent is the party every other guard in this file exists to not trust. A modifier that
+ * has been prompt-injected into committing `--upload-pack=touch /tmp/pwned` would, with
+ * no sanitiser, be handing an argument to `git push`.
+ *
+ * Driven end to end rather than through `branchFor`, because the unit test proves the
+ * string is safe and this proves the safe string is the one that reaches git.
+ */
+test('a hostile commit subject cannot become a git argument', async () => {
+  const fixture = await factory()
+  const canary = join(fixture.root, 'EXECUTED')
+  await modify(fixture.workspace.path, 'export const answer = 42\n', `--upload-pack=touch ${canary}`)
+  const extracted = await extractPatch({
+    workspace: fixture.workspace.path,
+    baseSha: fixture.baseSha,
+    destDir: join(fixture.root, 'patches'),
+  })
+  assert.ok(extracted.patch, 'the fixture produced no patch')
+  const { remote } = fakeRemote()
+
+  const published = await publishPatch({
+    repo: fixture.repo,
+    scratch: fixture.scratch,
+    runId: '9f3c2a10-4b5e-4c1d-8a77-000000000001',
+    workerName: 'fixer',
+    defaultBranch: 'main',
+    ticket: 'HEI-35',
+    baseSha: fixture.baseSha,
+    patchRef: extracted.patch.ref,
+    outcome: 'dispatched',
+    tests: { run: true, passed: true },
+    policies: POLICIES(),
+    remote,
+  })
+
+  assert.ok(published.pr, published.refused)
+  assert.equal(existsSync(canary), false, 'the commit subject was executed as a git option')
+  assert.match(published.pr!.branch, /^ogun\/hei-35-upload-pack-touch-/)
+  assert.ok(!published.pr!.branch.includes(' '), published.pr!.branch)
   assert.ok((await remoteBranches(fixture.origin)).includes(published.pr!.branch))
 })
 

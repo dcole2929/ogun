@@ -246,7 +246,11 @@ jobsRoutes.post('/claim', async (c) => {
      * before revisions existed.
      */
     const [emission] = await db
-      .select({ changeRequest: sourceEmissions.changeRequest })
+      .select({
+        changeRequest: sourceEmissions.changeRequest,
+        // `HEI-35`, or `owner/repo#42` for a change request. What a branch is named after.
+        externalKey: sourceEmissions.externalKey,
+      })
       .from(sourceEmissions)
       .where(eq(sourceEmissions.cycleRunId, found.job.cycleRunId))
       .limit(1)
@@ -285,6 +289,8 @@ jobsRoutes.post('/claim', async (c) => {
         // different shape is refused at the claim rather than reaching a runner that
         // would push somewhere on the strength of it.
         ...(emission?.changeRequest ? { changeRequest: emission.changeRequest } : {}),
+        // Absent on a scheduled or manually triggered run, which answers to no ticket.
+        ...(emission?.externalKey ? { ticket: emission.externalKey } : {}),
         timeoutMs: Number(config.timeoutMs ?? 30 * 60_000),
         skillRef: found.worker.skillRef,
         verify: config.verify,

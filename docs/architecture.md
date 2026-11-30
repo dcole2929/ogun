@@ -1113,7 +1113,8 @@ explicit before somebody tidies it up.
 | `failureBreakerThreshold` | `projects.policies` | foreman, at finalize | ditto |
 
 `directPush: true` has no implementation and is accepted anyway. Every branch the
-publisher builds is `ogun/<worker>/<run>` and every publication is a draft pull request,
+publisher builds is `ogun/<ticket>-<what>-<run>` and every publication is a draft pull
+request,
 so a project setting the flag gets exactly the behaviour of one that never heard of it —
 `publishPatch` keeps the check for the one case the prefix does not cover, a default
 branch that is itself under `ogun/`. `ogun project sync` says so out loud rather than
