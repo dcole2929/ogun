@@ -520,12 +520,37 @@ export type SourceState =
  * a poll that could not look, a poll that looked and matched nothing, and a poll loop that
  * was never started.
  */
-export type SourceConditions = {
+/**
+ * What a source admits, which is a different set of questions per kind.
+ *
+ * A union rather than one widened shape, and the page that crashed is the argument. The
+ * flat version said `status: string[]` and a `github` source has no statuses — so
+ * `conditions.status.join(' ')` was a type that typechecked and a value that was
+ * `undefined`, and the Sources page threw inside a `filter` before it rendered anything.
+ *
+ * Discriminated on `kind`, which is carried on the row beside this, so a reader has to
+ * say which shape it is holding before it can read a field that only one of them has.
+ */
+export type LinearConditions = {
   team: string[]
   status: string[]
   label: { all_of: string[]; any_of: string[]; none_of: string[] }
   notBlocked: boolean
 }
+
+export type GithubConditions = {
+  repos: string[]
+  /** One label, not the three-way set a linear source filters on. */
+  label: string
+  branchPrefix: string
+  includeDrafts: boolean
+}
+
+export type SourceConditions = LinearConditions | GithubConditions
+
+/** Which shape a set of conditions is, without trusting a field to be present. */
+export const isGithubConditions = (c: SourceConditions): c is GithubConditions =>
+  'repos' in c
 
 /**
  * What the workspace calls its own teams, statuses and labels.

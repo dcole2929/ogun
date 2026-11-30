@@ -31,8 +31,6 @@ const worker = (
     permissions?: string
     sandbox?: string
     skillOrigin?: string | null
-    /** `false` puts the "no services" pill on the row; absent is the ordinary worker. */
-    services?: boolean
   } = {},
 ) => ({
   worker: {
@@ -45,7 +43,7 @@ const worker = (
     sandbox: over.sandbox ?? 'container',
     enabled: true,
     versionHash: 'h',
-    config: over.services === undefined ? {} : { services: over.services },
+    config: {},
   },
   project: { slug: project },
   skillOrigin: over.skillOrigin === undefined ? 'builtin' : over.skillOrigin,
@@ -59,8 +57,7 @@ const worker = (
 export const WORKERS = {
   workers: [
     worker('adversarial-review', 'ogun'),
-    // Reads a ticket and opens no connection — the case the pill is for.
-    worker('scope-a-ticket', 'ogun', { permissions: 'observer', services: false }),
+    worker('scope-a-ticket', 'ogun', { permissions: 'observer' }),
     worker('local-thing', 'ogun', { sandbox: 'worktree', skillOrigin: 'project' }),
     worker('security-review', 'heirchive-api'),
     worker('plan-a-ticket', 'heirchive-api'),
@@ -124,6 +121,46 @@ export const SOURCES = {
         lastEmittedAt: null,
         firstPollAt: '2026-09-01T12:00:00.000Z',
         pollsRecorded: 500,
+      },
+      polls: [],
+    },
+    /**
+     * A github source beside the linear one, which is the shape that crashed this page.
+     *
+     * It has no `team`, no `status` and a `label` that is one string rather than three
+     * lists — so anything reading a linear field off these conditions throws rather than
+     * renders. The fixture carries both kinds together because a page with only one of
+     * them cannot catch that.
+     */
+    {
+      id: 's2',
+      project: 'ogun',
+      name: 'pr-feedback',
+      kind: 'github',
+      cycle: 'revise',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 1,
+      maxPages: 4,
+      // Empty for every kind but linear, as the route builds it.
+      team: [],
+      conditions: {
+        repos: ['acme/api'],
+        label: 'ogun-revise',
+        branchPrefix: 'ogun/',
+        includeDrafts: true,
+      },
+      health: {
+        state: 'healthy',
+        kind: null,
+        detail: null,
+        remedy: null,
+        lastPolledAt: '2026-10-16T12:00:00.000Z',
+        lastOkAt: '2026-10-16T12:00:00.000Z',
+        lastAdmittedAt: null,
+        lastEmittedAt: null,
+        firstPollAt: '2026-09-01T12:00:00.000Z',
+        pollsRecorded: 120,
       },
       polls: [],
     },

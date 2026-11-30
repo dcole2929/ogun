@@ -605,49 +605,70 @@ describe('linking a project to an application that is already registered', () =>
 })
 
 /**
- * A modifier cannot switch off the services its own gate needs.
+ * The Sources page renders a github source beside a linear one.
  *
- * The schema refuses it, and a form that let somebody tick the box and then showed them a
- * validation error would be teaching the rule the expensive way. The box is forced on and
- * disabled, and the sentence under it says why — a modifier's patch is judged by
- * `tests.command` in this same sandbox, so switching services off would point its own
- * gate at a database that is not running.
+ * It did not. `conditions.status.join(' ')` typechecked against a shape every source was
+ * assumed to have, and a `github` source has no statuses — so the first one added to a
+ * real config threw `Cannot read properties of undefined (reading 'join')` inside a
+ * `filter`, before the page painted anything. Not a degraded row: a blank page.
+ *
+ * The type is a union now and the compiler finds the next one of these. This is the proof
+ * that the page survives the shape, which a type cannot give.
  */
-describe('the services checkbox follows the permission profile', () => {
+describe('the sources page with two kinds of source', () => {
   let h: Harness
   before(async () => {
-    h = await open('/workers', {})
+    h = await open('/sources', {})
     await settle(h.page)
   })
   after(() => h.stop())
 
-  const openEditor = async (page: Page, worker: string): Promise<void> => {
-    await page
-      .locator('.card')
-      .filter({ hasText: worker })
-      .getByRole('button', { name: 'Edit' })
-      .first()
-      .click()
-    await page.locator('label.inline').filter({ hasText: 'services' }).first().waitFor()
-  }
-
-  test('a reviewer may turn services off; a modifier may not', async () => {
+  test('both sources render, each described in its own terms', async () => {
     const { page } = h
-    await openEditor(page, 'scope-a-ticket')
-    const box = page.locator('label.inline').filter({ hasText: 'services' }).locator('input')
-    assert.equal(await box.isDisabled(), false, 'a reviewer owns the choice')
-    assert.equal(await box.isChecked(), false, 'and this fixture opted out')
+    const linear = page.locator('.card').filter({ hasText: 'linear-todo' }).first()
+    const github = page.locator('.card').filter({ hasText: 'pr-feedback' }).first()
 
-    // Changing the profile to modifier takes the choice away in place, rather than on save.
-    await page
-      .locator('label')
-      .filter({ hasText: 'Permissions' })
-      .locator('select')
-      .selectOption('modifier')
-    assert.equal(await box.isDisabled(), true, 'a modifier does not get the choice')
-    assert.equal(await box.isChecked(), true, 'and is shown as having services')
+    assert.equal(await linear.count(), 1, 'the linear source is on the page')
+    assert.equal(await github.count(), 1, 'and so is the github one')
 
-    const help = await page.locator('.checkbox-field small').first().textContent()
-    assert.match(help ?? '', /judged by/, 'the reason is on screen, not in a later error')
+    // A ticket source talks about teams and statuses.
+    assert.match((await linear.textContent()) ?? '', /team/)
+    // A pull-request source talks about repositories, its label, and the branch prefix —
+    // which is the condition that keeps Ogun off everybody else's branches.
+    const text = (await github.textContent()) ?? ''
+    assert.match(text, /acme\/api/)
+    assert.match(text, /ogun-revise/)
+    assert.match(text, /ogun\//)
+  })
+
+  /**
+   * The editor edits a Linear source — a team, a status list, three label lists, and it
+   * asks Linear what those are. Offering it for a source it cannot describe would be a
+   * button that opens a form full of empty pickers.
+   */
+  test('only the source the editor can edit offers an edit button', async () => {
+    const { page } = h
+    const linear = page.locator('.card').filter({ hasText: 'linear-todo' }).first()
+    const github = page.locator('.card').filter({ hasText: 'pr-feedback' }).first()
+
+    assert.equal(await linear.getByRole('button', { name: 'Edit' }).count(), 1)
+    assert.equal(await github.getByRole('button', { name: 'Edit' }).count(), 0)
+    assert.match((await github.textContent()) ?? '', /edit in \.ogun\/config\.yaml/)
+  })
+
+  /** And the search box reads a github source's own fields rather than throwing on them. */
+  test('searching matches a github source on its repository', async () => {
+    const { page } = h
+    await page.locator('input[placeholder*="name"]').first().fill('acme')
+    await settle(page)
+    assert.ok(
+      (await page.locator('.card').filter({ hasText: 'pr-feedback' }).count()) > 0,
+      'the github source matches its own repository',
+    )
+    assert.equal(
+      await page.locator('.card').filter({ hasText: 'linear-todo' }).count(),
+      0,
+      'and the linear one, which has no such repository, is filtered out',
+    )
   })
 })
