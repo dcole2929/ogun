@@ -124,6 +124,46 @@ export const SOURCES = {
       },
       polls: [],
     },
+    /**
+     * A github source beside the linear one, which is the shape that crashed this page.
+     *
+     * It has no `team`, no `status` and a `label` that is one string rather than three
+     * lists — so anything reading a linear field off these conditions throws rather than
+     * renders. The fixture carries both kinds together because a page with only one of
+     * them cannot catch that.
+     */
+    {
+      id: 's2',
+      project: 'ogun',
+      name: 'pr-feedback',
+      kind: 'github',
+      cycle: 'revise',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 1,
+      maxPages: 4,
+      // Empty for every kind but linear, as the route builds it.
+      team: [],
+      conditions: {
+        repos: ['acme/api'],
+        label: 'ogun-revise',
+        branchPrefix: 'ogun/',
+        includeDrafts: true,
+      },
+      health: {
+        state: 'healthy',
+        kind: null,
+        detail: null,
+        remedy: null,
+        lastPolledAt: '2026-10-16T12:00:00.000Z',
+        lastOkAt: '2026-10-16T12:00:00.000Z',
+        lastAdmittedAt: null,
+        lastEmittedAt: null,
+        firstPollAt: '2026-09-01T12:00:00.000Z',
+        pollsRecorded: 120,
+      },
+      polls: [],
+    },
   ],
   emissions: [],
   ticket: null,

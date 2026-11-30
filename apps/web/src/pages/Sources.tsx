@@ -5,6 +5,7 @@ import {
   api,
   type CycleOption,
   type LinearOptions,
+  isGithubConditions,
   type SourceConditions,
   type SourceReport,
 } from '../api.ts'
@@ -32,6 +33,25 @@ import { useProjectScope } from '../scope.tsx'
  * two have to agree, and a second rendering of the same rule is how they stop agreeing.
  */
 export function ConditionSummary({ conditions }: { conditions: SourceConditions }) {
+  /**
+   * A github source admits a pull request, not a ticket, so it has a different sentence
+   * and not a sparser version of the same one. Repositories rather than a team, one label
+   * rather than three lists, and a branch prefix — which is the condition worth putting
+   * on screen, because it is the one that keeps Ogun off everybody else's branches.
+   */
+  if (isGithubConditions(conditions)) {
+    return (
+      <span className="muted">
+        repo <strong>{conditions.repos.join(', ')}</strong>
+        {' · label '}
+        <strong>{conditions.label}</strong>
+        {' · branches under '}
+        <strong>{conditions.branchPrefix}</strong>
+        {!conditions.includeDrafts && <> · not drafts</>}
+      </span>
+    )
+  }
+
   const { label } = conditions
   return (
     <span className="muted">
@@ -44,6 +64,28 @@ export function ConditionSummary({ conditions }: { conditions: SourceConditions 
       {conditions.notBlocked && <> · not blocked</>}
     </span>
   )
+}
+
+/**
+ * Everything in a source's conditions that is worth matching a search box against, as one
+ * string.
+ *
+ * Per kind, because the fields differ — and because the flat version of this is what
+ * crashed the page: `conditions.status.join(' ')` typechecked against a shape every
+ * source was assumed to have, and threw inside `filter` on the first github source.
+ */
+const searchableConditions = (conditions: SourceConditions | null): string => {
+  if (!conditions) return ''
+  if (isGithubConditions(conditions)) {
+    return [...conditions.repos, conditions.label, conditions.branchPrefix].join(' ')
+  }
+  return [
+    ...conditions.team,
+    ...conditions.status,
+    ...conditions.label.all_of,
+    ...conditions.label.any_of,
+    ...conditions.label.none_of,
+  ].join(' ')
 }
 
 export function SourcesPage() {
@@ -59,7 +101,7 @@ export function SourcesPage() {
       subtitle="What turns a ticket into work: a team, a filter, and how often to look. Defined in .ogun/config.yaml."
     >
       <Filters>
-        <Search value={query} onChange={setQuery} placeholder="name, team, cycle, label…" />
+        <Search value={query} onChange={setQuery} placeholder="name, cycle, repo, team, label…" />
         <Choice
           label="State"
           value={state}
@@ -112,18 +154,8 @@ function ProjectSources({
   const all = data?.sources ?? []
   const sources = all.filter(
     (s) =>
-      matches(
-        query,
-        s.name,
-        s.cycle,
-        s.team.join(' '),
-        s.conditions?.status.join(' '),
-        [
-          ...(s.conditions?.label.all_of ?? []),
-          ...(s.conditions?.label.any_of ?? []),
-          ...(s.conditions?.label.none_of ?? []),
-        ].join(' '),
-      ) && (state === 'all' || (state === 'enabled') === s.enabled),
+      matches(query, s.name, s.cycle, s.kind, searchableConditions(s.conditions)) &&
+      (state === 'all' || (state === 'enabled') === s.enabled),
   )
 
   if (isLoading) return <Empty>loading…</Empty>
@@ -211,7 +243,20 @@ function SourceCard({ source, onEdit }: { source: SourceReport; onEdit: () => vo
             </p>
           )}
         </div>
-        <button onClick={onEdit}>Edit</button>
+        {/*
+          The editor edits a Linear source: a team, a status list, three label lists, and
+          it asks Linear what those are. A github source has repositories and one label
+          and none of that applies, so the button is absent rather than present and
+          broken. `.ogun/config.yaml` is where that source is defined either way — the
+          editor is a convenience for the kind that has one.
+        */}
+        {source.conditions && !isGithubConditions(source.conditions) ? (
+          <button onClick={onEdit}>Edit</button>
+        ) : (
+          <span className="muted" style={{ fontSize: 12 }}>
+            edit in <span className="mono">.ogun/config.yaml</span>
+          </span>
+        )}
       </div>
     </div>
   )
@@ -387,7 +432,15 @@ function SourceForm({
   onDone: () => void
 }) {
   const qc = useQueryClient()
-  const c = source.conditions
+  /**
+   * Narrowed to the shape this form edits. A github source never reaches here — the card
+   * offers no Edit button for one — and narrowing rather than asserting means that if it
+   * ever does, the fields come up empty instead of throwing on a `.join` that is not
+   * there, which is exactly how the Sources page crashed before.
+   */
+  const c = source.conditions && !isGithubConditions(source.conditions)
+    ? source.conditions
+    : null
   const [cycle, setCycle] = useState(source.cycle)
   const [pollMinutes, setPollMinutes] = useState(String(source.pollMinutes))
   const [maxPerPoll, setMaxPerPoll] = useState(String(source.maxPerPoll))
