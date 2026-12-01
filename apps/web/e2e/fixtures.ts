@@ -288,7 +288,7 @@ export const RUNS = {
       { outcome: 'dispatched' },
       {
         changed: true,
-        branch: 'share-a-document-by-email',
+        branch: 'hei-35-share-a-document-by-email',
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
       },
     ),
@@ -471,7 +471,7 @@ export const RUN_WITH_EVENTS = {
     changes: [
       {
         id: 'ch-1',
-        branch: 'share-a-document-by-email',
+        branch: 'hei-35-share-a-document-by-email',
         filesChanged: 2,
         testsPassed: true,
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',

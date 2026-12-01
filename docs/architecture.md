@@ -1122,8 +1122,10 @@ explicit before somebody tidies it up.
 | `failureBreakerThreshold` | `projects.policies` | foreman, at finalize | ditto |
 
 `directPush: true` has no implementation and is accepted anyway. Every publication is a
-draft pull request on a branch named after the work — the first commit's subject,
-slugified, as in `share-a-document-by-email` — so a project setting the flag gets exactly
+draft pull request on a branch named after the work — the ticket key and then the first
+commit's subject, slugified, as in `hei-35-share-a-document-by-email`; a run that answers
+to no ticket is just the blurb, and one with neither falls back to the worker's name — so
+a project setting the flag gets exactly
 the behaviour of one that never heard of it. `publishPatch` keeps the check, and without a
 prefix it does more than it used to: it compares the minted name against the project's
 default branch by name, which catches the ordinary case of a commit subject that slugifies

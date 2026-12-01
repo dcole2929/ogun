@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { after, before, describe, test } from 'node:test'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, ne } from 'drizzle-orm'
 import { schema } from '@ogun/core/db'
 import {
   sealSecret,
@@ -641,6 +641,7 @@ describe('a github source admits only pull requests Ogun recorded publishing', (
   let h: Awaited<ReturnType<typeof startHarness>>
   let db: Awaited<ReturnType<typeof startHarness>>['db']
   const slug = `revise-${Date.now()}`
+  const runnerName = `revise-runner-${Date.now()}`
   let projectId = ''
   let cycleId = ''
 
@@ -662,10 +663,19 @@ describe('a github source admits only pull requests Ogun recorded publishing', (
       .values({ projectId, name: 'fixer', definition: singleWorkerCycle('fixer') })
       .returning()
     cycleId = c!.id
+    // A machine for the claim below to come from; the ticket only reaches a runner.
+    await db.insert(schema.runners).values({
+      name: runnerName,
+      labels: ['claude', 'docker'],
+      maxConcurrency: 5,
+      enrolledAt: new Date(),
+      lastSeenAt: new Date(),
+    })
   })
 
   after(async () => {
     await db.delete(schema.projects).where(eq(schema.projects.id, projectId))
+    await db.delete(schema.runners).where(eq(schema.runners.name, runnerName))
     await h.stop()
   })
 
@@ -744,6 +754,13 @@ describe('a github source admits only pull requests Ogun recorded publishing', (
       headSha: 'b'.repeat(40),
       baseSha: 'c'.repeat(40),
     })
+    /**
+     * Finished, because this helper exists to leave a `changes` row behind and not a job
+     * waiting for a machine. A queued modifier here would sit in front of the one the
+     * claim test is about — `maxConcurrentModifiers` is 1 — and the test would fail on
+     * the wrong job rather than on the field it is asserting.
+     */
+    await db.update(schema.jobs).set({ state: 'succeeded' }).where(eq(schema.jobs.id, job!.id))
   }
 
   test('a branch named like Ogun’s that Ogun never published is not admitted', async () => {
@@ -800,6 +817,52 @@ describe('a github source admits only pull requests Ogun recorded publishing', (
       (emission?.changeRequest as { branch?: string } | null)?.branch,
       'share-a-document-by-email',
     )
+
+    /**
+     * And the ledger's `externalKey` reaches the runner as `ticket`, which is what the
+     * branch is named after.
+     *
+     * Asserted through the claim rather than off the row, because the row has been
+     * correct all along — what was missing was the wire. A branch called
+     * `rename-the-helper` with no `acme/api#473` in it is a branch nobody can search for,
+     * and the ledger knowing the key is no help to a person reading `git branch -r`.
+     */
+    const [job] = await db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.cycleRunId, emission!.cycleRunId!))
+    assert.ok(job, 'the emission created no job to claim')
+    /**
+     * Everything else queued in this database gets out of the way first.
+     *
+     * The claim is bounded by the machine's own `maxConcurrentJobs`, so the older jobs
+     * that earlier describes in this file left behind would fill every slot and this
+     * would fail on a queue depth rather than on the field it is about.
+     */
+    await db
+      .update(schema.jobs)
+      .set({ state: 'succeeded' })
+      .where(and(eq(schema.jobs.state, 'queued'), ne(schema.jobs.id, job!.id)))
+    await db.update(schema.jobs).set({ state: 'queued' }).where(eq(schema.jobs.id, job!.id))
+
+    const res = await h.fetch('/api/jobs/claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      // The labels the job `requires`, which is the runtime and the sandbox it needs.
+      // Capacity for more than one, because earlier describes in this file leave their
+      // own queued jobs behind and they are older — a capacity of 1 would hand back
+      // somebody else's and say nothing about this one.
+      body: JSON.stringify({ runnerName, labels: ['claude', 'docker'], capacity: 25 }),
+    })
+    // Read once: `res.text()` as the assertion message would consume the body eagerly,
+    // and the success path needs it.
+    const body = await res.text()
+    assert.equal(res.status, 200, body)
+    const claimed = JSON.parse(body) as { jobs: Array<{ jobId: string; ticket?: string }> }
+
+    const mine = claimed.jobs.find((j) => j.jobId === job!.id)
+    assert.ok(mine, 'the queued job was not claimable')
+    assert.equal(mine.ticket, 'acme/api#473')
   })
 })
 

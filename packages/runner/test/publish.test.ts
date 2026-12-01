@@ -547,10 +547,15 @@ test('a patch that does not apply refuses, and cleans up after itself', async ()
  * an option, and `--upload-pack=<command>` on a push is arbitrary code.
  *
  * **This used to say "a branch derived from something an agent wrote is one feature
- * away".** It is here: the name is the first commit's subject, which an agent wrote. So
- * the hostile list is run through *both* inputs, and the shape it is checked against is
- * the stricter one — a single component, because the worker/run separators went with the
- * prefix.
+ * away".** It is here: the name is a ticket key and the first commit's subject. The
+ * subject is the one that matters — an agent wrote it, inside a sandbox, and a modifier
+ * prompt-injected into committing `--upload-pack=sh` would otherwise be handing an
+ * argument to `git push`. The ticket is less exciting and not safe either: it is whatever
+ * the tracker returned as an identifier, carried through a poll and a database column.
+ *
+ * So every hostile string goes through all three inputs, separately and together, and the
+ * shape they are checked against is the stricter one — a single component, because the
+ * worker/run separators went with the prefix.
  */
 test('a branch name cannot be made into an argument, a path, or an illegal ref', () => {
   const hostile = [
@@ -566,44 +571,77 @@ test('a branch name cannot be made into an argument, a path, or an illegal ref',
     '🙂',
     '',
   ]
-  for (const hostileInput of hostile) {
-    // Once as the commit subject an agent wrote, once as the worker name from config —
-    // both reach `branchFor` and neither is trusted.
-    for (const branch of [
-      branchFor({ subject: hostileInput, workerName: 'fixer' }),
-      branchFor({ workerName: hostileInput }),
-    ]) {
-      assert.match(branch, /^[a-z0-9][a-z0-9._-]*$/, `${hostileInput} -> ${branch}`)
-      assert.ok(!branch.includes('..'), branch)
-      assert.ok(!branch.includes('/'), branch)
-      assert.ok(!branch.startsWith('-') && !branch.endsWith('.lock'), branch)
-    }
+  const safe = (branch: string, from: string) => {
+    assert.match(branch, /^[a-z0-9][a-z0-9._-]*$/, `${from} -> ${branch}`)
+    assert.ok(!branch.includes('..'), branch)
+    assert.ok(!branch.includes('/'), branch)
+    assert.ok(!branch.startsWith('-') && !branch.endsWith('.lock'), branch)
+    assert.ok(branch.length <= 60, `${from} -> ${branch}`)
   }
 
-  /**
-   * The subject wins over the worker name, and a subject that sanitizes to nothing falls
-   * through to it — the two rungs `branchFor` documents, asserted rather than assumed.
-   * `implement` is the third rung's neighbour: a worker with no subject at all.
-   */
-  assert.equal(branchFor({ subject: 'Share a document by email', workerName: 'implement' }), 'share-a-document-by-email')
-  assert.equal(branchFor({ subject: '🙂', workerName: 'implement' }), 'implement')
-  assert.equal(branchFor({ workerName: 'implement' }), 'implement')
-  assert.equal(branchFor({ subject: '...', workerName: '...' }), 'modifier')
+  for (const bad of hostile) {
+    safe(branchFor({ ticket: bad, workerName: 'fixer' }), `ticket ${bad}`)
+    safe(branchFor({ subject: bad, workerName: 'fixer' }), `subject ${bad}`)
+    safe(branchFor({ workerName: bad }), `worker ${bad}`)
+    // And together, because the two are joined before they are sanitised — a pair that is
+    // individually harmless can still produce `..` or a leading `-` across the seam.
+    safe(branchFor({ ticket: bad, subject: bad, workerName: bad }), `all three ${bad}`)
+  }
+})
+
+/**
+ * What a branch is called when everything is ordinary, which is the point of the change:
+ * `ogun/implement/cdba0f87811b` said which modifier ran and nothing else.
+ *
+ * The ticket comes first because that is the thing somebody searches for; the blurb says
+ * what was done.
+ */
+test('a branch is named after its ticket and what was done', () => {
+  assert.equal(
+    branchFor({
+      ticket: 'HEI-35',
+      subject: 'Share a document by email',
+      workerName: 'implement',
+    }),
+    'hei-35-share-a-document-by-email',
+  )
+
+  // No ticket — a scheduled run, or a manual trigger — is just the blurb.
+  assert.equal(
+    branchFor({ subject: 'Pin the sidebar so main scrolls on its own', workerName: 'implement' }),
+    'pin-the-sidebar-so-main-scrolls-on-its-own',
+    'the 41-character example is truncated; MAX_NAME is too small',
+  )
 
   /**
-   * **Two runs of the same work now name themselves the same way**, where the run id used
-   * to make them differ. That is the point of removing it, and it is why
-   * `collisionVerdict` exists — asserted here so the property is recorded as intended
-   * rather than discovered as a bug.
+   * And the two fallbacks, both reachable rather than defensive: nothing readable in
+   * either part falls back to the worker, and a worker that is pure punctuation falls
+   * back to `modifier`.
    */
-  const first = branchFor({ subject: 'Correct the answer', workerName: 'fixer' })
-  const again = branchFor({ subject: 'Correct the answer', workerName: 'fixer' })
-  assert.equal(first, again)
+  assert.equal(branchFor({ workerName: 'implement' }), 'implement')
+  assert.equal(branchFor({ subject: '🙂', workerName: 'implement' }), 'implement')
+  assert.equal(branchFor({ ticket: '...', subject: '...', workerName: '...' }), 'modifier')
+
+  /**
+   * **Two runs of the same work name themselves the same way**, where the run id used to
+   * make them differ. That is the point of removing it, and it is why `collisionVerdict`
+   * exists — asserted here so the property is recorded as intended rather than discovered
+   * as a bug.
+   */
+  assert.equal(
+    branchFor({ ticket: 'HEI-35', subject: 'Correct the answer', workerName: 'fixer' }),
+    branchFor({ ticket: 'HEI-35', subject: 'Correct the answer', workerName: 'fixer' }),
+  )
 })
 
 test('git accepts every branch name the sanitizer produces', async () => {
   for (const raw of ['--upload-pack=x', 'Fix The Thing', 'a/b/c', 'ünïcode', '....lock']) {
-    for (const branch of [branchFor({ subject: raw, workerName: 'fixer' }), branchFor({ workerName: raw })]) {
+    for (const branch of [
+      branchFor({ ticket: raw, workerName: 'fixer' }),
+      branchFor({ subject: raw, workerName: 'fixer' }),
+      branchFor({ ticket: raw, subject: raw, workerName: 'fixer' }),
+      branchFor({ workerName: raw }),
+    ]) {
       // Fully qualified, which is also the form the push uses: `check-ref-format` has no
       // `--` of its own, and `refs/heads/…` is the one shape that cannot begin with a dash
       // however the name was built.
@@ -614,7 +652,7 @@ test('git accepts every branch name the sanitizer produces', async () => {
 
 /**
  * And end to end, through the input that is now the dangerous one: a **commit subject**
- * an agent wrote becomes the branch name, so the canary is committed rather than
+ * an agent wrote becomes part of the branch name, so the canary is committed rather than
  * configured.
  *
  * This test used to pass the hostile string as the worker name, which was the only route
@@ -622,6 +660,10 @@ test('git accepts every branch name the sanitizer produces', async () => {
  * now, and it is the worse one — a worker name is project config a person committed,
  * while a commit subject is written by an agent inside a sandbox. Same assertion, harder
  * input.
+ *
+ * Driven through `publishPatch` rather than through `branchFor`, because the unit test
+ * above proves the string is safe and this proves the safe string is the one that reaches
+ * git. A ticket rides along so the published name exercises both halves of the join.
  */
 test('a hostile commit subject publishes to an ordinary branch and runs nothing', async () => {
   const fixture = await factory()
@@ -640,6 +682,7 @@ test('a hostile commit subject publishes to an ordinary branch and runs nothing'
     runId: '9f3c2a10-4b5e-4c1d-8a77-000000000004',
     workerName: 'fixer',
     defaultBranch: 'main',
+    ticket: 'HEI-35',
     baseSha: fixture.baseSha,
     patchRef: extracted.patch!.ref,
     outcome: 'dispatched',
@@ -652,10 +695,12 @@ test('a hostile commit subject publishes to an ordinary branch and runs nothing'
 
   assert.ok(published.pr, published.refused)
   assert.equal(existsSync(canary), false, 'the commit subject was executed as a git option')
-  // Asserted as properties rather than against a literal, because restating the expected
-  // string here would be a second copy of the sanitizer agreeing with itself.
-  assert.match(published.pr!.branch, /^upload-pack-touch-/)
+  // The ticket leads, the sanitised subject follows. Beyond that the name is asserted as
+  // properties rather than against a literal, because restating the whole expected string
+  // would be a second copy of the sanitizer agreeing with itself.
+  assert.match(published.pr!.branch, /^hei-35-upload-pack-touch-/)
   assert.match(published.pr!.branch, /^[a-z0-9][a-z0-9._-]*$/)
+  assert.ok(!published.pr!.branch.includes(' '), published.pr!.branch)
   assert.ok((await remoteBranches(fixture.origin)).includes(published.pr!.branch))
 })
 

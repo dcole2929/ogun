@@ -189,18 +189,27 @@ about the container applied one level out, and has no condition yet.
   quoting attack is already dead; argument injection is not — a ref beginning with `-` is
   an option to git, and `--upload-pack=<command>` on a push is arbitrary code.
 
-  [amended] **The name is the first commit's subject, slugified: no prefix, no run id.**
-  The superseded shape is `ogun/<worker>/<run>`. Once the cap and the revision filter read
-  the record (see the amendment above), the prefix had no job left — it was never evidence,
-  and a marker that is not evidence is noise in a branch list. `share-a-document-by-email`
-  tells a reader what the branch is for; `ogun/implement/3f2a9c1d` told them a run id.
+  [amended] **The name is the ticket key and the first commit's subject, slugified: no
+  prefix, no run id.** The superseded shape is `ogun/<worker>/<run>`. Once the cap and the
+  revision filter read the record (see the amendment above), the prefix had no job left —
+  it was never evidence, and a marker that is not evidence is noise in a branch list.
+  `hei-35-share-a-document-by-email` tells a reader what the branch is for and what to
+  search for; `ogun/implement/3f2a9c1d` told them which of two modifiers ran, which is on
+  the pull request, and a run id, which is in the database.
+
+  The ticket leads because it is the thing somebody searches for, and it arrives as
+  `claimedJobSchema.ticket` — the emission ledger's `externalKey`, selected at the claim.
+  A run with no ticket (a schedule, a manual trigger) is just the blurb; one with neither
+  readable falls back to the worker's name, which is what every branch used to be.
 
   **Built, never passed through, still holds — and it is doing more work now.** This
   record's own next clause said a branch derived from something an agent wrote was "one
-  feature away". This is that feature: the subject is agent-authored, so the allowlist and
-  the shape re-check are no longer guarding project config, and the shape got *stricter*
-  rather than looser — one path component, no `/` at all, since the separators went with
-  the prefix. The end-to-end test commits `--upload-pack=touch <canary>` as a subject.
+  feature away". This is that feature. The subject is agent-authored and the ticket came
+  from a tracker through a database column, so neither is project config a person
+  committed; they are joined and put through one allowlist, so there is a single place a
+  hostile string can become a ref. The shape got *stricter* rather than looser — one path
+  component, no `/` at all, since the separators went with the prefix. The end-to-end test
+  commits `--upload-pack=touch <canary>` as a subject and asserts the canary is absent.
 
   Two things leaned on the prefix and each needed its own answer. **"Never push to the
   default branch"** was true by construction, because a ref under `ogun/` is not `main`;

@@ -395,8 +395,9 @@ export const policiesSchema = z.object({
    * Whether Ogun may write to the project's default branch. It may not, and `true` is a
    * value this build accepts and does not implement.
    *
-   * The publisher builds every branch out of the first commit's subject and pushes
-   * `HEAD:refs/heads/<that>`. It used to build `ogun/<worker>/<runid>`, which made "never
+   * The publisher builds every branch out of the ticket key and the first commit's
+   * subject, and pushes `HEAD:refs/heads/<that>`. It used to build
+   * `ogun/<worker>/<runid>`, which made "never
    * the default branch" true by construction for any project whose default branch was not
    * itself under `ogun/` — so `publishPatch`'s check against the policy was a backstop for
    * that one exotic project. It is not a backstop any more: without a prefix, a commit

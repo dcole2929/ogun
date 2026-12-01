@@ -61,7 +61,7 @@ const run = promisify(execFile)
  * what Ogun *did* — no credential change moves it and no stranger can forge it. Once the
  * cap and the filter read that, the prefix had no job left, and a marker that is not
  * evidence is just noise in a branch list. So branches are now named after the work:
- * `share-a-document-by-email`, not `ogun/implement/3f2a9c1d`.
+ * `hei-35-share-a-document-by-email`, not `ogun/implement/3f2a9c1d`.
  *
  * **"Never push to the default branch" is now a comparison rather than a shape.** It was
  * already written that way — `branch === input.defaultBranch` — because the prefix left
@@ -271,9 +271,21 @@ export type PublishRemote = {
  * against the second.
  *
  * **Both layers got stricter when the prefix went, not looser.** The name is now built
- * out of a commit subject — something an agent wrote, which is the case the paragraph
- * above called "one feature away". This is that feature, and it arrives with the guard
- * already in place and already tested against `--upload-pack=touch <canary>`.
+ * out of a ticket key and a commit subject — one carried from a tracker through a
+ * database column, the other written by an agent, which is the case the paragraph above
+ * called "one feature away". This is that feature, and it arrives with the guard already
+ * in place and already tested against `--upload-pack=touch <canary>` committed as a
+ * subject.
+ */
+
+/**
+ * How long a branch name may be. It was 40 while the name was one *component* of
+ * `ogun/<worker>/<run>`; it bounds the whole name now, so it is wider.
+ *
+ * 60 rather than 40 because 40 truncates real examples:
+ * `pin-the-sidebar-so-main-scrolls-on-its-own` is 41 characters, and a name cut off
+ * mid-word is worse than a long one — the point of naming a branch after the work is that
+ * somebody can read it. `hei-35-share-a-document-by-email` is 32 and fits either way.
  */
 const MAX_NAME = 60
 
@@ -314,28 +326,45 @@ function slug(raw: string): string {
 }
 
 /**
- * The branch, named after the work: `share-a-document-by-email`.
+ * The branch, named after the work: `hei-35-share-a-document-by-email`.
  *
- * The first commit's subject, slugified, because that is the one string in the whole
- * publish that already says what the branch is *for* — and it is what `titleFor` gives
- * the pull request, so the branch and the title agree without either being derived from
- * the other. A reader scanning `git branch -r` learns something from it;
- * `ogun/implement/3f2a9c1d` told them a run id, which is a fact they can look up and
- * never want.
+ * **The ticket first, because that is what somebody searches for**, then a few words of
+ * what was done. The old name was `ogun/implement/cdba0f87811b`, which said two things
+ * and neither was wanted: which modifier ran, which is on the pull request, and a run id,
+ * which is in the database. A branch name is read in a branch list, in a pull request
+ * title and in `git log --all`, and in all three the question is "what is this".
  *
- * Falls back to the worker name, then to `modifier`, and both rungs are reachable rather
- * than defensive: a subject of nothing but punctuation slugifies to the empty string, and
- * so does a worker whose entire name is punctuation. A silly name is not a reason to
- * strand a patch that has already passed every gate, so neither throws.
+ * The blurb is the agent's own first commit subject — the one string in the whole publish
+ * that already says what the branch is *for*, and the same string `titleFor` gives the
+ * pull request, so the two agree without either being derived from the other.
  *
- * **Deliberately not unique.** The run id used to make it so, and dropping it is what
- * makes two runs of the same work want the same branch — which is the right thing to
- * want. It is answered by `collisionVerdict` rather than by a name nobody can read: Ogun
- * knows whether a branch is its own, so it can update the one it already published
- * instead of minting a second beside it.
+ * **Both parts are untrusted and neither is special-cased.** They are joined and then put
+ * through `slug` once, so there is a single place where a hostile string can become a ref
+ * and a single allowlist guarding it — a ticket that arrived from a tracker through a
+ * database column, and a subject an agent wrote inside a sandbox, get identical
+ * treatment. Rejected: slugging each part and joining the results, which is the same
+ * answer for every input anybody has tried and two places to keep in step.
+ *
+ * Falls back to the worker name, then to `modifier`. Both rungs are reachable rather than
+ * defensive: a run with no ticket and a subject of pure punctuation leaves nothing, and so
+ * does a worker whose entire name is punctuation. A silly name is not a reason to strand a
+ * patch that has already passed every gate, so neither throws.
+ *
+ * **Deliberately not unique**, which is the one thing that changed from the shape this
+ * replaced. A run id at the end would disambiguate, and it is what the old name used —
+ * but two runs of one job *should* want one branch, and `collisionVerdict` answers that
+ * with the record instead: Ogun knows whether a branch is its own, so it updates the one
+ * it already published rather than minting `…-cdba0f87` beside it.
  */
-export function branchFor(input: { subject?: string; workerName: string }): string {
-  const branch = slug(input.subject ?? '') || slug(input.workerName) || 'modifier'
+export function branchFor(input: {
+  /** `HEI-35`, or `owner/repo#42`. Absent on a run that answers to no ticket. */
+  ticket?: string
+  /** The first commit's subject. Absent when there is none to read. */
+  subject?: string
+  workerName: string
+}): string {
+  const about = [input.ticket, input.subject].filter((p) => p && p.trim() !== '').join(' ')
+  const branch = slug(about) || slug(input.workerName) || 'modifier'
   if (!BRANCH_SHAPE.test(branch)) {
     // Reached only if the sanitizer above stops doing its job, which is the case worth
     // failing loudly on — a branch name that got here unsanitised is an argument to git.
@@ -353,6 +382,11 @@ export async function publishPatch(input: {
   workerName: string
   /** What the pull request targets, and what must never be pushed to. */
   defaultBranch: string
+  /**
+   * `HEI-35` — what the branch is named after, in front of the commit subject. Absent on
+   * a scheduled or manually triggered run, which answers to no ticket.
+   */
+  ticket?: string
   /**
    * The pull request this run revises, when it revises one (§4.13).
    *
@@ -507,14 +541,18 @@ export async function publishPatch(input: {
      * which is the bug.
      *
      * **Minted here rather than at the top of the function**, which is where it used to
-     * be, because the name now comes from the first commit's subject and the subjects do
-     * not exist until `git am` has run. The cost is that a refusal below happens after
-     * local work that is then thrown away — which the cap already accepted, for the
-     * reason given there, and which buys a branch name a person can read.
+     * be, because the name now carries the first commit's subject and the subjects do not
+     * exist until `git am` has run. The cost is that a refusal below happens after local
+     * work that is then thrown away — which the cap already accepted, for the reason given
+     * there, and which buys a branch name a person can read.
      */
     const branch = input.changeRequest
       ? input.changeRequest.branch
-      : branchFor({ subject: subjects[0], workerName: input.workerName })
+      : branchFor({
+          ...(input.ticket ? { ticket: input.ticket } : {}),
+          subject: subjects[0],
+          workerName: input.workerName,
+        })
 
     /**
      * `directPush: false` is the rule that Ogun proposes rather than pushes, and this is

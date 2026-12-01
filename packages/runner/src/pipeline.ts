@@ -1456,6 +1456,9 @@ async function publishIfReady(input: {
       runId: input.job.runId,
       workerName: input.job.workerName,
       defaultBranch: input.job.projectDefaultBranch,
+      // Names the branch, in front of the subject. Absent on a scheduled or manually
+      // triggered run, which answers to no ticket.
+      ...(input.job.ticket ? { ticket: input.job.ticket } : {}),
       baseSha: input.baseSha,
       patchRef: input.patchRef,
       outcome: input.outcome,

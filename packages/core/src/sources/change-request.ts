@@ -133,7 +133,7 @@ export type RequestFilter = {
    * `ogun/looks-real`, apply the label, and Ogun revised it.
    *
    * `RequestProvenance.branchRecorded` replaced it, and then the prefix stopped existing
-   * at all: minted branches are now named after the work (`share-a-document-by-email`), so
+   * at all: minted branches are now named after the work (`hei-35-share-a-document-by-email`), so
    * a prefix check would refuse every genuine branch Ogun publishes. A narrowing that
    * rejects the thing it was meant to admit is not a narrowing.
    *
