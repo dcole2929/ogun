@@ -80,9 +80,15 @@ control-plane machine; nothing else talks to postgres directly.
 - `down [--volumes]` — stop it. `--volumes` deletes the data with it: every run, finding
   and coverage record, which is the whole history of what the factory has done. Never
   implied.
-- `migrate` — apply anything in `packages/core/drizzle` not yet recorded. `ogun init`
-  does this for you.
-- `status` — is it up, and does it have a schema. The default with no subcommand.
+- `migrate` — apply anything in `packages/core/drizzle` not yet recorded, and name what it
+  applied. `ogun init` does this for you. It used to print "schema is up to date" whatever
+  happened, including on the run that applied a migration, which cost an afternoon once:
+  the schema was eliminated as a suspect on the strength of a sentence that was printed
+  regardless.
+- `status` — is it up, and is the schema current: how many migrations are applied, and the
+  name of each one still pending. The default with no subcommand. A control plane whose
+  schema is behind its code refuses to start and says which migrations are missing, because
+  the alternative is every source poll failing on a raw SQL error naming a column.
 
 `DATABASE_URL` overrides the connection string
 (`postgres://ogun:ogun@localhost:5433/ogun`).
