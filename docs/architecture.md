@@ -352,6 +352,14 @@ A runner claims jobs over HTTP and executes them. It advertises capability label
 jobs declare requirements. Today there is one runner on WSL2; the protocol is the
 same when a home server appears.
 
+**Some labels are facts about this minute, so they ride the claim.** [settled] `claude`,
+`codex` and `docker` are detected once at `ogun runner init` and stored; the project
+images this machine holds (`project-image:<slug>`, §4.6) are read from docker on each
+poll, behind a short memo, because `ogun image build` is run in a checkout by a person
+long after the machine joined. A stored set would mean the build taking effect only after
+somebody re-ran `ogun runner init` — a second step nothing tells you about. The credential
+outlook travels the same way for the same reason (§4.3).
+
 **The repo registry is per-runner, never global.** `/home/doug/dev/x` on WSL2 vs
 `/Users/doug/dev/x` on macOS. No absolute path is ever stored in the database.
 
@@ -505,9 +513,17 @@ Base carries `claude`, `codex`, `git`, node. The project layer adds its toolchai
 - Tag by content hash of Dockerfile + lockfile.
 - Rebuild when either changes, or the image ages past N days.
 - Build at `ogun project add`, **not** at 2am. Which means a merged `.ogun/Dockerfile`
-  is not an installed image: somebody still runs `ogun image build <dir>`, and until they
-  do, the next modifier fails on an image docker cannot find. A containerisation pull
-  request says so in its body, in front of whoever presses merge (ADR-0016).
+  is not an installed image: somebody still runs `ogun image build <dir>`. A
+  containerisation pull request says so in its body, in front of whoever presses merge
+  (ADR-0016).
+- **An unbuilt image is a queued job, not a failed run.** [corrected] Until they do, a
+  modifier's jobs wait: a machine advertises `project-image:<slug>` for each project image
+  it holds and such a job requires it, so the work stays `queued` and is reported as
+  `unmatched` by §4.3's three surfaces, naming the label. Previously the job was claimed
+  and the missing image was discovered by the sandbox — which cost a `runs` row, an
+  attempt, and a failure recorded against a patch that had not been written, once per poll
+  until the breaker opened. The rule above is unchanged and is the reason this is a wait
+  rather than a build.
 - Mount a persistent package-manager cache volume, or every nightly run re-downloads
   the world. One volume per runtime, read-write in every concurrent sandbox — which is
   the one shared mutable thing here that is safe, and only for a specific reason. pnpm's

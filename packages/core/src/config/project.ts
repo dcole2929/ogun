@@ -5,6 +5,7 @@ import { sourceSchema } from './source.ts'
 import { egressSchema } from './egress.ts'
 import { envSchema, type EnvConfig } from './env.ts'
 import { CONNECTED_APPS } from '../connections.ts'
+import { needsProjectImage, projectImageLabel } from '../image.ts'
 
 export const RUNTIMES = ['claude', 'codex'] as const
 export type Runtime = (typeof RUNTIMES)[number]
@@ -304,12 +305,22 @@ export type WorkerConfig = z.infer<typeof workerSchema>
  * worker (§4.5) — `jobs.requires`, and the left-hand side of the `requires <@ labels`
  * test the claim query makes.
  *
- * Two sources, unioned, and the union is the point. The derived half is what the
+ * Three sources, unioned, and the union is the point. The derived half is what the
  * worker's shape implies and no config can waive: a `codex` runtime needs the `codex`
- * binary, a `container` sandbox needs `docker`. The declared half is `requires:` — the
- * capabilities Ogun has no way to detect, which is why they can only be asserted by
- * hand at both ends (`ogun runner init --labels gpu` on the machine, `requires: [gpu]`
- * on the worker).
+ * binary, a `container` sandbox needs `docker`, and a modifier that runs in its project's
+ * image needs a machine that holds that image (`projectImageLabel`). The declared half is
+ * `requires:` — the capabilities Ogun has no way to detect, which is why they can only be
+ * asserted by hand at both ends (`ogun runner init --labels gpu` on the machine,
+ * `requires: [gpu]` on the worker).
+ *
+ * The project image is derived here rather than checked by the runner mid-run for the
+ * reason `projectImageLabel` gives: discovered inside the sandbox it costs a `runs` row,
+ * an attempt and a recorded failure for a machine that was never ready, once per poll,
+ * forever. Discovered here it costs a queued job that `reach.ts` can name.
+ *
+ * `projectSlug` is required rather than optional, because the half of this derivation a
+ * caller forgets is the half that silently stops being enforced — which is exactly how
+ * `requires:` came to be honoured by nobody for as long as it was.
  *
  * The declared half was being dropped entirely: the derivation lived in `cycles.ts` and
  * never looked at the worker's config, so `requires:` was parsed by the schema, stored
@@ -328,9 +339,17 @@ export type WorkerConfig = z.infer<typeof workerSchema>
  * reshuffles makes diffs and screenshots lie about a change that did not happen.
  */
 export function workerRequirements(
-  worker: Pick<WorkerConfig, 'runtime' | 'sandbox'> & { requires?: string[] | undefined },
+  worker: Pick<WorkerConfig, 'runtime' | 'sandbox' | 'permissions'> & {
+    requires?: string[] | undefined
+    bootstrap?: string | undefined
+  },
+  projectSlug: string,
 ): string[] {
-  const derived = [worker.runtime, ...(worker.sandbox === 'container' ? ['docker'] : [])]
+  const derived = [
+    worker.runtime,
+    ...(worker.sandbox === 'container' ? ['docker'] : []),
+    ...(needsProjectImage(worker) ? [projectImageLabel(projectSlug)] : []),
+  ]
   // Trimmed and emptied-out, because these reach a postgres array comparison against
   // labels that `listFlag` already trimmed on the way in. A `requires: ["gpu "]` that
   // matches nothing on any machine is indistinguishable from the feature being broken.

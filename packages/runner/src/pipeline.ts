@@ -1685,6 +1685,13 @@ function describeExtraction(change: PatchExtraction): string {
  * so a repository whose directory is not named after the project built one image and ran
  * another. `projectImage` is now the only place the format string exists; exported so a
  * test can hold the builder and the runner to the same answer.
+ *
+ * Whether the image is *present* is no longer discovered here. A job that needs it now
+ * requires `project-image:<slug>` and is only offered to a machine advertising it
+ * (`projectImageLabel`), because finding out inside the sandbox cost a `runs` row, an
+ * attempt and a recorded failure for a machine that was never ready — once per poll,
+ * forever. The sandbox's own check remains as the backstop for the gap the label cannot
+ * close: an image pruned in the seconds between the claim and the container.
  */
 /**
  * A `bootstrap: project-image` worker is the one modifier that gets the base image, and
