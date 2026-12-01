@@ -5,6 +5,7 @@ import {
   cycleDefinitionSchema,
   isTerminal,
   workerRequirements,
+  type ControlPlanePolicies,
   type CycleDefinition,
   type JobState,
   type WorkerConfig,
@@ -13,6 +14,7 @@ import {
   admit,
   modifierReadiness,
   probeProject,
+  type AdmissionVerdict,
   type FleetCredentials,
   type ModifierReadiness,
 } from './admission.ts'
@@ -142,28 +144,7 @@ export async function startCycleRun(
       if (!worker) throw new Error(`cycle references unknown worker: ${node.worker}`)
 
       const dependsOn = definition.edges.filter((e) => e.to === node.key).map((e) => e.from)
-      const verdict = worker.enabled
-        ? await admit(
-            tx,
-            {
-              id: worker.id,
-              permissions: worker.permissions,
-              // The runtime decides *which* credential has to be alive, and the timeout
-              // decides for how long — a worker permitted to run for two hours needs more
-              // of a token left than one capped at ten minutes.
-              runtime: worker.runtime,
-              ...timeoutOf(worker.config),
-              // The exemption from `modifierReadiness`, out of the stored config for the
-              // same reason `timeoutMs` is: `workers.config` is the whole parsed worker,
-              // so a worker indexed before this field existed simply has none — which is
-              // also what every ordinary worker has, and is the direction that refuses.
-              ...bootstrapOf(worker.config),
-            },
-            policies,
-            readiness,
-            input.credentials,
-          )
-        : ({ allowed: false, reason: 'worker disabled' } as const)
+      const verdict = await admitWorker(tx, worker, policies, readiness, input.credentials)
 
       const state: JobState = !verdict.allowed ? 'skipped' : dependsOn.length ? 'blocked' : 'queued'
       /**
@@ -257,6 +238,53 @@ export async function startCycleRun(
   await releaseDependents(db, created.cycleRunId)
   await finalizeCycleIfDone(db, created.cycleRunId)
   return created
+}
+
+/**
+ * Admission for one stored worker — the question every path into the queue has to ask in
+ * the same words.
+ *
+ * It was the body of the loop above and is now a function because `rerunRun` asks it
+ * too. §4.13's claim that there is no second path into the queue holds only while the two
+ * callers ask *identically*: a re-run admitted on easier terms than the cycle run it
+ * belongs to would be a way to get an open breaker, a disabled worker or a project with
+ * no image past the guard, by hand, with no record of having done so.
+ *
+ * Everything it reads apart from `enabled` comes out of `workers.config`, which is the
+ * whole parsed worker — so the two guarded spreads below are the single place that
+ * decides what a field a worker never declared means. A second copy of them is where the
+ * two paths would start disagreeing about a modifier's timeout.
+ */
+export async function admitWorker(
+  db: Db,
+  worker: typeof workers.$inferSelect,
+  policies: ControlPlanePolicies,
+  readiness: ModifierReadiness | undefined,
+  credentials: FleetCredentials | undefined,
+): Promise<AdmissionVerdict> {
+  // Not a reason `admit` could give: a disabled worker is a declaration in config.yaml
+  // rather than a judgement about this minute, and it is checked before the queries.
+  if (!worker.enabled) return { allowed: false, reason: 'worker disabled' }
+  return admit(
+    db,
+    {
+      id: worker.id,
+      permissions: worker.permissions,
+      // The runtime decides *which* credential has to be alive, and the timeout decides
+      // for how long — a worker permitted to run for two hours needs more of a token left
+      // than one capped at ten minutes.
+      runtime: worker.runtime,
+      ...timeoutOf(worker.config),
+      // The exemption from `modifierReadiness`, out of the stored config for the same
+      // reason `timeoutMs` is: `workers.config` is the whole parsed worker, so a worker
+      // indexed before this field existed simply has none — which is also what every
+      // ordinary worker has, and is the direction that refuses.
+      ...bootstrapOf(worker.config),
+    },
+    policies,
+    readiness,
+    credentials,
+  )
 }
 
 /**
@@ -472,7 +500,7 @@ export async function markCoverage(
  * The slug is what a person types and what the path map is keyed by, so the refusal can
  * name the project rather than a uuid nobody can look up.
  */
-async function probeReadiness(db: Db, projectId: string): Promise<ModifierReadiness> {
+export async function probeReadiness(db: Db, projectId: string): Promise<ModifierReadiness> {
   const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) })
   if (!project) return { ready: false, reason: 'this cycle has no project' }
   return modifierReadiness(project.slug, await probeProject(project.slug))

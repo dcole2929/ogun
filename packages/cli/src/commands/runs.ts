@@ -95,6 +95,104 @@ export async function trigger(args: string[], serverUrl: string): Promise<void> 
   console.log(dim(`cycle run ${body.cycleRunId}`))
 }
 
+/**
+ * `ogun rerun <run>` — run one finished job again, in the cycle run it belongs to.
+ *
+ * The counterpart to `trigger` and deliberately not a flag on it. `trigger` starts a fresh
+ * cycle run from a cycle's current definition and has no ticket; this repeats work that
+ * already exists, with the prompt and the ticket it was created with. A `--again` on
+ * `trigger` would have had to take a run id as its argument, which is the point at which
+ * it is a different command.
+ */
+export async function rerun(args: string[], serverUrl: string): Promise<void> {
+  const handle = args[0]
+  if (!handle) fail('usage: ogun rerun <run>')
+
+  const id = await resolveRun(handle, serverUrl)
+  const res = await fetch(`${serverUrl}/api/runs/${id}/rerun`, {
+    method: 'POST',
+    headers: await authHeaders(),
+  }).catch(() => null)
+  if (!res) fail(`could not reach the control plane at ${serverUrl}`)
+  if (!res.ok) {
+    /**
+     * The server's sentence, verbatim. Every refusal here is a judgement about the state
+     * of the work — it is still running, it has already been published, admission says no
+     * — and those sentences are written once, in `rerun.ts`, next to the rule that
+     * produces them. Rewording them for the terminal is how the CLI and the UI start
+     * explaining the same refusal differently.
+     */
+    const body = (await res.json().catch(() => ({}))) as { error?: string }
+    fail(body.error ?? `rerun failed: ${res.status}`)
+  }
+
+  const body = (await res.json()) as {
+    nodeKey: string
+    cycleRunId: string
+    reopened: string[]
+    reach?: string
+    missing?: string[]
+  }
+  console.log(`${cyan(body.nodeKey)}: queued again`)
+  if (body.reopened.length > 0) {
+    // What else is going to happen. A node that was skipped because this one failed is
+    // back to `blocked`, so a successful retry carries on through the rest of the cycle —
+    // which is a bigger act than "run that one node" and must not be a surprise.
+    console.log(
+      dim(
+        `${body.reopened.join(', ')}: blocked again, and ${body.reopened.length === 1 ? 'runs' : 'run'} ` +
+          `if ${body.nodeKey} succeeds`,
+      ),
+    )
+  }
+  if (body.reach === 'unmatched') {
+    console.log(
+      yellow(`no runner advertises ${(body.missing ?? []).join(', ')}, so nothing will claim this`),
+    )
+  } else if (body.reach === 'offline') {
+    console.log(dim('its runner is offline — it runs when that machine comes back'))
+  }
+  console.log(dim(`cycle run ${body.cycleRunId}`))
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * A run id, from whatever a person had in front of them.
+ *
+ * `ogun runs` prints eight characters, because a column of uuids is a column nobody reads
+ * — so eight characters is what somebody copying off that table has, and refusing it would
+ * make the listing and the command that follows it unusable together. A full id is passed
+ * straight through; anything shorter is matched as a prefix against the same window the
+ * listing shows.
+ *
+ * Ambiguity is refused rather than resolved. Two runs sharing a prefix is unlikely and
+ * picking the newer one would be right most of the time, which is the worst available
+ * property for a command that queues work.
+ */
+async function resolveRun(handle: string, serverUrl: string): Promise<string> {
+  if (UUID.test(handle)) return handle
+  const res = await fetch(`${serverUrl}/api/runs?limit=200`, { headers: await authHeaders() }).catch(
+    () => null,
+  )
+  if (!res?.ok) fail(`could not reach the control plane at ${serverUrl}`)
+  const { runs } = (await res.json()) as { runs: RunRow[] }
+  const hits = runs.filter((r) => r.run.id.startsWith(handle.toLowerCase()))
+  if (hits.length === 0) {
+    fail(
+      `no run starts with "${handle}" among the last 200 — \`ogun runs\` lists the recent ` +
+        'ones, and a full id always works',
+    )
+  }
+  if (hits.length > 1) {
+    fail(
+      `"${handle}" matches ${hits.length} runs: ${hits.map((h) => h.run.id).join(', ')}. ` +
+        'Use more of the id.',
+    )
+  }
+  return hits[0]!.run.id
+}
+
 export async function coverage(args: string[], serverUrl: string): Promise<void> {
   const project = args[0]
   if (!project) fail('usage: ogun coverage <project>')

@@ -1,6 +1,15 @@
 import { mkdir, writeFile } from 'node:fs/promises'
-import { open, settle } from './harness.ts'
-import { ALL_CLEAR, LINEAR_OPTIONS_UNREACHABLE, RUN_WITH_EVENTS, RUNS } from './fixtures.ts'
+import { open, reroute, settle } from './harness.ts'
+import {
+  ALL_CLEAR,
+  LINEAR_OPTIONS_UNREACHABLE,
+  RERUN_PRESSED,
+  RUN_FAILED,
+  RUN_PUBLISHED,
+  RUN_WITH_EVENTS,
+  RUNS,
+  RUNS_AFTER_RERUN,
+} from './fixtures.ts'
 
 /**
  * The UI, photographed — one file per state.
@@ -205,6 +214,58 @@ const SHOTS: Shot[] = [
     now: '2026-10-16T15:00:00.000Z',
     routes: { '/api/runs/run-events': RUN_WITH_EVENTS },
     fullPage: true,
+  },
+  {
+    /**
+     * The press, acknowledged in place.
+     *
+     * Photographed because the thing under review is a sentence that nearly did not
+     * survive: the press invalidates the runs query, the row comes back saying the job can
+     * no longer be repeated, and an earlier draft therefore erased its own confirmation a
+     * moment after showing it. A picture of the row holding "implement is queued again" is
+     * the evidence that reads at a glance.
+     */
+    name: 'runs-rerun',
+    path: '/runs',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs': RUNS, '/api/runs/run-error/rerun': RERUN_PRESSED },
+    act: async (page) => {
+      // The list as it is after the press, so the picture shows the settled state rather
+      // than the half-second in which the offer and its acknowledgement are both up.
+      await reroute(page, '/api/runs', RUNS_AFTER_RERUN)
+      await page
+        .locator('tr:has(a[href="/runs/run-error"]) .linklike')
+        .click()
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('tr:has(a[href="/runs/run-error"])')
+            ?.textContent?.includes('queued again') ?? false,
+      )
+    },
+  },
+  {
+    /**
+     * The reported problem and its answer in one frame: the run that failed before
+     * producing anything, the cause it failed for, and a control that repeats *that* job
+     * rather than starting a new one. Until this change the page ended at the error.
+     */
+    name: 'run-rerun',
+    path: '/runs/run-failed',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs/run-failed': RUN_FAILED },
+  },
+  {
+    /**
+     * The line, enforced. A run whose patch is already a pull request offers no control at
+     * all and says which pull request a second run would duplicate — rather than a greyed
+     * button with the reason hidden in a tooltip, which is where a sentence goes to not be
+     * read.
+     */
+    name: 'run-rerun-refused',
+    path: '/runs/run-published',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs/run-published': RUN_PUBLISHED },
   },
   {
     name: 'skills-scoped',

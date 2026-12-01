@@ -459,6 +459,9 @@ recorded in the coverage ledger rather than silently dropped — `ogun coverage`
 A lapsed credential is one of those refusals, and it comes back within the second with the
 fix in it, rather than after a container has started and 401'd three minutes later.
 
+A fresh run with no ticket in it, which is the wrong thing when what you want is the work
+that already failed: `ogun rerun <run>` is that one.
+
 ---
 
 ## Projects
@@ -953,10 +956,61 @@ which a second implementation cannot answer.
 - `--project <slug>` — which project owns it. Only needed when two projects have a cycle
   of the same name.
 
+### `ogun rerun <run>`
+
+Runs one finished job again, in the cycle run it belongs to, with the prompt and the
+ticket it was created with. For the run that failed before producing anything — a missing
+image, a lapsed token, a machine that went away: fix the cause, then run this.
+
+Not `ogun trigger` with a different name. `trigger` starts a *fresh* cycle run from a
+cycle's current definition and has no ticket in it, which is the wrong thing entirely when
+the work you want repeated was about one. This re-queues a job that already exists, so
+the ticket it was about and the pull request it was revising are still the ones it
+answers, and **nothing is emitted a second time**: the emission ledger is at most once per
+ticket, forever, and this never writes to it. One ticket, one emission, one cycle run, and
+now two runs of one of its nodes.
+
+**One node, not the whole cycle.** On a `scope → plan → implement` pipeline, re-running a
+failed `implement` leaves the plan that already succeeded alone — re-running `scope` would
+spend an agent to produce a plan that is already in the database, and `implement` would
+then build the new one rather than the one it was about to. Nodes that were skipped
+*because* this one failed go back to `blocked`, so the rest of the cycle carries on if the
+retry succeeds; nodes admission refused stay refused, because that is a decision this
+changes nothing about.
+
+Two refusals, and they are the whole policy:
+
+- the job **has not finished**. There is no attempt to repeat yet, and re-queueing a
+  claimed job would hand the same work to a second runner while the first is inside it.
+- the work was **already published**. A branch exists on the remote and usually a pull
+  request pointing at it, so a second run means a second patch — and the publisher would
+  either open a second pull request for one piece of work or move the first somewhere
+  else. That is the one thing a re-run can do that cannot be undone from inside Ogun. Ask
+  for another revision on the pull request itself, which is what the revision source is
+  for.
+
+A `dispatched` run whose patch was *not* published is not refused: that is work nobody can
+see, and it is exactly the state a retry starts from. Nor is a `declined` run — declining
+is a result, nothing outside Ogun was told, and asking again after the ticket was
+rewritten is an ordinary thing to want.
+
+Admission runs again, on the same terms the cycle run itself passed, so an open failure
+breaker, a worker somebody has disabled since, or a fleet whose tokens have lapsed comes
+back as a sentence rather than being bypassed by a button.
+
+The argument is a run id, or as much of the front of one as `ogun runs` prints. An
+ambiguous prefix is refused rather than guessed. The same control is on each run's page in
+the web UI, and on the failed rows of the Runs list.
+
+A runner's token cannot reach this: a machine does not get to re-run its own failure.
+Nothing in the control plane calls it either — no poller, no sweep, no schedule — which is
+what keeps it a thing a person does rather than the retry loop the ledger refuses to be.
+
 ### `ogun runs`
 
 The last 30 runs: when, project, worker, outcome, duration, and the run id. No flags and
-no filter — the web UI is where you drill into one.
+no filter — the web UI is where you drill into one. The `RUN` column is the first eight
+characters of the id, which is what `ogun rerun` takes.
 
 ### `ogun coverage <project>`
 
