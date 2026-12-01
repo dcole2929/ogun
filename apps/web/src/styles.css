@@ -249,6 +249,38 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; }
 
+/*
+ * What makes a source fire, on its card — see `ConditionGrid`.
+ *
+ * A fixed term column rather than `max-content`, so the answers line up down a list of
+ * sources: the whole value of a grid over the sentence this replaced is that two cards can
+ * be compared by looking down one column instead of reading both. Narrower than `.kv`
+ * because these terms are one or two words and 130px leaves a visible gap between the term
+ * and the value it belongs to.
+ */
+.conditions {
+  display: grid; grid-template-columns: 8.5rem 1fr; gap: 3px 10px;
+  margin: 0; font-size: 12.5px;
+}
+.conditions dt { color: var(--muted); }
+.conditions dd { margin: 0; overflow-wrap: anywhere; }
+
+/* The failure line, and the disclosure that holds the rest of it. */
+.source-why { display: flex; align-items: baseline; gap: 8px; margin: 7px 0 0; font-size: 12px; }
+.source-why > .muted { min-width: 0; }
+.source-why > button { flex: none; font-size: 12px; }
+.source-panel { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+/* The whole of a failure's text: a 900-character SQL error with its parameters in it.
+   Monospace because that is what it is, wrapped anywhere because it has no spaces to wrap
+   at, and capped so that one broken source cannot own the page it is listed on. */
+.source-detail {
+  margin: 0 0 8px; padding: 8px 10px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 200px; overflow-y: auto;
+}
+
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 .error { color: var(--red); }
 
@@ -359,6 +391,9 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
 .form label.inline { flex-direction: row; align-items: center; gap: 7px; font-size: 13px; }
 .form label.inline > span { color: var(--text); }
 .form small { color: var(--muted); font-size: 11px; line-height: 1.45; }
+/* A note inside the form grid rather than above it — the suggestions warning, which is
+   about the pickers under it and has to stay with them. */
+.form > .note { grid-column: 1 / -1; margin: 0; }
 .form small.error { color: var(--red); }
 input[type='text'],
 /* Password fields are the token gate and the project-secret field. They were unstyled

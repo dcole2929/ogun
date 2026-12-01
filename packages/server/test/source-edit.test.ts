@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { schema } from '@ogun/core/db'
 import { startHarness, type Harness } from './harness.ts'
 import { createLocalConfigStore } from '../src/config-store.ts'
@@ -34,33 +34,47 @@ sources:
     filter:
       status: [Todo]
       labels: [ogun]
+  revisions:
+    kind: github
+    cycle: scope
+    conditions:
+      repos: [acme/api]
+      label: ogun-revise
 `
 
   let h: Harness
   let configPath = ''
   let projectId = ''
 
-  /** The source node as the file now holds it. */
-  const readSource = async (): Promise<Record<string, unknown>> => {
+  /** A source node as the file now holds it. */
+  const readSource = async (name = 'tickets'): Promise<Record<string, unknown>> => {
     const file = parseYaml(await readFile(configPath, 'utf8')) as {
       sources?: Record<string, Record<string, unknown>>
     }
-    const source = file.sources?.tickets
-    assert.ok(source, 'the source is still in the file')
+    const source = file.sources?.[name]
+    assert.ok(source, `the source ${name} is still in the file`)
     return source
   }
 
-  const row = async () =>
-    h.db.query.sources.findFirst({ where: eq(schema.sources.projectId, projectId) })
+  /**
+   * By name as well as by project: there are two sources here, so a `findFirst` on the
+   * project alone would return whichever row postgres felt like and the assertions would
+   * pass or fail by luck.
+   */
+  const row = async (name = 'tickets') =>
+    h.db.query.sources.findFirst({
+      where: and(eq(schema.sources.projectId, projectId), eq(schema.sources.name, name)),
+    })
 
-  const edit = (body: unknown) =>
-    h.fetch(`/api/projects/${slug}/sources/tickets`, {
+  const edit = (body: unknown, name = 'tickets') =>
+    h.fetch(`/api/projects/${slug}/sources/${name}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     })
 
   const valid = {
+    kind: 'linear',
     cycle: 'scope',
     pollMinutes: 15,
     maxPerPoll: 3,
@@ -128,7 +142,7 @@ sources:
     await h.db
       .update(schema.sources)
       .set({ lastPolledAt: polledAt })
-      .where(eq(schema.sources.projectId, projectId))
+      .where(and(eq(schema.sources.projectId, projectId), eq(schema.sources.name, 'tickets')))
 
     const res = await edit({ ...valid, pollMinutes: 9 })
     assert.equal(res.status, 200)
@@ -219,7 +233,10 @@ sources:
     assert.equal(res.status, 200, await res.text())
 
     const listed = await (await h.fetch(`/api/projects/${slug}/sources`)).json()
-    const source = (listed as { sources: Record<string, unknown>[] }).sources[0]!
+    // By name: the listing is ordered by it, so `sources[0]` is the github source.
+    const source = (listed as { sources: Record<string, unknown>[] }).sources.find(
+      (s) => s.name === 'tickets',
+    )!
 
     for (const [key, expected] of Object.entries({
       cycle: 'scope',
@@ -231,6 +248,92 @@ sources:
       assert.equal(source[key], expected, `the listing carries ${key}`)
     }
     assert.deepEqual(source.conditions, valid.conditions, 'and the conditions, unchanged')
+  })
+
+  /**
+   * The github arm, which had no editor at all: the card said "edit in .ogun/config.yaml"
+   * and this route rejected the only body a github form could have sent — its
+   * `conditions` schema was Linear's, so `repos` was an unrecognised key and `team` and
+   * `status` were missing and required.
+   */
+  const github = {
+    kind: 'github',
+    cycle: 'scope',
+    pollMinutes: 10,
+    maxPerPoll: 1,
+    maxPages: 2,
+    enabled: true,
+    conditions: {
+      repos: ['acme/api', 'acme/web'],
+      label: 'ogun-revise',
+      branchPrefix: 'ogun/',
+      includeDrafts: true,
+    },
+  }
+
+  test('a github source round-trips through the editor', async () => {
+    const res = await edit(github, 'revisions')
+    assert.equal(res.status, 200, await res.text())
+
+    const source = await readSource('revisions')
+    assert.equal(source.kind, 'github', 'the kind written back is the one it had')
+    assert.deepEqual((source.conditions as Record<string, unknown>).repos, [
+      'acme/api',
+      'acme/web',
+    ])
+
+    const listed = (await (await h.fetch(`/api/projects/${slug}/sources`)).json()) as {
+      sources: Array<Record<string, unknown>>
+    }
+    const revisions = listed.sources.find((s) => s.name === 'revisions')!
+    assert.equal(revisions.pollMinutes, 10)
+    assert.deepEqual(revisions.conditions, github.conditions, 'what it saves, it reads back')
+  })
+
+  /**
+   * `owner/repo` is checked here rather than discovered by the poll. A repository written
+   * as `api` produces a 404 from GitHub every ten minutes and a failing source whose
+   * detail is about a path, which is a long way from "that is not a repository name".
+   */
+  test('a repository that is not owner/repo is refused', async () => {
+    const res = await edit(
+      { ...github, conditions: { ...github.conditions, repos: ['api'] } },
+      'revisions',
+    )
+    assert.equal(res.status, 400)
+    assert.match(((await res.json()) as { error: string }).error, /owner\/repo/)
+  })
+
+  test('a github source with no label is refused', async () => {
+    const res = await edit(
+      { ...github, conditions: { ...github.conditions, label: '' } },
+      'revisions',
+    )
+    assert.equal(res.status, 400, 'a source with no label acts on every pull request')
+  })
+
+  /**
+   * **The guard that matters now that `kind` is on the wire.** The node is replaced
+   * wholesale, so a body with the wrong kind would not confuse a source — it would replace
+   * it with a different one under the same name, carrying the other vocabulary's
+   * conditions and none of the ones somebody wrote.
+   */
+  test('an edit may not turn one kind of source into the other', async () => {
+    const res = await edit(valid, 'revisions')
+    assert.equal(res.status, 400)
+    assert.match(
+      ((await res.json()) as { error: string }).error,
+      /is a github source and this would rewrite it as linear/,
+    )
+
+    // And the file still holds the source it had.
+    assert.equal((await readSource('revisions')).kind, 'github')
+  })
+
+  test('a body with no kind at all is refused rather than assumed to be linear', async () => {
+    const { kind: _dropped, ...noKind } = valid
+    const res = await edit(noKind)
+    assert.equal(res.status, 400)
   })
 })
 

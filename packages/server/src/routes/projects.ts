@@ -7,6 +7,7 @@ import {
   conditionsSchema,
   controlPlanePoliciesSchema,
   cycleDefinitionSchema,
+  requestConditionsSchema,
   sourceSchema,
   workerSchema,
 } from '@ogun/core'
@@ -20,7 +21,7 @@ import { recentEmissions, recentPolls, sourceHealth } from '../source-health.ts'
 import { parseSchedule } from '../foreman/scheduler.ts'
 import type { Env } from '../context.ts'
 
-const { coverage, cycleRuns, cycles, jobs, projects, schedules, skills, workers } = schema
+const { coverage, cycleRuns, cycles, jobs, projects, schedules, skills, sources, workers } = schema
 
 /**
  * The CLI reads the repo and posts the resolved config here — the server never touches
@@ -534,20 +535,38 @@ projectsRoutes.get('/:slug/coverage', async (c) => {
  * migrates it, and the cost is any comment inside that one source.
  */
 /**
- * What the UI may change about a source. `kind` is absent on purpose — there is one
- * value, the route writes it, and a field with one option is a field that teaches
- * somebody there are two.
+ * What the UI may change about a source.
+ *
+ * The note here used to say `kind` was absent on purpose, because "there is one value and
+ * a field with one option is a field that teaches somebody there are two". There are two,
+ * and the second one is editable now — so the field is present, and it is the discriminant
+ * rather than a label: a github source's `conditions` block has repositories and a branch
+ * prefix where Linear's has teams and workflow states, and nothing else in the body says
+ * which of those two is being saved.
+ *
+ * `discriminatedUnion` rather than a union of two conditions shapes, for the reason
+ * `sourceSchema` is one: the error for a mistyped key has to name the arm it failed in.
+ * A plain union answers a github source missing `repos` with four complaints about teams
+ * and statuses it has never heard of.
  */
-const sourceEditSchema = z.object({
+const sourceEditFields = {
   cycle: z.string().min(1),
   pollMinutes: z.number().int().positive().max(1440),
   maxPerPoll: z.number().int().positive().max(50),
   maxPages: z.number().int().positive().max(20),
   enabled: z.boolean(),
-  conditions: conditionsSchema,
   /** Compare-and-swap on the file, so a concurrent edit is a 409 and not a silent loss. */
   expectedHash: z.string().optional(),
-})
+}
+
+const sourceEditSchema = z.discriminatedUnion('kind', [
+  z.object({ ...sourceEditFields, kind: z.literal('linear'), conditions: conditionsSchema }),
+  z.object({
+    ...sourceEditFields,
+    kind: z.literal('github'),
+    conditions: requestConditionsSchema,
+  }),
+])
 
 projectsRoutes.patch('/:slug/sources/:name', async (c) => {
   const { db, config } = c.var.ctx
@@ -561,7 +580,31 @@ projectsRoutes.patch('/:slug/sources/:name', async (c) => {
   if (!body.success) {
     return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') }, 400)
   }
-  const { expectedHash, ...fields } = body.data
+  const { expectedHash, kind, ...fields } = body.data
+
+  /**
+   * A source's kind is not editable here, and this is the guard that says so.
+   *
+   * The node is replaced wholesale, so a body claiming the wrong kind would not produce a
+   * confused source — it would produce a *different* source under the same name, with the
+   * other vocabulary's conditions and none of the ones somebody wrote. The indexed row is
+   * what the editor read, so it is the right thing to check against; an un-indexed name is
+   * allowed through because there is nothing yet to contradict.
+   */
+  const indexed = await db.query.sources.findFirst({
+    where: and(eq(sources.projectId, project.id), eq(sources.name, name)),
+  })
+  if (indexed && indexed.kind !== kind) {
+    return c.json(
+      {
+        error:
+          `"${name}" is a ${indexed.kind} source and this would rewrite it as ${kind}. ` +
+          'Change the kind in .ogun/config.yaml, where the conditions it needs can be ' +
+          'written at the same time.',
+      },
+      400,
+    )
+  }
 
   /**
    * The cycle, checked here rather than left to the poll.
@@ -583,7 +626,9 @@ projectsRoutes.patch('/:slug/sources/:name', async (c) => {
 
   try {
     const file = await config.mutate(slug, expectedHash, (doc) => {
-      doc.setIn(['sources', name], { kind: 'linear', ...fields })
+      // `kind` first, because it is what a reader of the file has to see before the
+      // conditions under it mean anything.
+      doc.setIn(['sources', name], { kind, ...fields })
     })
     await reindexProject(db, slug, file)
     return c.json({
