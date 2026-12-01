@@ -44,9 +44,17 @@ remote with a draft pull request on it. Everything else — every gate, the scra
 `git am`, the branch name, the PR body — is ordinary local work that needs no secret. There
 is one implementation, `githubCli`, shelling out to the host's `git` and `gh`.
 
-[amended] **It is a four-method interface.** The superseded phrase is *"one two-method
-interface"*; the count is the only thing that changed, and it changed twice, both times in
-the direction this record predicted it would. `comment` says something on a pull request;
+[amended, twice over] **It is a six-method interface, and the counting method no longer
+counts.** The superseded phrase is *"one two-method interface: count the pull requests
+already open under the `ogun/` branch prefix"*; the count went to four and then to six, and
+the first method changed shape. `countOpenPullRequests({ repo, branchPrefix })` is now
+`openPullRequestBranches({ repo })` — unfiltered head branches, with whose they are decided
+against `changes.branch` rather than against a name (see the PR cap bullet below) — and
+`headOf` was added beside it because branch names stopped being unique. Both changes point
+the same way: a method on this seam should report what the remote *says* and have no opinion
+about ownership, since ownership is a database question and this is the half of the system
+that cannot ask one. The method count changed in the direction this record predicted it
+would. `comment` says something on a pull request;
 `revise` puts commits onto one that already exists. Saying something on a pull request
 is a third write to the same remote with the same credential, so it belongs on the seam for
 exactly the reason the next-to-last bullet below rejects an ambient `gh`: a caller reaching
@@ -146,6 +154,33 @@ about the container applied one level out, and has no condition yet.
   by author, because the three credential implementations authenticate as three different
   identities and a cap counted by author would silently start counting nothing. `0` is
   valid and useful: it stops publishing without stopping modifiers.
+
+  [amended] **Counted against the branches Ogun recorded publishing, not against a branch
+  prefix.** The superseded phrase is *"whose head branch starts with `ogun/`… By branch
+  prefix and not by author"*. What that reasoning got right was the rejection: author is
+  the fact that *moves*, and a cap counted by author would start counting nothing the
+  first time the credential implementation changed. What it got wrong was treating the
+  prefix as the only alternative. `git push origin HEAD:ogun/wip` costs a colleague
+  nothing, and then the cap counts their branch and refuses to publish Ogun's work on
+  account of somebody else's — and the revision source had the same hole pointing the
+  other way, where a labelled pull request on `ogun/looks-real` got force-pushed over.
+
+  The third option is the record. `changes.branch` is written by this publisher after a
+  push succeeds and by nothing else, so it is a fact about what Ogun *did*: no credential
+  change moves it and no stranger can forge it. The read stays live, as this record
+  requires — the question is now "of the pull requests open right now, how many are on a
+  branch this project recorded?", which is a join across a boundary neither side can cross
+  alone. The runner lists the open head branches with the credential and posts them to
+  `POST /api/runs/:id/branches`; the control plane does the join and returns the subset.
+
+  Two asymmetries fall out of it, and they are deliberate opposites. A branch with **no
+  record** is not counted, because the cap is a throttle rather than a boundary and
+  refusing to publish work that passed every gate on account of a missing row is worse
+  than being briefly loose; the revision filter makes the opposite call, because what it
+  would be wrong about is force-pushing over a stranger. A control plane that **could not
+  be asked** establishes no cap at all, and nothing is published on a guessed cap — the
+  same answer this record already gives for a config blob it could not read. An absent
+  record is evidence; an unreachable database is not.
 - **The policies are read from the blob at the pinned base**, like `tests.command` already
   is. The workspace is a tree the modifier can write, and a cap a patch can raise is not a
   cap. An unreadable config refuses rather than falling back to the defaults.
@@ -153,6 +188,34 @@ about the container applied one level out, and has no condition yet.
   allowlist, re-checked against a shape before use. Nothing here goes near a shell, so the
   quoting attack is already dead; argument injection is not — a ref beginning with `-` is
   an option to git, and `--upload-pack=<command>` on a push is arbitrary code.
+
+  [amended] **The name is the first commit's subject, slugified: no prefix, no run id.**
+  The superseded shape is `ogun/<worker>/<run>`. Once the cap and the revision filter read
+  the record (see the amendment above), the prefix had no job left — it was never evidence,
+  and a marker that is not evidence is noise in a branch list. `share-a-document-by-email`
+  tells a reader what the branch is for; `ogun/implement/3f2a9c1d` told them a run id.
+
+  **Built, never passed through, still holds — and it is doing more work now.** This
+  record's own next clause said a branch derived from something an agent wrote was "one
+  feature away". This is that feature: the subject is agent-authored, so the allowlist and
+  the shape re-check are no longer guarding project config, and the shape got *stricter*
+  rather than looser — one path component, no `/` at all, since the separators went with
+  the prefix. The end-to-end test commits `--upload-pack=touch <canary>` as a subject.
+
+  Two things leaned on the prefix and each needed its own answer. **"Never push to the
+  default branch"** was true by construction, because a ref under `ogun/` is not `main`;
+  it is now a comparison of the minted name against the project's default branch — which
+  is how `publishPatch` already wrote it, for the one case the construction missed, and is
+  strictly more correct than the shape it replaces. **Uniqueness** was the run id's job,
+  and re-running a failed job now mints a name that exists. `publish` pushes without
+  `--force`, so the publisher asks the remote whether the branch is there and the control
+  plane whether *this job* published it and at which commit (`changes.head_sha`, through
+  `GET /api/runs/:id/prior-publish`). Ours and untouched is updated in place under
+  `--force-with-lease`, reusing `revise`; everything else refuses and names the branch.
+  Rejected: a lease against whatever the remote currently reads, which is atomic but
+  proves nothing — it accepts a push that happened before the publisher looked, which is
+  exactly the human commit worth not destroying. Rejected too: minting `name-2`, which
+  answers a question nobody asked and leaves two pull requests for one job.
 - **The same git hardening as extraction.** `git am` runs hooks and refreshes the index,
   and a worktree shares `.git/config` and `core.hooksPath` with the repository it came
   from. `GIT_ENV`'s blanking of the host's global config is deliberately *not* applied to

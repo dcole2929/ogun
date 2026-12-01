@@ -981,7 +981,7 @@ test("a dispatched run's pull request is scannable from the list", () => {
             { outcome: 'dispatched' },
             {
               changed: true,
-              branch: 'ogun/implement/3f2a',
+              branch: 'share-a-document-by-email',
               prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
             },
           ),

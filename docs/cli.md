@@ -504,6 +504,20 @@ does register prints the cycle it feeds. It does **not** print whether this mach
 the credential it will need — `ogun connect list` answers that, and a source with none
 polls, refuses, and records the command that fixes it.
 
+It also names, in yellow, the lines in that file this build does not act on: a
+`policies:` key with no implementation (`inertPolicies`), a source still written as
+`team:` + `filter:`, and a source **condition key that has been retired**. All three are
+accepted and all three keep working — a stored source config this build cannot parse is one
+the poller *skips*, so refusing a dead key would stop a source instead of reporting it. The
+cost of that kindness is that nothing would otherwise ever tell you, so sync does, at the
+one moment you are looking at the file.
+
+Retired today: **`conditions.branchPrefix`** on a `github` source. It decided whether a pull
+request was Ogun's, and a branch name is a convention anybody with push access can satisfy —
+a pull request on `ogun/looks-real` with the label on it got force-pushed over. That question
+is now answered against `changes.branch`, the branch Ogun recorded publishing, and minted
+branches carry no prefix at all, so the key has nothing left to mean. Delete the line.
+
 A skill or worker only reaches an automated run once it is **on the default branch** — the
 workspace is a clone at a pinned SHA, not your working copy. Sync says so when the tree is
 dirty.

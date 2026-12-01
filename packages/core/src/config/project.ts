@@ -395,14 +395,15 @@ export const policiesSchema = z.object({
    * Whether Ogun may write to the project's default branch. It may not, and `true` is a
    * value this build accepts and does not implement.
    *
-   * The publisher builds every branch as `ogun/<worker>/<runid>` and pushes
-   * `HEAD:refs/heads/<that>`, so "never the default branch" is true by construction for
-   * any project whose default branch is not itself under `ogun/`. `publishPatch` checks
-   * the policy anyway, for the one case construction does not cover — a default branch
-   * literally named `ogun/<worker>/<runid>`, which is a legal ref. That check is a
-   * backstop, it is tested, and it is written against this flag rather than against the
-   * prefix so that a direct-push path, if one is ever built, finds the gate already in
-   * the right shape.
+   * The publisher builds every branch out of the first commit's subject and pushes
+   * `HEAD:refs/heads/<that>`. It used to build `ogun/<worker>/<runid>`, which made "never
+   * the default branch" true by construction for any project whose default branch was not
+   * itself under `ogun/` — so `publishPatch`'s check against the policy was a backstop for
+   * that one exotic project. It is not a backstop any more: without a prefix, a commit
+   * subject that slugifies to the default branch's name is an ordinary thing to write, so
+   * the check is the rule rather than a guard on a corner of it. Written against this flag
+   * rather than against a name, so that a direct-push path, if one is ever built, finds
+   * the gate already in the right shape.
    *
    * The consequence for a reader is the part worth stating here rather than only in
    * `publishPatch`: setting this `true` does not make Ogun push. It opens a draft pull
@@ -485,7 +486,7 @@ export function inertPolicies(policies: Policies): string[] {
   if (policies.directPush) {
     notes.push(
       'policies.directPush: true has no implementation — Ogun always opens a draft pull ' +
-        'request from an `ogun/<worker>/<run>` branch and never pushes to the default ' +
+        'request from a branch named after the work, and never pushes to the default ' +
         'branch. The setting is a gate, and its only implemented value is the closed one.',
     )
   }

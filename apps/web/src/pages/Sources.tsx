@@ -35,9 +35,17 @@ import { useProjectScope } from '../scope.tsx'
 export function ConditionSummary({ conditions }: { conditions: SourceConditions }) {
   /**
    * A github source admits a pull request, not a ticket, so it has a different sentence
-   * and not a sparser version of the same one. Repositories rather than a team, one label
-   * rather than three lists, and a branch prefix — which is the condition worth putting
-   * on screen, because it is the one that keeps Ogun off everybody else's branches.
+   * and not a sparser version of the same one. Repositories rather than a team, and one
+   * label rather than three lists.
+   *
+   * **The branch condition is gone from the line because it is gone from the config.** It
+   * used to read "branches under `ogun/`" and that was the sentence worth putting on
+   * screen, on the grounds that it was what kept Ogun off everybody else's branches. It
+   * was not: a prefix is a convention anybody with push access can satisfy. What keeps
+   * Ogun off somebody else's branch now is its own record of what it published, which is
+   * not a condition a person configures and so has nothing to render. Saying "opened by
+   * Ogun" instead would be a line that looks configurable and is not — this says what is
+   * in the file, and the record is explained where it is enforced.
    */
   if (isGithubConditions(conditions)) {
     return (
@@ -45,8 +53,7 @@ export function ConditionSummary({ conditions }: { conditions: SourceConditions 
         repo <strong>{conditions.repos.join(', ')}</strong>
         {' · label '}
         <strong>{conditions.label}</strong>
-        {' · branches under '}
-        <strong>{conditions.branchPrefix}</strong>
+        {' · on branches Ogun published'}
         {!conditions.includeDrafts && <> · not drafts</>}
       </span>
     )
@@ -77,7 +84,7 @@ export function ConditionSummary({ conditions }: { conditions: SourceConditions 
 const searchableConditions = (conditions: SourceConditions | null): string => {
   if (!conditions) return ''
   if (isGithubConditions(conditions)) {
-    return [...conditions.repos, conditions.label, conditions.branchPrefix].join(' ')
+    return [...conditions.repos, conditions.label].join(' ')
   }
   return [
     ...conditions.team,

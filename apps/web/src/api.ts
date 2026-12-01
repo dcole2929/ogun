@@ -542,7 +542,12 @@ export type GithubConditions = {
   repos: string[]
   /** One label, not the three-way set a linear source filters on. */
   label: string
-  branchPrefix: string
+  /**
+   * There is no `branchPrefix` here any more, and that is the answer to "where did the
+   * branch condition go". Whose a pull request is, is decided against `changes.branch` —
+   * what Ogun recorded publishing — rather than against a branch name anybody with push
+   * access can choose. It is not a condition somebody can configure, so it is not a field.
+   */
   includeDrafts: boolean
 }
 

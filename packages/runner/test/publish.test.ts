@@ -8,7 +8,12 @@ import { promisify } from 'node:util'
 import { test } from 'node:test'
 import { policiesSchema, type Policies, type RunOutcome } from '@ogun/core'
 import { extractPatch } from '../src/patch.ts'
-import { BRANCH_PREFIX, branchFor, publishPatch, type PublishRemote } from '../src/publish.ts'
+import {
+  branchFor,
+  publishPatch,
+  type PriorPublish,
+  type PublishRemote,
+} from '../src/publish.ts'
 import { materializeWorkspace } from '../src/workspace.ts'
 
 const run = promisify(execFile)
@@ -80,7 +85,10 @@ const modify = async (
 }
 
 type Recorded = {
-  counted: number
+  /** How many times the remote was asked what is open. */
+  listed: number
+  /** Each branch list sent to the control plane, so "it asked, and about what" is asserted. */
+  lookups: string[][]
   published: Array<{ branch: string; base: string; title: string; body: string }>
   /** Recorded so that "the publisher comments on nothing" is asserted and not assumed. */
   commented: Array<{ number: number; body: string }>
@@ -91,15 +99,47 @@ type Recorded = {
 }
 
 /**
+ * The world a publish happens in: what GitHub has open, and what Ogun recorded opening.
+ *
+ * These used to be one number, `open`, and collapsing them is exactly the bug the cap
+ * had. "Three pull requests are open on this repository" and "three of Ogun's pull
+ * requests are open" are different facts, and a fake that could only express the first
+ * could not express the case where a human pushed a branch called `ogun/wip`.
+ */
+type World = {
+  /** Head branches of every pull request open on the fake remote, Ogun's or not. */
+  openBranches?: string[]
+  /**
+   * What the control plane says it recorded publishing. Defaults to all of
+   * `openBranches`, so a test that only cares about the cap's arithmetic says nothing.
+   *
+   * `'unreachable'` is the third state and not a fourth list: the control plane could not
+   * be asked at all, which the publisher must not read as "none of these are yours".
+   */
+  recorded?: string[] | 'unreachable'
+  /**
+   * What this job already published to the branch about to be minted — the collision
+   * rule's input. Absent is "this job has published nothing", which is every first run.
+   *
+   * A real `PriorPublish`, not a convenience shorthand, because the three states are the
+   * whole substance of `collisionVerdict` and a fake that could only say yes or no could
+   * not express "recorded, but with no head to compare against".
+   */
+  prior?: PriorPublish
+  failUnlabel?: boolean
+}
+
+/**
  * The one implementation of `PublishRemote` that exists in tests, and the reason the seam
  * is a seam: no `gh`, no token, no network — but a real `git push`, so "published" means a
  * ref appeared on a remote and not that a spy was called.
  */
 const fakeRemote = (
-  opts: { open?: number; failUnlabel?: boolean } = {},
+  opts: World = {},
 ): { remote: PublishRemote; calls: Recorded } => {
   const calls: Recorded = {
-    counted: 0,
+    listed: 0,
+    lookups: [],
     published: [],
     commented: [],
     revised: [],
@@ -110,9 +150,27 @@ const fakeRemote = (
   return {
     calls,
     remote: {
-      async countOpenPullRequests() {
-        calls.counted += 1
-        return opts.open ?? 0
+      async openPullRequestBranches() {
+        calls.listed += 1
+        return opts.openBranches ?? []
+      },
+      /**
+       * Not faked. `repo` is the host checkout, which really does have the bare
+       * repository as its `origin`, so this is the production implementation running
+       * against a remote on disk — which means "the branch already exists" in a test
+       * below means a ref exists on a remote, not that a stub said so.
+       */
+      async headOf({ repo, branch }) {
+        const { stdout } = await run('git', [
+          '-C',
+          repo,
+          'ls-remote',
+          '--heads',
+          'origin',
+          '--',
+          `refs/heads/${branch}`,
+        ])
+        return stdout.trim().split(/\s+/)[0] || undefined
       },
       async publish({ from, branch, base, title, body }) {
         calls.published.push({ branch, base, title, body })
@@ -149,7 +207,7 @@ type Argument = Parameters<typeof publishPatch>[0]
 
 /** Everything `publishPatch` needs that is not about the case under test. */
 const publishing = async (
-  world: { open?: number; failUnlabel?: boolean } = {},
+  world: World = {},
 ): Promise<{
   fixture: Awaited<ReturnType<typeof factory>>
   calls: Recorded
@@ -177,6 +235,27 @@ const publishing = async (
     tests: { run: true, passed: true },
     policies: POLICIES(),
     remote,
+    /**
+     * The control plane's half of the cap, stubbed here for the reason the remote is: the
+     * join is between a live read of GitHub and `changes.branch`, and a unit test has
+     * neither a token nor a database.
+     *
+     * The default answers "all of them are ours", so a test about the cap's arithmetic
+     * does not have to restate ownership. `'unreachable'` returns `undefined`, which is
+     * the wire's way of saying the question could not be asked — a different thing from
+     * an empty list, and the publisher has to treat it differently.
+     */
+    recordedBranches: async (branches) => {
+      calls.lookups.push(branches)
+      const answer = world.recorded ?? world.openBranches ?? []
+      return answer === 'unreachable' ? undefined : answer
+    },
+    /**
+     * The job-scoped half. Absent in the world is `{ state: 'none' }` rather than a
+     * published row, because that is what a first run sees and a fixture should default
+     * to the ordinary case.
+     */
+    priorPublish: async () => world.prior ?? { state: 'none' },
   }
   return { fixture, calls, go: (more = {}) => publishPatch({ ...base, ...more }) }
 }
@@ -192,11 +271,25 @@ test('a modifier\'s work becomes a branch on the remote and a draft pull request
 
   assert.ok(published.pr, `expected a pull request, got: ${published.refused}`)
   assert.equal(published.pr!.url, 'https://github.test/ogun/pull/1')
-  assert.ok(published.pr!.branch.startsWith(BRANCH_PREFIX))
+  /**
+   * Named after the work, with no `ogun/` prefix and no run id. The fixture's one commit
+   * is "Correct the answer", so that is the branch — a name a person reading
+   * `git branch -r` learns something from.
+   */
+  assert.equal(published.pr!.branch, 'correct-the-answer')
+  // And the commit that was pushed comes back, because the control plane has to record
+  // it: without it a re-run of this job cannot prove the branch is still Ogun's.
+  assert.match(published.pr!.headSha, /^[0-9a-f]{40}$/)
+  assert.equal(
+    published.pr!.headSha,
+    (await git(fixture.origin, ['rev-parse', published.pr!.branch])).stdout.trim(),
+  )
 
   // The branch is on the remote with the agent's commit, message and authorship intact —
   // which is the entire reason extraction uses format-patch rather than a diff.
-  assert.deepEqual(await remoteBranches(fixture.origin), ['main', published.pr!.branch])
+  // `for-each-ref` sorts by refname, and the branch no longer carries a prefix that put
+  // it after `main`.
+  assert.deepEqual(await remoteBranches(fixture.origin), [published.pr!.branch, 'main'])
   const log = await git(fixture.origin, [
     'log',
     '-1',
@@ -234,8 +327,16 @@ test('publishing leaves the project\'s checkout exactly as it found it', async (
   )
   assert.equal((await git(fixture.repo, ['rev-parse', 'HEAD'])).stdout, headBefore)
 
-  const branches = (await git(fixture.repo, ['branch', '--list', 'ogun/*'])).stdout.trim()
-  assert.equal(branches, '', 'a local branch was left behind; the push is HEAD:refs/heads/…')
+  /**
+   * Every local branch, not a glob. This used to list `ogun/*`, which only worked while
+   * the publisher's branches were the only ones with that shape — without a prefix there
+   * is no pattern to match on, so the assertion is that the checkout still has exactly
+   * the branch it was cloned with.
+   */
+  const branches = (await git(fixture.repo, ['branch', '--format=%(refname:short)'])).stdout
+    .trim()
+    .split('\n')
+  assert.deepEqual(branches, ['main'], 'a local branch was left behind; the push is HEAD:refs/heads/…')
 
   const worktrees = (await git(fixture.repo, ['worktree', 'list'])).stdout.trim().split('\n')
   assert.equal(worktrees.length, 1, `a scratch worktree survived: ${worktrees.join(' | ')}`)
@@ -301,20 +402,99 @@ test('a run whose gate rejected the work is not published, patch on disk or not'
  * deciding whether to trust a worker.
  */
 test('the pr cap refuses on what is already open, and zero means publish nothing', async () => {
-  const atCap = await publishing({ open: 3 })
+  // Named the way branches are named now, which is also the point: nothing about these
+  // strings tells the cap whose they are. The record does.
+  const three = ['share-a-document-by-email', 'pin-the-sidebar', 'rename-the-helper']
+
+  const atCap = await publishing({ openBranches: three })
   const full = await atCap.go({ policies: POLICIES({ maxOpenPullRequests: 3 }) })
   assert.equal(full.pr, undefined)
   assert.match(full.refused!, /3 ogun pull request\(s\) are already open/)
   assert.equal(atCap.calls.published.length, 0)
   assert.equal(await remoteBranches(atCap.fixture.origin).then((b) => b.length), 1)
+  // The branches it asked the control plane about are the ones GitHub said were open —
+  // all of them, unfiltered, because the prefix is not what decides ownership any more.
+  assert.deepEqual(atCap.calls.lookups, [three])
 
-  const room = await publishing({ open: 2 })
+  const room = await publishing({ openBranches: three.slice(0, 2) })
   assert.ok((await room.go({ policies: POLICIES({ maxOpenPullRequests: 3 }) })).pr)
 
   const off = await publishing()
   const stopped = await off.go({ policies: POLICIES({ maxOpenPullRequests: 0 }) })
   assert.equal(stopped.pr, undefined)
   assert.match(stopped.refused!, /maxOpenPullRequests is 0/)
+})
+
+/**
+ * The product owner's complaint, as an assertion: *"there's nothing stopping a human from
+ * creating a branch with ogun/ prefix anyway."*
+ *
+ * Three pull requests are open and every one of them is named like Ogun's, so the old
+ * count — `startsWith('ogun/')` — made this project full. Only one is in `changes`. A cap
+ * that stops Ogun publishing because a colleague pushed `ogun/wip` is a cap enforcing
+ * somebody else's work against Ogun's quota, and the branch was never the evidence: the
+ * record is.
+ *
+ * The legacy case rides along in the same assertion deliberately. A pull request Ogun
+ * opened before `changes.branch` was filled, or one whose row was lost, is
+ * indistinguishable from a forged one here and is treated the same — not counted. That is
+ * the fail-*open* direction, and it is the right one for a throttle: refusing to publish
+ * work that passed every gate because a record is missing is worse than briefly allowing
+ * one pull request too many. The revision filter makes the opposite choice, because being
+ * wrong there means force-pushing over a stranger.
+ */
+test('a branch Ogun never recorded does not fill the cap, however it is named', async () => {
+  const world = {
+    openBranches: ['ogun/fixer/aaa1', 'ogun/wip', 'ogun/please-review'],
+    recorded: ['ogun/fixer/aaa1'],
+  }
+
+  const { calls, go } = await publishing(world)
+  const published = await go({ policies: POLICIES({ maxOpenPullRequests: 3 }) })
+  assert.ok(published.pr, `expected a publish, got: ${published.refused}`)
+  assert.equal(calls.published.length, 1)
+
+  // And the one recorded branch does still count: a cap of 1 is full.
+  const tight = await publishing(world)
+  const refused = await tight.go({ policies: POLICIES({ maxOpenPullRequests: 1 }) })
+  assert.equal(refused.pr, undefined)
+  assert.match(refused.refused!, /1 ogun pull request\(s\) are already open/)
+  assert.match(refused.refused!, /recorded publishing/)
+})
+
+/**
+ * The cap must not switch itself off when the control plane cannot be asked.
+ *
+ * `undefined` from the lookup is "I could not find out", which is not "none of these are
+ * yours". Reading it as the latter would count zero and publish, which means an outage
+ * silently removes the only bound on how many pull requests an unattended modifier can
+ * open — at the moment a runaway is least likely to be noticed. There is also no
+ * name-shaped rule left to fall back on: that was the `ogun/` prefix, and it is gone
+ * because it counted the wrong branches.
+ *
+ * So nothing is published, on exactly the reasoning `refuseBefore` already uses for a
+ * policy it could not read. The patch survives on disk. Note this is *not* the
+ * missing-record case above: an absent record is evidence, and an unreachable database is
+ * not, and the two sentences have to differ because one is fixed by looking at GitHub and
+ * the other by looking at the control plane.
+ */
+test('a cap that could not be established publishes nothing, rather than guessing', async () => {
+  const { calls, go } = await publishing({
+    openBranches: ['share-a-document-by-email'],
+    recorded: 'unreachable',
+  })
+
+  const refused = await go({ policies: POLICIES({ maxOpenPullRequests: 3 }) })
+  assert.equal(refused.pr, undefined)
+  assert.match(refused.refused!, /could not be established/)
+  assert.match(refused.refused!, /nothing is published on a guessed cap/)
+  assert.equal(calls.published.length, 0, 'a cap nobody knew still let a publish through')
+
+  // And it is a different sentence from the policy that could not be read, which is the
+  // other way the cap can be unknown (principle 6).
+  const noPolicy = await publishing()
+  const other = await noPolicy.go({ policies: undefined })
+  assert.notEqual(other.refused, refused.refused)
 })
 
 /**
@@ -329,7 +509,8 @@ test('a policy that could not be established publishes nothing', async () => {
   const result = await go({ policies: undefined })
   assert.equal(result.pr, undefined)
   assert.match(result.refused!, /could not be read/)
-  assert.equal(calls.counted, 0, 'the remote was consulted before the policy was known')
+  assert.equal(calls.listed, 0, 'the remote was consulted before the policy was known')
+  assert.deepEqual(calls.lookups, [], 'the control plane was consulted for a cap nobody knew')
   assert.equal(calls.published.length, 0)
 })
 
@@ -363,9 +544,13 @@ test('a patch that does not apply refuses, and cleans up after itself', async ()
  *
  * Nothing in the publisher goes near a shell, so the classic quoting attack is already
  * dead; what is not dead is argument injection. A ref beginning with `-` is read by git as
- * an option, and `--upload-pack=<command>` on a push is arbitrary code. A worker name is
- * project config today and a branch derived from something an agent wrote is one feature
- * away, so the property under test is about the function, not about today's inputs.
+ * an option, and `--upload-pack=<command>` on a push is arbitrary code.
+ *
+ * **This used to say "a branch derived from something an agent wrote is one feature
+ * away".** It is here: the name is the first commit's subject, which an agent wrote. So
+ * the hostile list is run through *both* inputs, and the shape it is checked against is
+ * the stricter one — a single component, because the worker/run separators went with the
+ * prefix.
  */
 test('a branch name cannot be made into an argument, a path, or an illegal ref', () => {
   const hostile = [
@@ -381,39 +566,96 @@ test('a branch name cannot be made into an argument, a path, or an illegal ref',
     '🙂',
     '',
   ]
-  for (const workerName of hostile) {
-    const branch = branchFor({ workerName, runId: '9f3c2a10-4b5e-4c1d-8a77-000000000001' })
-    assert.match(branch, /^ogun\/[a-z0-9][a-z0-9._-]*\/[a-z0-9]{4,}$/, `${workerName} -> ${branch}`)
-    assert.ok(!branch.includes('..'), branch)
-    assert.ok(!branch.split('/').some((part) => part.startsWith('-') || part.endsWith('.lock')))
+  for (const hostileInput of hostile) {
+    // Once as the commit subject an agent wrote, once as the worker name from config —
+    // both reach `branchFor` and neither is trusted.
+    for (const branch of [
+      branchFor({ subject: hostileInput, workerName: 'fixer' }),
+      branchFor({ workerName: hostileInput }),
+    ]) {
+      assert.match(branch, /^[a-z0-9][a-z0-9._-]*$/, `${hostileInput} -> ${branch}`)
+      assert.ok(!branch.includes('..'), branch)
+      assert.ok(!branch.includes('/'), branch)
+      assert.ok(!branch.startsWith('-') && !branch.endsWith('.lock'), branch)
+    }
   }
 
-  // Two runs of one worker never collide; one run always names itself the same way.
-  const a = branchFor({ workerName: 'fixer', runId: 'aaaaaaaa-0000-0000-0000-000000000001' })
-  const b = branchFor({ workerName: 'fixer', runId: 'bbbbbbbb-0000-0000-0000-000000000002' })
-  assert.notEqual(a, b)
-  assert.equal(a, branchFor({ workerName: 'fixer', runId: 'aaaaaaaa-0000-0000-0000-000000000001' }))
+  /**
+   * The subject wins over the worker name, and a subject that sanitizes to nothing falls
+   * through to it — the two rungs `branchFor` documents, asserted rather than assumed.
+   * `implement` is the third rung's neighbour: a worker with no subject at all.
+   */
+  assert.equal(branchFor({ subject: 'Share a document by email', workerName: 'implement' }), 'share-a-document-by-email')
+  assert.equal(branchFor({ subject: '🙂', workerName: 'implement' }), 'implement')
+  assert.equal(branchFor({ workerName: 'implement' }), 'implement')
+  assert.equal(branchFor({ subject: '...', workerName: '...' }), 'modifier')
+
+  /**
+   * **Two runs of the same work now name themselves the same way**, where the run id used
+   * to make them differ. That is the point of removing it, and it is why
+   * `collisionVerdict` exists — asserted here so the property is recorded as intended
+   * rather than discovered as a bug.
+   */
+  const first = branchFor({ subject: 'Correct the answer', workerName: 'fixer' })
+  const again = branchFor({ subject: 'Correct the answer', workerName: 'fixer' })
+  assert.equal(first, again)
 })
 
 test('git accepts every branch name the sanitizer produces', async () => {
-  for (const workerName of ['--upload-pack=x', 'Fix The Thing', 'a/b/c', 'ünïcode', '....lock']) {
-    const branch = branchFor({ workerName, runId: '9f3c2a10-4b5e-4c1d-8a77-000000000001' })
-    // Fully qualified, which is also the form the push uses: `check-ref-format` has no
-    // `--` of its own, and `refs/heads/…` is the one shape that cannot begin with a dash
-    // however the name was built.
-    await run('git', ['check-ref-format', `refs/heads/${branch}`])
+  for (const raw of ['--upload-pack=x', 'Fix The Thing', 'a/b/c', 'ünïcode', '....lock']) {
+    for (const branch of [branchFor({ subject: raw, workerName: 'fixer' }), branchFor({ workerName: raw })]) {
+      // Fully qualified, which is also the form the push uses: `check-ref-format` has no
+      // `--` of its own, and `refs/heads/…` is the one shape that cannot begin with a dash
+      // however the name was built.
+      await run('git', ['check-ref-format', `refs/heads/${branch}`])
+    }
   }
 })
 
-/** And end to end: a hostile worker name reaches the remote as an ordinary branch. */
-test('a hostile worker name publishes to an ordinary branch and runs nothing', async () => {
-  const { fixture, go } = await publishing()
+/**
+ * And end to end, through the input that is now the dangerous one: a **commit subject**
+ * an agent wrote becomes the branch name, so the canary is committed rather than
+ * configured.
+ *
+ * This test used to pass the hostile string as the worker name, which was the only route
+ * into `branchFor` when the branch was `ogun/<worker>/<run>`. The subject is the route
+ * now, and it is the worse one — a worker name is project config a person committed,
+ * while a commit subject is written by an agent inside a sandbox. Same assertion, harder
+ * input.
+ */
+test('a hostile commit subject publishes to an ordinary branch and runs nothing', async () => {
+  const fixture = await factory()
   const canary = join(fixture.root, 'EXECUTED')
-  const published = await go({ workerName: `--upload-pack=touch ${canary}` })
+  await modify(fixture.workspace.path, 'export const answer = 42\n', `--upload-pack=touch ${canary}`)
+  const extracted = await extractPatch({
+    workspace: fixture.workspace.path,
+    baseSha: fixture.baseSha,
+    destDir: join(fixture.root, 'patches'),
+  })
+  const { remote } = fakeRemote()
+
+  const published = await publishPatch({
+    repo: fixture.repo,
+    scratch: fixture.scratch,
+    runId: '9f3c2a10-4b5e-4c1d-8a77-000000000004',
+    workerName: 'fixer',
+    defaultBranch: 'main',
+    baseSha: fixture.baseSha,
+    patchRef: extracted.patch!.ref,
+    outcome: 'dispatched',
+    tests: { run: true, passed: true },
+    policies: POLICIES(),
+    remote,
+    recordedBranches: async () => [],
+    priorPublish: async () => ({ state: 'none' }),
+  })
 
   assert.ok(published.pr, published.refused)
-  assert.equal(existsSync(canary), false, 'the worker name was executed as a git option')
-  assert.match(published.pr!.branch, /^ogun\/upload-pack-touch-/)
+  assert.equal(existsSync(canary), false, 'the commit subject was executed as a git option')
+  // Asserted as properties rather than against a literal, because restating the expected
+  // string here would be a second copy of the sanitizer agreeing with itself.
+  assert.match(published.pr!.branch, /^upload-pack-touch-/)
+  assert.match(published.pr!.branch, /^[a-z0-9][a-z0-9._-]*$/)
   assert.ok((await remoteBranches(fixture.origin)).includes(published.pr!.branch))
 })
 
@@ -484,6 +726,10 @@ test('commit messages cannot escape the fence in the pull request body', async (
     tests: { run: true, passed: true },
     policies: POLICIES(),
     remote,
+    // Nothing is open on this fixture's remote, so the cap is satisfied whatever the
+    // answer is; the stubs exist because the parameters are required on purpose.
+    recordedBranches: async () => [],
+    priorPublish: async () => ({ state: 'none' }),
   })
   assert.ok(published.pr, published.refused)
 
@@ -525,6 +771,8 @@ test('a multi-commit branch is not titled after one of its commits', async () =>
     tests: { run: true, passed: true },
     policies: POLICIES(),
     remote,
+    recordedBranches: async () => [],
+    priorPublish: async () => ({ state: 'none' }),
   })
   assert.ok(published.pr, published.refused)
   assert.equal(calls.published[0]!.title, 'fixer: 2 commit(s)')
@@ -533,22 +781,151 @@ test('a multi-commit branch is not titled after one of its commits', async () =>
 })
 
 /**
- * `directPush: false` means Ogun proposes and never pushes to the default branch. The
- * `ogun/` prefix makes that true by construction for every ordinary project — this covers
- * the one case it does not: a project whose default branch is itself under `ogun/`, which
- * is a legal branch name and would otherwise be pushed to directly.
+ * `directPush: false` means Ogun proposes and never pushes to the default branch.
+ *
+ * This used to cover one exotic project — the `ogun/` prefix made the collision
+ * impossible unless the default branch was itself under `ogun/`. Without the prefix it is
+ * ordinary: a branch named after the work can be named anything a commit subject
+ * slugifies to, `main` included. So the guard now does real work for every project, and
+ * it does it by comparing against `input.defaultBranch` by name rather than by relying on
+ * a shape that happened to exclude it.
  */
-test('a default branch that collides with a published branch is refused, not pushed to', async () => {
-  const { calls, go } = await publishing()
-  const branch = branchFor({
-    workerName: 'fixer',
-    runId: '9f3c2a10-4b5e-4c1d-8a77-000000000001',
-  })
+test('a default branch that collides with the minted branch is refused, not pushed to', async () => {
+  const { calls, fixture, go } = await publishing()
+  // Exactly what this fixture's one commit ("Correct the answer") mints.
+  const branch = branchFor({ subject: 'Correct the answer', workerName: 'fixer' })
   const result = await go({ defaultBranch: branch })
   assert.equal(result.pr, undefined)
   assert.match(result.refused!, /default branch/)
   assert.match(result.refused!, /directPush/)
   assert.equal(calls.published.length, 0)
+  // Nothing reached the remote, which is the half that matters: a refusal that had
+  // already pushed would be the failure §4.6 promises cannot happen.
+  assert.deepEqual(await remoteBranches(fixture.origin), ['main'])
+})
+
+/**
+ * Name collisions, which the run id used to make unreachable and `rerun-a-failed-run`
+ * makes likely: re-running a failed job creates a new `runs` row for the same job, the
+ * agent writes much the same commit subject, and `branchFor` mints the same name.
+ *
+ * `publish` pushes without `--force` and would fail with a message about a ref that
+ * exists. These assert the three answers `collisionVerdict` gives instead, and the fake's
+ * `headOf` is the real implementation against a real bare repository — so "the branch
+ * already exists" here means a ref exists on a remote.
+ */
+test('a re-run updates the branch it already published, under a lease', async () => {
+  /**
+   * One world, mutated between the two publishes, because that is what actually happens:
+   * the first run leaves a `changes` row and the second run's lookup finds it. Two
+   * separate fixtures would be two separate remotes and could not express a collision.
+   */
+  const world: World = {}
+  const { fixture, calls, go } = await publishing(world)
+
+  // The first publish, which is an ordinary one: the branch does not exist yet.
+  const first = await go()
+  assert.ok(first.pr, first.refused)
+  assert.equal(first.pr!.branch, 'correct-the-answer')
+  assert.equal(calls.published.length, 1)
+  assert.equal(calls.revised.length, 0, 'a first publish force-pushed')
+  assert.equal(first.warning, undefined, 'a first publish warned about a collision')
+
+  /**
+   * And the re-run. Same job, so the control plane now reports the branch and the head
+   * the first publish left on it — and the branch really is on the remote, at that
+   * commit, because the first publish put it there.
+   */
+  world.prior = {
+    state: 'published',
+    headSha: first.pr!.headSha,
+    prUrl: first.pr!.url,
+  }
+  const again = await go()
+
+  assert.ok(again.pr, again.refused)
+  assert.equal(again.pr!.branch, 'correct-the-answer')
+  // Updated in place: no second pull request, which is the bug a unique name would hide
+  // by opening one.
+  assert.equal(calls.published.length, 1, 'a re-run opened a second pull request')
+  assert.deepEqual(calls.revised, [
+    { branch: 'correct-the-answer', expect: first.pr!.headSha },
+  ])
+  // The url is the first pull request's, because it is the same pull request.
+  assert.equal(again.pr!.url, first.pr!.url)
+  // And the timeline says what happened, since nothing else would: a re-run that
+  // silently moved somebody's branch is the thing worth one sentence.
+  assert.match(again.warning!, /updated in place rather than opened again/)
+  assert.match(again.warning!, /correct-the-answer/)
+  // The cap was not consulted, because a re-run opens no pull request.
+  assert.equal(calls.listed, 1, 'the re-run counted the cap it cannot affect')
+
+  assert.deepEqual(await remoteBranches(fixture.origin), ['correct-the-answer', 'main'])
+})
+
+/**
+ * The refusals, which are the half that protects somebody else's work. All three decline
+ * to force-push and each says something different, because the remedies differ: delete
+ * the branch, go and look at who pushed, or merge what is there.
+ */
+test('a branch that exists and is not provably ours is never overwritten', async () => {
+  /** Somebody else's branch under a name Ogun would pick. */
+  const theirs = await publishing({ prior: { state: 'none' } })
+  await git(theirs.fixture.repo, ['branch', 'correct-the-answer'])
+  await git(theirs.fixture.repo, ['push', '--quiet', 'origin', 'correct-the-answer'])
+  const refusedTheirs = await theirs.go()
+  assert.equal(refusedTheirs.pr, undefined)
+  assert.match(refusedTheirs.refused!, /no record of publishing it/)
+  assert.match(refusedTheirs.refused!, /correct-the-answer/)
+  assert.equal(theirs.calls.revised.length, 0, 'somebody else\'s branch was force-pushed')
+  // The ref on the remote is exactly where they left it.
+  assert.equal(
+    (await git(theirs.fixture.origin, ['rev-parse', 'correct-the-answer'])).stdout.trim(),
+    theirs.fixture.baseSha,
+  )
+
+  /** Ours, but somebody has pushed to it since Ogun left. */
+  const moved = await publishing({
+    prior: { state: 'published', headSha: 'f'.repeat(40), prUrl: 'https://github.test/p/1' },
+  })
+  await git(moved.fixture.repo, ['branch', 'correct-the-answer'])
+  await git(moved.fixture.repo, ['push', '--quiet', 'origin', 'correct-the-answer'])
+  const refusedMoved = await moved.go()
+  assert.equal(refusedMoved.pr, undefined)
+  assert.match(refusedMoved.refused!, /somebody has pushed to it since/)
+  assert.equal(moved.calls.revised.length, 0)
+
+  /** Ours, recorded before `changes.head_sha` existed — recorded, but unprovable. */
+  const legacy = await publishing({
+    prior: { state: 'published', headSha: null, prUrl: 'https://github.test/p/1' },
+  })
+  await git(legacy.fixture.repo, ['branch', 'correct-the-answer'])
+  await git(legacy.fixture.repo, ['push', '--quiet', 'origin', 'correct-the-answer'])
+  const refusedLegacy = await legacy.go()
+  assert.equal(refusedLegacy.pr, undefined)
+  assert.match(refusedLegacy.refused!, /no head commit was recorded/)
+  assert.equal(legacy.calls.revised.length, 0)
+
+  /** And a control plane that could not be asked refuses too, with its own sentence. */
+  const blind = await publishing({
+    prior: { state: 'unknown', detail: 'the control plane answered 503' },
+  })
+  await git(blind.fixture.repo, ['branch', 'correct-the-answer'])
+  await git(blind.fixture.repo, ['push', '--quiet', 'origin', 'correct-the-answer'])
+  const refusedBlind = await blind.go()
+  assert.equal(refusedBlind.pr, undefined)
+  assert.match(refusedBlind.refused!, /could not be established/)
+  assert.match(refusedBlind.refused!, /503/)
+  assert.equal(blind.calls.revised.length, 0)
+
+  // Four refusals, four sentences. Reporting them alike would hide which remedy applies.
+  const reasons = new Set([
+    refusedTheirs.refused,
+    refusedMoved.refused,
+    refusedLegacy.refused,
+    refusedBlind.refused,
+  ])
+  assert.equal(reasons.size, 4, 'two collision refusals are reported with one sentence')
 })
 
 /** A base that is not an object name never reaches `git worktree add` as a revision. */

@@ -18,7 +18,7 @@ import { test } from 'node:test'
  * number into a string.
  *
  * The method under test is `comment`, which is the one that exists and is not yet called
- * by anything. `countOpenPullRequests` and `publish` are left to the seam's own tests for
+ * by anything. `openPullRequestBranches`, `headOf` and `publish` are left to the seam's own tests for
  * now: this file is the place to add them, and a fake `gh` that has to also impersonate
  * `git push` to a real remote is the fixture `publish.test.ts` already is.
  */

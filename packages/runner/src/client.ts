@@ -1,5 +1,10 @@
 import type { ClaimedJob, CredentialOutlook, RunEvent, RunReport } from '@ogun/core'
-import { claimResponseSchema } from '@ogun/core'
+import {
+  branchLookupResponseSchema,
+  claimResponseSchema,
+  priorPublishResponseSchema,
+} from '@ogun/core'
+import type { PriorPublish } from './publish.ts'
 
 /** One compact record per known finding, plus its full body keyed by fingerprint. */
 export type FindingsHistory = {
@@ -115,6 +120,69 @@ export class ControlPlane {
     return body.index.length > 0 ? body : null
   }
 
+  /**
+   * Of these branches, which ones has this project recorded publishing?
+   *
+   * The half of the open pull request cap this process cannot answer. The runner holds
+   * the credential and can list what is open on the remote right now; `changes.branch` —
+   * the record of what Ogun actually pushed — is in the database, which this class is the
+   * only way to reach (§3). So the runner asks, with the branch names GitHub just gave it.
+   *
+   * **`undefined` rather than a throw, and rather than an empty list.** The caller's
+   * fallback is the old rule, counting by branch prefix, and it needs to be able to tell
+   * "the control plane says none of these are ours" from "the control plane did not
+   * answer". An empty array is the first; `undefined` is the second. A throw would be a
+   * third behaviour for a question whose answer only tunes a cap, in a method whose
+   * caller is already wrapped — see `publishIfReady`.
+   *
+   * Parsed rather than cast, like `claim`. A control plane that answered something else —
+   * an HTML error page from a proxy, a build that does not have this route — must read as
+   * "did not answer" and not as "nothing of yours is open", which is the reading that
+   * would quietly switch the cap off.
+   */
+  async recordedBranches(runId: string, branches: string[]): Promise<string[] | undefined> {
+    try {
+      const res = await fetch(`${this.#baseUrl}/api/runs/${runId}/branches`, {
+        method: 'POST',
+        headers: this.#headers,
+        body: JSON.stringify({ branches }),
+      })
+      if (!res.ok) return undefined
+      return branchLookupResponseSchema.parse(await res.json()).recorded
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * What this run's job already published to `branch` — the fact that decides whether a
+   * branch of that name may be force-pushed.
+   *
+   * Every failure becomes `{ state: 'unknown' }` with the reason attached, rather than a
+   * throw or an optimistic empty answer, because the publisher's three cases are all
+   * meaningfully different and only one of them licenses an overwrite. An outage must
+   * read as "could not find out" and refuse; reading it as "nothing published here" would
+   * also refuse, but with a sentence pointing a person at the wrong thing.
+   */
+  async priorPublish(runId: string, branch: string): Promise<PriorPublish> {
+    const url = `${this.#baseUrl}/api/runs/${runId}/prior-publish?branch=${encodeURIComponent(branch)}`
+    try {
+      const res = await fetch(url, { headers: this.#headers })
+      if (!res.ok) {
+        return { state: 'unknown', detail: `the control plane answered ${res.status}` }
+      }
+      const body = priorPublishResponseSchema.parse(await res.json())
+      return body.publish
+        ? { state: 'published', headSha: body.publish.headSha, prUrl: body.publish.prUrl }
+        : { state: 'none' }
+    } catch (err) {
+      return {
+        state: 'unknown',
+        detail: err instanceof Error ? err.message.slice(0, 200) : String(err),
+      }
+    }
+  }
+
   async started(runId: string, fields: Record<string, unknown>): Promise<void> {
     await this.post(`/api/runs/${runId}/started`, fields)
   }
@@ -140,8 +208,21 @@ export class ControlPlane {
    * the time this runs the pull request is already open, so a failure here is a record
    * that is behind rather than work that was lost.
    */
-  async published(runId: string, branch: string, prUrl: string): Promise<void> {
-    await this.post(`/api/runs/${runId}/published`, { branch, prUrl })
+  async published(
+    runId: string,
+    branch: string,
+    prUrl: string,
+    /**
+     * The commit that was pushed. Optional on the wire so an older control plane ignores
+     * it; see `changes.head_sha` for what a null column costs a later re-run.
+     */
+    headSha?: string,
+  ): Promise<void> {
+    await this.post(`/api/runs/${runId}/published`, {
+      branch,
+      prUrl,
+      ...(headSha ? { headSha } : {}),
+    })
   }
 
   async health(): Promise<boolean> {

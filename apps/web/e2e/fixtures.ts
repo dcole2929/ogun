@@ -147,7 +147,6 @@ export const SOURCES = {
       conditions: {
         repos: ['acme/api'],
         label: 'ogun-revise',
-        branchPrefix: 'ogun/',
         includeDrafts: true,
       },
       health: {
@@ -289,7 +288,7 @@ export const RUNS = {
       { outcome: 'dispatched' },
       {
         changed: true,
-        branch: 'ogun/implement/3f2a9c',
+        branch: 'share-a-document-by-email',
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
       },
     ),
@@ -472,7 +471,7 @@ export const RUN_WITH_EVENTS = {
     changes: [
       {
         id: 'ch-1',
-        branch: 'ogun/implement/15ad22c',
+        branch: 'share-a-document-by-email',
         filesChanged: 2,
         testsPassed: true,
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
