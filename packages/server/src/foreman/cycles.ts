@@ -17,6 +17,12 @@ import {
   type ModifierReadiness,
 } from './admission.ts'
 import { projectPolicies } from './policies.ts'
+import {
+  announceWithheld,
+  queueBrake,
+  type QueueBrake,
+  type WithheldNotice,
+} from './backpressure.ts'
 
 const { coverage, cycleRuns, cycles, jobs, projects, runs, skills, workers } = schema
 
@@ -66,6 +72,26 @@ export type StartCycleRunInput = {
    * are still there behind it.
    */
   credentials?: FleetCredentials
+  /**
+   * A person is waiting for this one, so the enqueue brake does not apply to it.
+   *
+   * `ogun trigger` and the UI's run button are the callers that set it, and the exemption
+   * is the whole reason the flag exists rather than being read off `trigger`. Somebody who
+   * has just built the missing image and wants to see a job move is the one caller whose
+   * work is *not* another copy of what is already queued — they are testing whether the fix
+   * took — and a brake that answers them "withheld" is a brake they will go and remove. A
+   * person is also bounded by their own patience, which is exactly the property cron and a
+   * source poll lack: those two can repeat the same unservable batch every night for a
+   * month, which is the accumulation `queueBrake` exists to stop.
+   *
+   * Explicit rather than inferred from the trigger string. `trigger` is a label for the
+   * ledger — `cron`, `cron:missed`, `source:<name>`, `manual` — and a guard that switched
+   * itself off by matching one of those values would be one `rerun` or `replay` away from
+   * silently exempting an automated path. Defaulting to braked is the direction to be wrong
+   * in: a missing flag means a halt that somebody notices, not an unbounded queue nobody
+   * does.
+   */
+  byHand?: boolean
 }
 
 /**
@@ -76,6 +102,11 @@ export type StartCycleRunInput = {
  * Admission runs here, before a job is ever queued. A refused node still gets a job row
  * in `skipped` and a coverage row saying why — principle 6: "didn't run" must be a
  * recorded fact, not an absence.
+ *
+ * The enqueue brake runs here too, after admission and for the same reason in the same
+ * place: a node withheld because this project's queue is already `WITHHOLD_AFTER_BATCHES`
+ * deep in work nothing can claim is written `skipped` with a `withheld` coverage row,
+ * rather than becoming one more copy of a job that cannot start (§4.3, `queueBrake`).
  */
 export async function startCycleRun(
   db: Db,
@@ -113,6 +144,20 @@ export async function startCycleRun(
    * type is what stops one appearing here later.
    */
   const { policies } = await projectPolicies(db, cycle.projectId)
+
+  /**
+   * The queue this project has already been handed, read once and outside the transaction
+   * on the same terms as readiness and policies above: it is a property of the project
+   * rather than of a node, every node here belongs to one project, and a brake re-read per
+   * node would let a claim landing mid-graph produce a run whose nodes disagree about the
+   * same backlog.
+   *
+   * Outside *and before* the transaction is also what keeps a wide cycle from tripping
+   * itself — the nodes about to be inserted are not in the snapshot, so four modifiers
+   * waiting on one image count as the one occasion they are.
+   */
+  const brake = input.byHand ? undefined : await queueBrake(db, cycle.projectId)
+  const withheld: WithheldNotice['nodes'] = []
 
   const created = await db.transaction(async (tx) => {
     const [cycleRun] = await tx
@@ -165,7 +210,48 @@ export async function startCycleRun(
           )
         : ({ allowed: false, reason: 'worker disabled' } as const)
 
-      const state: JobState = !verdict.allowed ? 'skipped' : dependsOn.length ? 'blocked' : 'queued'
+      /**
+       * What a machine would have to advertise to claim this node, computed before the
+       * insert rather than inside it because the brake is a question about it. See the
+       * `requires` column below for why it is snapshotted onto the job at all.
+       */
+      const requires = workerRequirements({
+        runtime: worker.runtime as WorkerConfig['runtime'],
+        sandbox: worker.sandbox as WorkerConfig['sandbox'],
+        ...requiresOf(worker.config),
+      })
+
+      /**
+       * The brake, asked **after** admission, only of a node admission allowed, and only of
+       * a node that would be enqueued *now*.
+       *
+       * After admission because several refusals can be true at once and the order decides
+       * which sentence a person is left holding — the same reasoning the modifier gates
+       * above are ordered by. A worker whose breaker is open or whose credential has lapsed
+       * has a problem of its own, and telling that reader about a backed-up queue would send
+       * them to a machine to install a capability the worker could still not use.
+       *
+       * Not folded *into* `admit`, though it ends in the same job state. `admit` answers
+       * "may this worker run at all", from the worker, the project's policies and the
+       * fleet's credentials; this answers "should Ogun make more of this", from the queue and
+       * the job's own requirements — which `admit` has never been given and would have to
+       * grow a parameter and a scope to hold.
+       *
+       * And only entry nodes, because a node with dependencies is not being enqueued here:
+       * it is written `blocked`, and whether it is ever handed to the queue is decided hours
+       * later by `releasePass`, which asks the brake itself. Judging it now would be judging
+       * it on a fleet and a queue that have nothing to do with the moment it is released —
+       * and it would overwrite the sentence that matters when its dependency *declines*,
+       * which is a fact that has not happened yet. A ticket pipeline whose evaluator refuses
+       * the work has to read "dependency scope declined the work" on the nodes behind it, not
+       * "the queue is backed up".
+       */
+      const braked =
+        verdict.allowed && dependsOn.length === 0 ? brake?.verdict(requires) : undefined
+      if (braked) withheld.push({ worker: worker.name, ...braked })
+
+      const state: JobState =
+        !verdict.allowed || braked ? 'skipped' : dependsOn.length ? 'blocked' : 'queued'
       /**
        * The prompt layers, most specific first (§5.1). The skill's own `default_prompt`
        * from its agents/*.yaml is the base — it was being stored by sync and then never
@@ -204,12 +290,12 @@ export async function startCycleRun(
            * reason `prompt` and `workerName` are: the claim query is a single statement
            * against `jobs`, and a run's requirements must be the ones it was created
            * with rather than whatever `ogun project sync` wrote since.
+           *
+           * Stored even on a node the brake withheld, which never reaches a claim query:
+           * the row is the record of what this node *would* have needed, and it is what
+           * makes "three batches waiting on this label" readable off the queue later.
            */
-          requires: workerRequirements({
-            runtime: worker.runtime as WorkerConfig['runtime'],
-            sandbox: worker.sandbox as WorkerConfig['sandbox'],
-            ...requiresOf(worker.config),
-          }),
+          requires,
           state,
         })
         .returning()
@@ -226,8 +312,15 @@ export async function startCycleRun(
         // from the moment the batch does so a crashed run leaves evidence it was
         // supposed to happen, but calling it not-selected would be a false entry in
         // the one table whose entire job is to be true (principle 6).
-        outcome: verdict.allowed ? 'pending' : 'refused',
-        ...(verdict.allowed ? {} : { reason: verdict.reason }),
+        //
+        // `withheld` is kept apart from `refused` because the two send a reader to
+        // different places: `refused` is a verdict about this worker and its remedy is on
+        // the Workers page, while a withheld node has nothing wrong with it and the remedy
+        // is a capability on a machine. This is also the only evidence the batch that did
+        // not happen leaves behind — the jobs it would have duplicated are at least
+        // visible on the Runs page; a cycle that quietly enqueued nothing is not.
+        outcome: braked ? 'withheld' : verdict.allowed ? 'pending' : 'refused',
+        ...(braked ? { reason: braked.reason } : verdict.allowed ? {} : { reason: verdict.reason }),
       })
     }
 
@@ -238,8 +331,9 @@ export async function startCycleRun(
    * The sweep that `finalize` does after a job ends, done once here for the jobs that
    * ended before they began.
    *
-   * Admission runs above, and a node it refuses is written straight to `skipped` — a
-   * terminal state, reached without any job ever finishing. `releaseDependents` is called
+   * Admission runs above — and the brake beside it — and a node that either of them stops
+   * is written straight to `skipped`: a terminal state, reached without any job ever
+   * finishing. `releaseDependents` is called
    * from exactly one place, `finalizeRun`, and that place is only reached by a job that
    * *ran*. So a cycle whose entry node was refused left every node behind it on `blocked`
    * with nothing in the system that would ever look at them again, and the cycle run
@@ -256,6 +350,35 @@ export async function startCycleRun(
    */
   await releaseDependents(db, created.cycleRunId)
   await finalizeCycleIfDone(db, created.cycleRunId)
+
+  /**
+   * Say it out loud, once per batch rather than once per node, on the one seam a channel
+   * can be put behind later (`announceWithheld`).
+   *
+   * After the commit and never inside the transaction: the coverage rows are the durable
+   * record and the message is a courtesy, so a notifier that throws or blocks must not be
+   * able to roll back a cycle run. Guarded here for the same reason — a cycle that ran is
+   * not undone by failing to talk about it.
+   *
+   * The project is looked up only on this path. Every other caller of this function needs
+   * the id and not the slug, and a query on the happy path to label a message that is
+   * usually not sent is a query for nothing.
+   */
+  if (withheld.length > 0) {
+    try {
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, cycle.projectId),
+        columns: { slug: true },
+      })
+      announceWithheld({
+        project: project?.slug ?? cycle.projectId,
+        cycle: cycle.name,
+        nodes: withheld,
+      })
+    } catch (err) {
+      console.error('[foreman] could not report withheld nodes', err)
+    }
+  }
   return created
 }
 
@@ -321,12 +444,59 @@ async function declinedNodes(db: Db, cycleRunId: string): Promise<Set<string>> {
 export async function releaseDependents(db: Db, cycleRunId: string): Promise<string[]> {
   const released: string[] = []
   const bound = await db.$count(jobs, eq(jobs.cycleRunId, cycleRunId))
+  /**
+   * **Release is the other moment a job is enqueued, so it is the other place the brake is
+   * asked** (§4.3, `queueBrake`). `startCycleRun` only ever hands the queue a graph's entry
+   * nodes; every other node arrives here, hours later, when its dependencies have gone
+   * terminal — and for a ticket pipeline that is where the work with the hard requirements
+   * is. `implement` needs the project image; `scope` and `plan` do not. Braking only at
+   * creation would therefore leave the pipeline that actually accumulates untouched: scope
+   * and plan would succeed every night, spending two agent runs each time, and queue one
+   * more `implement` that nothing can claim.
+   *
+   * One snapshot for every pass, not one per pass, for the same reason `startCycleRun`
+   * takes one per run: a graph released in three layers against three readings of the fleet
+   * could withhold the second layer and admit the third.
+   */
+  const brake = await releaseBrake(db, cycleRunId)
   for (let pass = 0; pass < bound; pass++) {
-    const moved = await releasePass(db, cycleRunId)
+    const moved = await releasePass(db, cycleRunId, brake)
     released.push(...moved.queued)
     if (!moved.queued.length && !moved.skipped.length) break
   }
   return released
+}
+
+/**
+ * The brake for a release, or `undefined` when this run is one a person asked for.
+ *
+ * The exemption is the same one `StartCycleRunInput.byHand` carries and it has to be
+ * re-derived here, because the caller at this point is `finalizeRun` — a job reporting, with
+ * no idea who started the batch three hours ago. `cycle_runs.trigger` is the frozen record
+ * of that, written when the run was created and never rewritten, so it is the only witness
+ * left. Matching `manual` against it is the string comparison `byHand` exists to avoid at
+ * the creation site, and it is the honest cost of asking the question at a moment the asker
+ * is gone: **a new by-hand trigger value — a rerun, a replay — has to be added here too, or
+ * it silently becomes a braked path.**
+ *
+ * A missing cycle run brakes rather than exempts: it is a row that was deleted mid-release,
+ * and the direction to be wrong in is the one that holds work back rather than the one that
+ * fills a queue nothing can drain.
+ */
+async function releaseBrake(db: Db, cycleRunId: string): Promise<QueueBrake | undefined> {
+  const run = await db.query.cycleRuns.findFirst({
+    where: eq(cycleRuns.id, cycleRunId),
+    columns: { trigger: true },
+  })
+  if (run?.trigger === 'manual') return undefined
+  // From a job rather than from the cycle run, which carries a `cycleId` and not a project.
+  // Every job of a run belongs to the same project, so the first one is the project.
+  const [job] = await db
+    .select({ projectId: jobs.projectId })
+    .from(jobs)
+    .where(eq(jobs.cycleRunId, cycleRunId))
+    .limit(1)
+  return job ? await queueBrake(db, job.projectId) : undefined
 }
 
 /**
@@ -337,6 +507,8 @@ export async function releaseDependents(db: Db, cycleRunId: string): Promise<str
 async function releasePass(
   db: Db,
   cycleRunId: string,
+  /** Absent for a run a person asked for, and for a run with no jobs — see `releaseBrake`. */
+  brake?: QueueBrake,
 ): Promise<{ queued: string[]; skipped: string[] }> {
   const skipped: string[] = []
   const all = await db.select().from(jobs).where(eq(jobs.cycleRunId, cycleRunId))
@@ -386,6 +558,43 @@ async function releasePass(
               : `dependency ${b.edge.from} did not succeed`,
           )
           .join('; '),
+      })
+      continue
+    }
+
+    /**
+     * The dependency said go, and the queue says not another one.
+     *
+     * Asked here and not at creation because *this* is the moment the job would be handed
+     * to a runner, and the brake is a question about the queue as it is now — three hours
+     * and a succeeded dependency after the graph was written. Asked after `blockedBy` for
+     * the ordering reason admission's gates are ordered by: a node whose dependency declined
+     * must read as that, and this brake must never be able to overwrite a sentence about
+     * the work with one about the fleet.
+     *
+     * `skipped` and a `withheld` row, exactly as a braked entry node gets, and for the same
+     * reason: nothing is wrong with this node, the capability is missing on a machine, and
+     * the batches already waiting on that label will run the moment one has it.
+     */
+    const braked = brake?.verdict(job.requires)
+    if (braked) {
+      await db.update(jobs).set({ state: 'skipped' }).where(eq(jobs.id, job.id))
+      skipped.push(job.id)
+      await markCoverage(db, cycleRunId, job, { outcome: 'withheld', reason: braked.reason })
+      /**
+       * Said out loud on the same seam `startCycleRun` uses, and one notice per node
+       * because a release is not a batch: the nodes of one graph are released as their own
+       * dependencies finish, minutes or hours apart, so there is no moment at which they
+       * could be collected into one message without inventing a delay.
+       */
+      const project = await db.query.projects.findFirst({
+        where: eq(projects.id, job.projectId),
+        columns: { slug: true },
+      })
+      announceWithheld({
+        project: project?.slug ?? job.projectId,
+        cycle: cycleRun.cycleName,
+        nodes: [{ worker: job.workerName, ...braked }],
       })
       continue
     }

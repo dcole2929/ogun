@@ -1,6 +1,13 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { open, settle } from './harness.ts'
-import { ALL_CLEAR, LINEAR_OPTIONS_UNREACHABLE, RUN_WITH_EVENTS, RUNS } from './fixtures.ts'
+import {
+  ALL_CLEAR,
+  COVERAGE,
+  LINEAR_OPTIONS_UNREACHABLE,
+  QUEUE_UNMATCHED,
+  RUN_WITH_EVENTS,
+  RUNS,
+} from './fixtures.ts'
 
 /**
  * The UI, photographed — one file per state.
@@ -205,6 +212,36 @@ const SHOTS: Shot[] = [
     now: '2026-10-16T15:00:00.000Z',
     routes: { '/api/runs/run-events': RUN_WITH_EVENTS },
     fullPage: true,
+  },
+  {
+    /**
+     * The queue nothing can claim, which is the state §4.3's enqueue brake is about and
+     * which no shot here reached — `RUNS`'s one pending row is `claimable`.
+     *
+     * The banner under the table is the whole point of the picture: these jobs are kept,
+     * because the machine may be minutes away, *and* Ogun stops creating more of them once
+     * several batches are waiting on the same label. Either sentence alone misleads.
+     */
+    name: 'runs-unmatched',
+    path: '/runs',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs': QUEUE_UNMATCHED },
+  },
+  {
+    /**
+     * The ledger, which nothing photographed at all — and the row that only exists because
+     * a night was *not* enqueued. `withheld` has to read as what it is: not a failure, not
+     * a refusal of this worker, and carrying the label and the command in the one place
+     * somebody asks what last night actually did.
+     */
+    name: 'coverage-withheld',
+    path: '/coverage',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/coverage': COVERAGE },
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page.waitForSelector('table')
+    },
   },
   {
     name: 'skills-scoped',

@@ -234,7 +234,9 @@ export async function projectSync(args: string[], serverUrl: string): Promise<vo
     console.log(
       dim(
         '  `ogun runner doctor` on the machine that has them; labels Ogun cannot detect\n' +
-          '  are declared with `ogun runner init --labels <name>`.',
+          '  are declared with `ogun runner init --labels <name>`.\n' +
+          '  Those jobs wait rather than fail — but once several batches are waiting on one\n' +
+          '  label, Ogun stops enqueueing more and says so in `ogun coverage`.',
       ),
     )
   }

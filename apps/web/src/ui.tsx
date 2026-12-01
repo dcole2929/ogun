@@ -176,6 +176,12 @@ const OUTCOME_TONE: Record<string, string> = {
   refused: 'yellow',
   cancelled: '',
   abandoned: 'yellow',
+  /**
+   * Yellow and not red, on the same reasoning as `refused` above: nothing broke. Work Ogun
+   * declined to enqueue is a machine that was never given a capability, which is a thing
+   * for a person to go and do rather than a failure to go and read.
+   */
+  withheld: 'yellow',
   'not-selected': '',
   pending: 'blue',
   errored: 'red',

@@ -245,9 +245,26 @@ export function RunsPage() {
                   <span className="mono">
                     {[...new Set(pending.flatMap((p) => p.missing))].join(', ')}
                   </span>
-                  . Those jobs will wait indefinitely. See <Link to="/runners">Runners</Link> for
-                  what each machine can do — a capability Ogun cannot detect is declared with{' '}
-                  <span className="mono">ogun runner init --labels</span>.
+                  . These jobs keep waiting — they run the moment a machine advertises it —
+                  but once several batches are waiting on the same label, Ogun stops creating
+                  more and records each one it withheld on{' '}
+                  <Link to="/coverage">Coverage</Link>.
+                  {/* "Several" rather than the number: the threshold has one home, in the
+                      server's `WITHHOLD_AFTER_BATCHES`, and a copy of it in a bundle is the
+                      copy that still says three the day somebody changes it. */}
+                  {/*
+                    This said the jobs "will wait indefinitely", which was true of the jobs
+                    and never true of the schedule: the queue was the symptom, and what was
+                    actually unbounded was cron adding to it. Both halves are stated here
+                    because the queue is where somebody is looking while they can still fix
+                    it, and "nothing will ever run this" and "and nothing more will be
+                    created" are two different things to know.
+                  */}{' '}
+                  See <Link to="/runners">Runners</Link> for what each machine can do — a
+                  capability Ogun cannot detect is declared with{' '}
+                  <span className="mono">ogun runner init --labels</span>, and a project image
+                  nobody has built is built with <span className="mono">ogun image build .</span>{' '}
+                  in its checkout on the runner.
                 </>
               )}
             </p>
