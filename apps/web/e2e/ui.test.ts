@@ -775,7 +775,8 @@ describe('the sources page with two kinds of source', () => {
     const text = (await github.textContent()) ?? ''
     assert.match(text, /acme\/api/)
     assert.match(text, /ogun-revise/)
-    assert.match(text, /ogun\//)
+    // And who opened it — a fact now, not a prefix somebody configured.
+    assert.match(text, /Ogun itself/)
   })
 
   /**
@@ -816,8 +817,11 @@ describe('the sources page with two kinds of source', () => {
 
     const text = (await github.textContent()) ?? ''
     assert.match(text, /Ogun itself/, 'the fact, in words')
-    assert.match(text, /only ever branches under/, 'and the mechanism as the detail')
-    assert.ok(!/branches under ogun\/$/.test(text.trim()), 'not the headline it used to be')
+    assert.match(text, /recorded publishing/, 'and the mechanism as the detail')
+    assert.ok(
+      !/branches under ogun\//.test(text),
+      'and not the prefix, which never guaranteed what it appeared to',
+    )
   })
 
   /**
@@ -922,12 +926,19 @@ describe('the sources page with two kinds of source', () => {
       'acme/api',
     ])
     assert.equal(await field('Label').locator('input').inputValue(), 'ogun-revise')
-    assert.equal(await field('Branch prefix').locator('input').inputValue(), 'ogun/')
+    assert.equal(
+      await field('Branch prefix').count(),
+      0,
+      'there is no prefix to edit — the limit is not a setting',
+    )
+    assert.match(
+      (await form.textContent()) ?? '',
+      /Ogun itself opened/,
+      'but the form still says what this source will and will not see',
+    )
 
     // None of Linear's vocabulary is in a github editor.
     assert.equal(await form.locator('.field:has-text("Statuses")').count(), 0)
-    // And the prefix field says what it is for rather than what it is.
-    assert.match((await field('Branch prefix').textContent()) ?? '', /Ogun itself opened/)
 
     await field('Label').locator('input').fill('needs-ogun')
     await form.getByRole('button', { name: 'Save' }).click()
@@ -941,7 +952,6 @@ describe('the sources page with two kinds of source', () => {
     assert.deepEqual(body.conditions, {
       repos: ['acme/api'],
       label: 'needs-ogun',
-      branchPrefix: 'ogun/',
       includeDrafts: true,
     })
     assert.equal(body.cycle, 'revise', 'and the common fields it did not touch')
