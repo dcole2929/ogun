@@ -88,6 +88,36 @@ refused modifier run has no pull request of ours to comment on, and a declined r
 reaches the publisher. Posting on somebody's pull request remains a side effect a caller
 decides to want.
 
+[amended] **`comment` has two callers: a revision, and the review that approved an
+ordinary publish.** The superseded phrase is *"the reason there is exactly one caller"*.
+What that sentence was actually stating is a condition rather than a count — a caller
+comments when it has a pull request of Ogun's in front of it and something about it a
+reader cannot otherwise see — and the condition is met twice now. The verify gate's agent
+lens reads the diff and can refuse it (§4.10); when it does not, the patch is published and
+the review that let it through used to reach `runs.detail` and nowhere else. That is the
+same argument this project already accepted for a decline's reason: a judgement nobody can
+see may as well not have happened, and the pull request is where the person it was written
+for is standing.
+
+Three properties of the second caller are worth recording, because each is a way it could
+have been got wrong. It runs **after** `publish` returns, since there is nothing to comment
+on until GitHub has made the pull request — the mirror of the revision path, where the
+comment is a claim about a push and so follows it. A **failure cannot fail the publish**:
+the branch is pushed and the pull request is open by then, so a comment that does not
+arrive becomes `Publication.warning`, exactly as a label that cannot be removed does, and
+the review is still readable on the run timeline. And it says **nothing at all** for a
+worker that declared no `review` expectation or whose reviewer reached no verdict
+(`GateResult.ran === false`) — a line reading "no review was configured" on every pull
+request is noise that teaches people to stop reading, and a reviewer that never answered
+must not be reported as having approved anything.
+
+The pull request *number* the seam needs is derived from the url `publish` returns rather
+than added to that method's result. The number is a pure function of a value the seam
+already promises, so parsing it in the publisher keeps it testable with no credential and
+spares every future implementation one more thing to remember; widening `comment` to accept
+a url instead was rejected, because that would dissolve the positive-integer guard that
+keeps `gh pr comment -5` from being read as an option.
+
 What the record did not anticipate is that the artefact decision would move the *other*
 methods too. A revision does not open a pull request — the one being revised is the
 answer — so `publishPatch` splits at the end: `revise` moves the branch, then `comment`

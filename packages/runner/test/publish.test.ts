@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { test } from 'node:test'
-import { policiesSchema, type Policies, type RunOutcome } from '@ogun/core'
+import { policiesSchema, type GateResult, type Policies, type RunOutcome } from '@ogun/core'
 import { extractPatch } from '../src/patch.ts'
 import {
   branchFor,
@@ -90,7 +90,11 @@ type Recorded = {
   /** Each branch list sent to the control plane, so "it asked, and about what" is asserted. */
   lookups: string[][]
   published: Array<{ branch: string; base: string; title: string; body: string }>
-  /** Recorded so that "the publisher comments on nothing" is asserted and not assumed. */
+  /**
+   * Every comment posted, and on which pull request. Recorded so that both halves are
+   * asserted rather than assumed: what the publisher says on a pull request it opened, and
+   * the paths on which it says nothing at all.
+   */
   commented: Array<{ number: number; body: string }>
   /** The revision path: which branch was moved, and what it was required to be at. */
   revised: Array<{ branch: string; expect: string }>
@@ -127,6 +131,8 @@ type World = {
    */
   prior?: PriorPublish
   failUnlabel?: boolean
+  /** Set by a test that needs the comment to fail after the pull request exists. */
+  failComment?: boolean
 }
 
 /**
@@ -197,6 +203,7 @@ const fakeRemote = (
         calls.unlabelled.push({ number, label })
       },
       async comment({ number, body }) {
+        if (opts.failComment ?? false) throw new Error('gh: HTTP 403 Must have admin rights')
         calls.commented.push({ number, body })
       },
     },
@@ -1035,28 +1042,173 @@ test('an ordinary pull request says nothing about building an image', async () =
 })
 
 /**
- * `publishPatch` comments on nothing *on the ordinary path*, which is a decision rather
- * than an omission — so it is asserted here rather than left to be rediscovered. The
- * revision path does comment, and is two tests below; what this one protects is that the
- * other ninety-nine runs out of a hundred stay silent.
+ * A review the gate actually produced, as `review.ts` hands it over: a passing verdict
+ * whose detail is the non-blocking observations and the reviewer's own note.
  *
- * A comment is a notification on somebody's pull request, and the publisher is the wrong
- * place to decide to send one: it runs unattended, after the report, on every modifier
- * that produced a patch. Both halves are covered — a run that publishes and a run that is
- * refused — because the tempting wiring is the refusal ("tell them why there is no pull
- * request"), and the pull request a refused modifier run would be commenting on does not
- * exist. That argument is untouched by revisions: a revision comments because it has a
- * pull request to comment on, which is the thing these two cases lack.
+ * Built here rather than by calling `reviewVerdict`, on purpose. What this file is
+ * asserting is that the publisher reports whatever the gate gave it — so the input has to
+ * be stated, including the two fields that decide whether anything is said at all.
  */
-test('the publisher comments on nothing, whether it publishes or refuses', async () => {
-  const { calls, go } = await publishing()
-  const published = await go()
-  assert.ok(published.pr, published.refused)
-  assert.deepEqual(calls.commented, [], 'publishing posted a comment nobody asked for')
+const REVIEWED = (over: Partial<GateResult> = {}): GateResult => ({
+  name: 'review',
+  method: 'agent',
+  passed: true,
+  ran: true,
+  detail: [
+    'the review of this diff raised 2 non-blocking observation(s), none of them a reason ' +
+      'to withhold the pull request:',
+    '- [medium] The retry budget is read twice',
+    '- [low] `answer` is not a name anybody can search for',
+    'the reviewer also noted: the suite covers the new branch, and the commit message ' +
+      'says what was wrong',
+  ].join('\n'),
+  ...over,
+})
 
-  const refused = await go({ tests: { run: true, passed: false } })
+/**
+ * The review that let a patch through, on the pull request it let through.
+ *
+ * This is the thing that was invisible: the gate's agent lens produces real findings, and
+ * before this they reached `runs.detail` and nowhere else — so the person reading the draft
+ * saw a pull request nothing had looked at but the suite, with no way to know a second
+ * agent had read the diff and could have stopped it.
+ */
+test('the gate\'s review is posted on the pull request it approved', async () => {
+  const { calls, go } = await publishing()
+  const published = await go({ review: REVIEWED() })
+
+  assert.ok(published.pr, published.refused)
+  // Nothing went wrong after the work landed, so there is no warning to read.
+  assert.equal(published.warning, undefined)
+
+  assert.equal(calls.commented.length, 1, 'the review was not posted')
+  // The number is read back out of the url `publish` returned — the fake's first pull
+  // request is `.../pull/1` — because that is the only thing identifying what was made.
+  assert.equal(calls.commented[0]?.number, 1)
+
+  const body = calls.commented[0]?.body ?? ''
+  // The findings, with their severities, so a person can see what was and was not checked.
+  assert.match(body, /\[medium\] The retry budget is read twice/)
+  assert.match(body, /\[low\]/)
+  assert.match(body, /the reviewer also noted/)
+  // And the three things the list cannot say for itself: that it did not block, where the
+  // severity cut is, and that this is not a person signing the work off.
+  assert.match(body, /not blocked/)
+  assert.match(body, /`critical` or `high`/)
+  assert.match(body, /not a merge decision/)
+})
+
+/**
+ * A clean review is still posted, and that is a decision rather than an oversight.
+ *
+ * "The gate looked and found nothing" is the whole argument behind the `clean` coverage
+ * outcome, and it is one sentence. The alternative — silence — is indistinguishable from
+ * the case below it, where no review ran at all, which leaves the reader guessing at
+ * exactly the fact the comment exists to settle.
+ */
+test('a review that found nothing says so, rather than saying nothing', async () => {
+  const { calls, go } = await publishing()
+  const published = await go({
+    review: REVIEWED({
+      detail: 'the review of this diff raised nothing that would stop it being published',
+    }),
+  })
+
+  assert.ok(published.pr, published.refused)
+  assert.equal(calls.commented.length, 1, 'a clean review was thrown away')
+  assert.match(calls.commented[0]?.body ?? '', /raised nothing that would stop it/)
+})
+
+/**
+ * The three silences, kept as one test because they are one rule: a comment is posted when
+ * there is a judgement to report and a pull request of ours to report it on.
+ *
+ * **No review expectation** is most workers, and the case this protects hardest. A comment
+ * reading "no review was configured" on every pull request is true, useless and repeated,
+ * and a comment people learn to skip hides the next one that matters.
+ *
+ * **A reviewer that reached no verdict** must never be reported as having approved
+ * anything — `ran: false` is a lens that did not answer, not a lens that said yes. Such a
+ * run does not reach the publisher at all in practice, because an unjudged patch fails the
+ * gate; this asserts that the sentence cannot be written even if one did.
+ *
+ * **A refused run** is the sibling of the test this replaced, and its argument is
+ * untouched: the tempting wiring is the refusal ("tell them why there is no pull request"),
+ * and a refused modifier run has no pull request of ours to say it on.
+ */
+test('nothing is said when there is no review, no verdict, or no pull request', async () => {
+  const { calls, go } = await publishing()
+
+  const noLens = await go()
+  assert.ok(noLens.pr, noLens.refused)
+  assert.deepEqual(calls.commented, [], 'a worker that asked for no review was commented on')
+  assert.equal(noLens.warning, undefined)
+
+  // A refusal, on the same fixture, because a refused run pushes nothing and so cannot
+  // collide with the publish above it.
+  const refused = await go({ tests: { run: true, passed: false }, review: REVIEWED() })
   assert.equal(refused.pr, undefined)
-  assert.deepEqual(calls.commented, [], 'a refusal posted a comment nobody asked for')
+  assert.deepEqual(calls.commented, [], 'a refusal posted a comment on a pull request that does not exist')
+
+  // A fixture of its own: this one publishes, and the branch the first publish minted is
+  // already on that remote.
+  const unanswered = await publishing()
+  const noVerdict = await unanswered.go({ review: REVIEWED({ ran: false, passed: false }) })
+  assert.ok(noVerdict.pr, noVerdict.refused)
+  assert.deepEqual(
+    unanswered.calls.commented,
+    [],
+    'a reviewer that never answered was reported as one that did',
+  )
+})
+
+/**
+ * By the time the comment is attempted the branch is pushed and the pull request is open,
+ * so a comment that fails must not fail the publish — the same call `unlabel` gets on the
+ * revision path, for the same reason. Reporting landed work as a failed run would be the
+ * worse of the two available lies, and the review is still on the run timeline.
+ */
+test('a review that cannot be posted is a warning, not a failed publish', async () => {
+  const { calls, go } = await publishing({ failComment: true })
+  const published = await go({ review: REVIEWED() })
+
+  assert.ok(published.pr, 'the publish still counts as published')
+  assert.equal(calls.published.length, 1, 'the pull request was opened')
+  assert.match(published.warning ?? '', /review could not be posted/)
+  assert.match(published.warning ?? '', /403/)
+  // And it says where to read the review instead, because that is the remedy.
+  assert.match(published.warning ?? '', /run timeline/)
+})
+
+/**
+ * The review's prose was written by an agent inside the sandbox, and a comment is
+ * interpreted exactly as a pull request body is — so it is fenced for the reason
+ * `bodyFor`'s log is fenced, and the fence is sized to the content it holds. "Fixes #14"
+ * is the most natural sentence in the world for a reviewer describing a bug, and it must
+ * not close somebody's ticket when this branch merges.
+ */
+test('a review cannot close an issue or notify anybody from inside its comment', async () => {
+  const { calls, go } = await publishing()
+  const published = await go({
+    review: REVIEWED({
+      detail: [
+        'the review of this diff raised 1 non-blocking observation(s):',
+        '- [low] Closes #12, and cc @someone',
+        '```',
+        'the reviewer quoted code',
+        '`````',
+      ].join('\n'),
+    }),
+  })
+
+  assert.ok(published.pr, published.refused)
+  const body = calls.commented[0]?.body ?? ''
+  const fence = body.match(/^(`{3,})$/m)?.[1] ?? ''
+  assert.ok(fence.length >= 6, `fence "${fence}" is not longer than the review's own`)
+
+  const [, inside = ''] = body.split(fence)
+  assert.ok(inside.includes('Closes #12'), 'the closing keyword is outside the fence')
+  assert.ok(inside.includes('@someone'), 'the mention is outside the fence')
 })
 
 /**
