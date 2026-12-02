@@ -123,6 +123,24 @@ export type ContainerOptions = SandboxSpec & {
    * then blamed on the modifier whose patch it was gating.
    */
   credentials?: 'agent' | 'none'
+  /**
+   * Whether an agent runtime runs in this container, and so whether it has state worth
+   * keeping across the job's rounds (`runtimeStateMount`).
+   *
+   * `false` is the verification container, on exactly the grounds `credentials: 'none'`
+   * is: what runs in it is the project's own test suite, which has no session to resume.
+   * A separate field rather than reading `credentials`, because those are two decisions
+   * and a third container that wanted one without the other would get the wrong answer
+   * silently — which is the shape of bug this flag exists to end rather than to repeat.
+   *
+   * Asking for the mount anyway was not free. `provision()` creates one directory, named
+   * for the agent container, and the verification container runs under `…-verify`; docker
+   * therefore invented a root-owned empty directory per run that `dispose()` never removed,
+   * and handed the suite an unwritable `~/.claude`. Mounting the *agent's* directory
+   * instead would have been worse: it would put one agent's transcripts where a project's
+   * test suite can read and rewrite them.
+   */
+  runtimeState?: boolean
 }
 
 export const GUEST_WORKSPACE = '/workspace'
@@ -200,6 +218,33 @@ const sessionStateDir = (containerName: string): string =>
 const RUNTIME_STATE_HOME: Record<string, string> = {
   claude: '/home/dev/.claude',
   codex: '/home/dev/.codex',
+}
+
+/**
+ * Whether this container keeps a runtime state directory, and where — as one decision
+ * both halves read.
+ *
+ * Two call sites had to agree about this and did not, which is the whole of what went
+ * wrong. `buildRunArgs` mounted `/tmp/ogun-sessions/<name>` for every container with a
+ * known runtime; `provision()` created that directory only for a worker whose egress
+ * resolved to an allowlist, and under the *agent* container's name. So three containers
+ * got a bind mount whose source docker had to invent — an `egress: open` agent, an
+ * `egress: none` agent, and every verification container — and docker invents it as an
+ * empty **root-owned** directory, which a container running as uid 1000 cannot write.
+ *
+ * A function returning the pair rather than two constants read in two places, because
+ * that is the disagreement that produced this: the mount and the directory are one fact
+ * and splitting them made the mismatch invisible. Exported for the tests, on the same
+ * grounds `buildRunArgs` is — it is the whole of what makes a retry able to resume, and
+ * it is asserted without starting a container.
+ */
+export const runtimeStateMount = (
+  opts: Pick<ContainerOptions, 'name' | 'runtime' | 'runtimeState'>,
+): { hostPath: string; containerPath: string } | undefined => {
+  if (opts.runtimeState === false) return undefined
+  const containerPath = RUNTIME_STATE_HOME[opts.runtime]
+  if (containerPath === undefined) return undefined
+  return { hostPath: sessionStateDir(opts.name), containerPath }
 }
 
 /**
@@ -295,6 +340,37 @@ export function createContainerSandbox(opts: ContainerOptions): Sandbox {
             'the gateway splicing this project\'s credential in at the wire (ADR-0010)',
         )
       }
+      /**
+       * The runtime's state directory, created **above** the early return below and not
+       * beside the credential staging, because it is not gateway work and the two policies
+       * that skip the gateway still get the mount.
+       *
+       * It sat below it, which is how it broke `egress: open` and `egress: none`. Both
+       * resolve to no allowlist, so `provision()` returned here before creating anything,
+       * while `buildRunArgs` went on mounting `/tmp/ogun-sessions/<name>` regardless — and
+       * a bind mount whose source does not exist is the trap the staging directory below
+       * already has a comment about: docker creates it as an empty **root-owned**
+       * directory. The container runs as uid 1000, so the runtime's own config home
+       * arrives unwritable.
+       *
+       * On `open` that is silent and total. `open` is the one path that mounts a *real*
+       * credential, the entrypoint seeds it from `/host-credentials/claude` with
+       * `cp … || true`, and the copy into a root-owned directory fails and is swallowed —
+       * so the agent starts with no credential at all and answers "Not logged in · Please
+       * run /login" against a token that was on the host the whole time. Verified in a
+       * container both ways: missing source, no `.credentials.json` in `~/.claude`;
+       * pre-created source, seeded. On `none` the airgapped agent simply cannot write
+       * `.claude.json`.
+       *
+       * `runtimeStateMount` is asked rather than `RUNTIME_STATE_HOME` read directly, so
+       * that what is created here and what is mounted there cannot come apart again.
+       */
+      const state = runtimeStateMount(opts)
+      if (state) {
+        sessionDir = state.hostPath
+        await mkdir(sessionDir, { recursive: true, mode: 0o700 })
+      }
+
       if (!allow) return
 
       /**
@@ -389,16 +465,6 @@ export function createContainerSandbox(opts: ContainerOptions): Sandbox {
       stubDir = stubStagingDir(opts.name)
       await mkdir(stubDir, { recursive: true, mode: 0o700 })
 
-      /**
-       * Created here, in `provision`, for the ordering reason above: a bind mount whose
-       * source does not exist makes docker create an empty directory owned by root, and
-       * the entrypoint's `seed` would then fail to copy the credentials into it.
-       */
-      const stateHome = RUNTIME_STATE_HOME[opts.runtime]
-      if (stateHome !== undefined) {
-        sessionDir = sessionStateDir(opts.name)
-        await mkdir(sessionDir, { recursive: true, mode: 0o700 })
-      }
       const stubs: Array<{ hostPath: string; containerPath: string }> = []
       /**
        * The connection stubs ride the same list as the credential stubs, which is what
@@ -597,10 +663,16 @@ const lastLine = (stderr: string): string =>
  * authenticate to a model API, and the residual exposure of `settings.json` is not one
  * worth carrying into a container that has no use for it (docs/gateway.md §3.8).
  */
-const verificationOptions = (opts: ContainerOptions): ContainerOptions => ({
+export const verificationOptions = (opts: ContainerOptions): ContainerOptions => ({
   ...opts,
   name: verificationName(opts.name),
   credentials: 'none',
+  /**
+   * And no runtime state directory, for the reason `runtimeState` gives: nothing in here
+   * has a session, and this container's name is not the one `provision()` created a
+   * directory for.
+   */
+  runtimeState: false,
   /**
    * No stubs, and no connections either. A test suite does not authenticate to a model API
    * and has no business calling a project's issue tracker — and unlike the agent container,
@@ -786,10 +858,13 @@ export function buildRunArgs(opts: ContainerOptions, image: string): string[] {
    *
    * Read-write and bind-mounted rather than a named volume, because `dispose()` has to be
    * able to delete it and a volume would outlive the container that named it.
+   *
+   * Only where an agent runs, and only the directory `provision()` created — the same
+   * answer, from the same function, so the two cannot disagree. See `runtimeStateMount`.
    */
-  const stateHome = RUNTIME_STATE_HOME[opts.runtime]
-  if (stateHome !== undefined) {
-    args.push('--volume', `${sessionStateDir(opts.name)}:${stateHome}`)
+  const state = runtimeStateMount(opts)
+  if (state) {
+    args.push('--volume', `${state.hostPath}:${state.containerPath}`)
   }
 
   args.push('--env', `OGUN_PERMISSIONS=${opts.permissions}`)
