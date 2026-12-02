@@ -90,7 +90,11 @@ export const SKILLS = {
 }
 
 /** Everything the shell and the pages under test ask for, by path. */
-/** One source, as `/api/projects/:slug/sources` returns it. */
+/**
+ * The four shapes a source listing has to render, as `/api/projects/:slug/sources`
+ * returns them: a healthy linear source, a healthy github source, one that is failing with
+ * everything a failure carries, and one whose stored config this build cannot read.
+ */
 export const SOURCES = {
   sources: [
     {
@@ -164,6 +168,138 @@ export const SOURCES = {
       },
       polls: [],
     },
+    /**
+     * A failing source carrying what a failing source actually carries.
+     *
+     * The detail here is the shape that was reported: a raw SQL statement with its bound
+     * parameters, 900-odd characters of it, on one line. The remedy under it is the real
+     * `local` sentence from `source-health.ts`. Both are in the fixture rather than
+     * shortened to something comfortable, because the row's job is to survive them — a
+     * fixture whose detail fits is a fixture that proves nothing about a page whose
+     * problem was a wall of text.
+     */
+    {
+      id: 's3',
+      project: 'ogun',
+      name: 'linear-escalations',
+      kind: 'linear',
+      cycle: 'ticket',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 3,
+      maxPages: 4,
+      team: ['EXC'],
+      conditions: {
+        team: ['EXC'],
+        status: ['Todo', 'In Progress'],
+        label: { all_of: ['ogun'], any_of: [], none_of: ['needs-design'] },
+        notBlocked: true,
+      },
+      health: {
+        state: 'failing',
+        kind: 'local',
+        detail:
+          'local: could not record the poll — insert into "source_polls" ("id", "source_id", ' +
+          '"started_at", "ended_at", "outcome", "kind", "seen", "admitted", "emitted", ' +
+          '"trimmed", "truncated", "detail") values ($1, $2, $3, $4, $5, $6, $7, $8, $9, ' +
+          '$10, $11, $12) -- params: [\'8f14e45f-ceea-467a-9f9c-1b2d3e4f5a6b\', ' +
+          '\'3c6e0b8a-9c15-4d1e-8f2a-7b6c5d4e3f21\', \'2026-10-16T12:00:00.000Z\', ' +
+          '\'2026-10-16T12:00:04.118Z\', \'ok\', null, 41, 0, 0, 0, false, ' +
+          '\'nothing matched\'] : permission denied for relation source_polls (SQLSTATE 42501) ' +
+          'while connected as role ogun_runner on database ogun at 127.0.0.1:5433, after ' +
+          '2 retries over 4.1s; the preceding statement in this transaction was ' +
+          'update "sources" set "last_polled_at" = $1 where "sources"."id" = $2 -- params: ' +
+          '[\'2026-10-16T12:00:00.000Z\', \'3c6e0b8a-9c15-4d1e-8f2a-7b6c5d4e3f21\']',
+        remedy:
+          'Linear answered and this machine could not write the result down, so waiting ' +
+          'will not help — the store is what needs fixing. `ogun runner doctor` checks the ' +
+          'permissions and readability of ~/.ogun/config.json.',
+        lastPolledAt: '2026-10-16T12:00:00.000Z',
+        lastOkAt: '2026-10-14T09:12:00.000Z',
+        lastAdmittedAt: '2026-10-11T08:00:00.000Z',
+        lastEmittedAt: '2026-10-11T08:01:00.000Z',
+        firstPollAt: '2026-09-01T12:00:00.000Z',
+        pollsRecorded: 488,
+      },
+      polls: [
+        {
+          startedAt: '2026-10-16T12:00:00.000Z',
+          endedAt: '2026-10-16T12:00:04.000Z',
+          outcome: 'failed',
+          kind: 'local',
+          seen: 41,
+          admitted: 0,
+          emitted: 0,
+          trimmed: 0,
+          truncated: false,
+          detail: 'permission denied for relation source_polls',
+        },
+        {
+          startedAt: '2026-10-16T11:55:00.000Z',
+          endedAt: '2026-10-16T11:55:03.000Z',
+          outcome: 'failed',
+          kind: 'local',
+          seen: 41,
+          admitted: 0,
+          emitted: 0,
+          trimmed: 0,
+          truncated: false,
+          detail: 'permission denied for relation source_polls',
+        },
+        {
+          startedAt: '2026-10-14T09:12:00.000Z',
+          endedAt: '2026-10-14T09:12:02.000Z',
+          outcome: 'ok',
+          kind: null,
+          seen: 38,
+          admitted: 4,
+          emitted: 3,
+          trimmed: 1,
+          truncated: false,
+          detail: null,
+        },
+      ],
+    },
+    /**
+     * A source whose stored config this build cannot parse — `conditions: null`.
+     *
+     * The state with no poll row behind it: the poller skips such a source before the
+     * claim, silently, so `overdue` is the only evidence it leaves. It is here for the one
+     * thing it proves about the page — this is the kind of source with no editor, because
+     * a form has nothing to seed its fields from.
+     */
+    {
+      id: 's4',
+      project: 'ogun',
+      name: 'legacy-tickets',
+      kind: 'linear',
+      cycle: 'ticket',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 3,
+      maxPages: 4,
+      team: [],
+      conditions: null,
+      health: {
+        state: 'overdue',
+        kind: null,
+        detail:
+          'its cadence is every 5m and nothing has looked since 2026-10-02T08:00:00.000Z ' +
+          '— and its stored config is not a shape this build can read, which is what the ' +
+          'poller skips without writing a row',
+        remedy:
+          'Re-publish it: `ogun project sync` reports a source config this build refuses. ' +
+          'A skipped source writes nothing to the ledger, so this state is the only ' +
+          'evidence it leaves.',
+        lastPolledAt: '2026-10-02T08:00:00.000Z',
+        lastOkAt: null,
+        lastAdmittedAt: null,
+        lastEmittedAt: null,
+        firstPollAt: null,
+        pollsRecorded: 0,
+      },
+      polls: [],
+    },
   ],
   emissions: [],
   ticket: null,
@@ -218,6 +354,9 @@ export const CYCLES = {
   cycles: [
     { id: 'c1', name: 'ticket', standalone: false },
     { id: 'c2', name: 'nightly-review', standalone: false },
+    // The cycle the github source points at. Without it the editor opens on "revise — not
+    // in this project", which is a warning about the fixture rather than about the source.
+    { id: 'c5', name: 'revise', standalone: false },
     { id: 'c3', name: 'scope-a-ticket', standalone: true },
     { id: 'c4', name: 'plan-a-ticket', standalone: true },
   ],
@@ -244,6 +383,14 @@ const run = (
   job: Record<string, unknown> = {},
   /** `null` for a run no source started — the dash case the Ticket column has to show. */
   ticket: Record<string, unknown> | null = { key: 'HEI-167', url: 'https://linear.app/heirchive/issue/HEI-167' },
+  /**
+   * The server's verdict on running this job again, which the page never derives for
+   * itself — see `rerunVerdict`. Available by default because most rows are, and the two
+   * that must refuse say so in their own words below: one is still in flight, one was
+   * published. Those two are the whole policy, so a fixture set where both are absent is
+   * one the refusals cannot be tested against.
+   */
+  rerun: Record<string, unknown> = { available: true, reason: null },
 ) => ({
   run: {
     id,
@@ -271,8 +418,32 @@ const run = (
    * ship. `run-notickets` below is the other half: a run no source started.
    */
   ticket,
+  rerun,
   produced: { findings: 2, changed: false, branch: null, prUrl: null, ...produced },
 })
+
+/** The two refusals, in the server's own words, so a fixture cannot invent a third. */
+const IN_FLIGHT_REFUSAL = {
+  available: false,
+  reason:
+    'this job is running, so it has not finished — there is nothing to do again yet. ' +
+    'Cancel it, or wait for it.',
+}
+const QUEUED_REFUSAL = {
+  available: false,
+  reason:
+    'this job is queued, so it has not finished — there is nothing to do again yet. ' +
+    'Cancel it, or wait for it.',
+}
+const PUBLISHED_REFUSAL = {
+  available: false,
+  reason:
+    'this work was published as https://github.com/Heirchive/heirchive-api/pull/412. ' +
+    'Running it again would produce a second patch for one piece of work, and the ' +
+    'publisher would either open a second pull request or move that one — so it is ' +
+    'refused. Ask for another revision on the pull request itself, which is what the ' +
+    'revision source is for.',
+}
 
 export const RUNS = {
   runs: [
@@ -283,6 +454,8 @@ export const RUNS = {
       { outcome: null, endedAt: null, durationMs: null, repoSha: null },
       {},
       { state: 'running' },
+      undefined,
+      IN_FLIGHT_REFUSAL,
     ),
     run(
       'run-dispatched',
@@ -292,6 +465,9 @@ export const RUNS = {
         branch: 'ogun/implement/3f2a9c',
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
       },
+      {},
+      undefined,
+      PUBLISHED_REFUSAL,
     ),
     /**
      * The three the taxonomy exists to keep apart, all on one page: a worker that read the
@@ -331,6 +507,22 @@ export const RUNS = {
 }
 
 /**
+ * The same list a moment after the failed row was pressed.
+ *
+ * The job is queued again, so the server stops offering to repeat it — which is correct
+ * and is also the thing that nearly ate the acknowledgement: the press invalidates this
+ * query, this is what comes back, and a control rendered on availability alone would wipe
+ * its own confirmation with it. A test that refetched the *unchanged* list would have
+ * proved nothing, so the change has to be fixtured.
+ */
+export const RUNS_AFTER_RERUN = {
+  ...RUNS,
+  runs: RUNS.runs.map((r) =>
+    r.run.id === 'run-error' ? { ...r, rerun: QUEUED_REFUSAL } : r,
+  ),
+}
+
+/**
  * One run as `/api/runs/:id` returns it — so a row click lands on a page that renders
  * rather than on an error, which is the half of "the row is clickable" that matters.
  *
@@ -350,6 +542,80 @@ export const RUN_DETAIL = {
   produced: { findings: [], suppressed: [], promoted: [], changes: [] },
   events: [],
   artifacts: [],
+}
+
+/**
+ * The run this whole feature exists for: it failed before producing anything, for a cause
+ * the operator can fix in a minute.
+ *
+ * The `detail` is the message that was reported — a project image that was never built.
+ * Kept verbatim rather than paraphrased, because the pairing of *that sentence* with a
+ * control that does something about it is the claim the screenshot makes.
+ */
+export const RUN_FAILED = {
+  ...run('run-failed', {
+    outcome: 'error',
+    detail:
+      'image ogun/project-heirchive-api:latest is not present — build it with `ogun image build` before running',
+    durationMs: 11_000,
+    endedAt: '2026-10-16T12:00:11.000Z',
+  }),
+  worker: { id: 'w-3', name: 'implement' },
+  job: {
+    id: 'job-run-failed',
+    nodeKey: 'implement',
+    state: 'failed',
+    cycleRunId: 'cr-7',
+    prompt: 'build the plan at .ogun-in/upstream.json',
+  },
+  produced: { findings: [], suppressed: [], promoted: [], changes: [] },
+  events: [],
+  artifacts: [],
+}
+
+/** The other side of the line: a run whose patch is already a pull request. */
+export const RUN_PUBLISHED = {
+  ...run('run-published', { outcome: 'dispatched' }, {}, {}, undefined, PUBLISHED_REFUSAL),
+  worker: { id: 'w-3', name: 'implement' },
+  job: {
+    id: 'job-run-published',
+    nodeKey: 'implement',
+    state: 'succeeded',
+    cycleRunId: 'cr-8',
+    prompt: 'build the plan at .ogun-in/upstream.json',
+  },
+  produced: {
+    findings: [],
+    suppressed: [],
+    promoted: [],
+    changes: [
+      {
+        id: 'ch-2',
+        branch: 'ogun/implement/3f2a9c',
+        filesChanged: 4,
+        testsPassed: true,
+        prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
+      },
+    ],
+  },
+  events: [],
+  artifacts: [],
+}
+
+/**
+ * `POST /api/runs/:id/rerun` — what the press answers with.
+ *
+ * `reach: unmatched` on purpose: "queued" and "queued, and nothing here can ever claim
+ * this" are the two states the trigger route argues at length must not look alike, and the
+ * moment somebody presses a button is when they decide the system is working.
+ */
+export const RERUN_PRESSED = {
+  jobId: 'job-run-failed',
+  cycleRunId: 'cr-7',
+  nodeKey: 'implement',
+  reopened: ['review'],
+  reach: 'unmatched',
+  missing: ['docker'],
 }
 
 /**
@@ -556,7 +822,17 @@ const event = (seq: number, offset: number, type: string, payload: Record<string
  * `EventSource` the route stub cannot answer.
  */
 export const RUN_WITH_EVENTS = {
-  ...run('run-events', { model: 'claude-opus-5' }, {}, { nodeKey: 'implement' }),
+  // Published, so the re-run control is absent from it — which is the right fixture for
+  // the shot this feeds: the timeline is the subject, and a run with a pull request open
+  // against it is precisely the one that must not offer to produce a second.
+  ...run(
+    'run-events',
+    { model: 'claude-opus-5' },
+    {},
+    { nodeKey: 'implement' },
+    undefined,
+    PUBLISHED_REFUSAL,
+  ),
   worker: { id: 'w-3', name: 'implement' },
   job: {
     id: 'job-run-events',

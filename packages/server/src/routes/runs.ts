@@ -16,6 +16,7 @@ import type { Env } from '../context.ts'
 import { RUNNER_STALE_MS } from '../foreman/admission.ts'
 import { finalizeRun } from '../foreman/finalize.ts'
 import { fleet } from '../foreman/reach.ts'
+import { publishedByJob, rerunRun, rerunVerdict } from '../foreman/rerun.ts'
 import { readGrant } from '@ogun/core'
 
 const {
@@ -167,6 +168,36 @@ runsRoutes.post('/:id/published', async (c) => {
       : c.json({ error: `run ${body.runId} recorded no change to publish` }, 404)
   }
   return c.json({ ok: true, change: updated })
+})
+
+/**
+ * Run this run's job again — the deliberate human act, and the only thing in this process
+ * that moves a terminal job back into the queue.
+ *
+ * A POST on the run rather than on the job, because the run is what somebody is looking at
+ * when they decide to do it. Admin-scoped like everything that is not in `RUNNER_ROUTES`,
+ * which is the structural half of `rerun.ts`'s argument that this is not a retry loop: the
+ * machine that failed the job holds a runner token and cannot reach this at all.
+ *
+ * 409 for every refusal, which is the honest code for all of them: the run exists, the
+ * caller may ask, and the state of the work says no. `rerun.ts` holds the two rules and
+ * the sentences; nothing is decided here.
+ */
+runsRoutes.post('/:id/rerun', async (c) => {
+  const { db } = c.var.ctx
+  const result = await rerunRun(db, c.req.param('id'))
+  if (!result.ok) return c.json({ error: result.reason }, result.status)
+
+  /**
+   * Whether anything can actually claim what was just queued, by the same reasoning the
+   * manual trigger gives at length: `queued` is the right word for a job waiting its turn
+   * and the wrong one for a job asking for a label no machine here advertises, and the two
+   * are indistinguishable from outside forever. The moment somebody presses this is the
+   * moment they decide the system is working.
+   */
+  const job = await db.query.jobs.findFirst({ where: eq(jobs.id, result.jobId) })
+  const machines = await fleet(db)
+  return c.json({ ...result, ...(job ? machines.verdict(job.requires) : {}) })
 })
 
 runsRoutes.get('/', async (c) => {
@@ -361,12 +392,38 @@ runsRoutes.get('/', async (c) => {
           .where(inArray(changes.runId, ids))
   const changeByRun = new Map(published.map((ch) => [ch.runId, ch]))
 
+  /**
+   * Whether each row may be run again, decided here rather than in the browser.
+   *
+   * The page could nearly work it out — it has the job state and this row's own branch —
+   * and that is exactly why it must not: the rule is about *any* run of the job, so a page
+   * deriving it from the row in front of it would offer a re-run on the failed first
+   * attempt of a job whose second attempt opened a pull request. One function,
+   * `rerunVerdict`, answers for the list, the run page and the route that honours the
+   * press.
+   *
+   * Keyed by job and queried once for the page, which is why this is not the `published`
+   * map above: that one is per run, for the Produced column.
+   */
+  const publishedJobs = await publishedByJob(
+    db,
+    rows.map((r) => r.job.id),
+  )
+
   return c.json({
     runs: rows.map((r) => {
       const change = changeByRun.get(r.run.id)
+      const verdict = rerunVerdict({
+        jobState: r.job.state,
+        publishedAs: publishedJobs.get(r.job.id) ?? null,
+      })
       return {
         ...r,
         ticket: (r.job.cycleRunId && ticketFor.get(r.job.cycleRunId)) || null,
+        rerun: {
+          available: verdict.allowed,
+          reason: verdict.allowed ? null : verdict.reason,
+        },
         produced: {
           findings: byRun.get(r.run.id) ?? 0,
           /** Non-null exactly when this run left a patch, published or not. */
@@ -501,9 +558,17 @@ runsRoutes.get('/:id', async (c) => {
 
   const change = await db.select().from(changes).where(eq(changes.runId, id))
 
+  // The same verdict the list computes, by the same function — see the note there.
+  const publishedJobs = await publishedByJob(db, [row.job.id])
+  const verdict = rerunVerdict({
+    jobState: row.job.state,
+    publishedAs: publishedJobs.get(row.job.id) ?? null,
+  })
+
   return c.json({
     ...row,
     ticket,
+    rerun: { available: verdict.allowed, reason: verdict.allowed ? null : verdict.reason },
     events,
     artifacts: files,
     produced: {

@@ -8,7 +8,8 @@
     "./credentials": "./src/credentials.ts",
     "./connections": "./src/connections.ts",
     "./schema": "./src/db/schema.ts",
-    "./db": "./src/db/client.ts"
+    "./db": "./src/db/client.ts",
+    "./migrations": "./src/db/migrations.ts"
   },
   "scripts": {
     "db:generate": "drizzle-kit generate",

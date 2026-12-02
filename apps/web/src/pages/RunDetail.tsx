@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router'
 import { api, isInFlight, type RunDetail, type RunEventRow } from '../api.ts'
 import { Markdown } from '../Markdown.tsx'
 import { clock, duration, Empty, Page, Pill, Severity, when } from '../ui.tsx'
+import { RerunButton, RerunRefusal } from '../Rerun.tsx'
 
 export function RunDetailPage() {
   const { id = '' } = useParams()
@@ -36,7 +37,17 @@ export function RunDetailPage() {
        * not what a page about a run should open with.
        */
       subtitle={`${data.job.nodeKey} · ${when(data.run.startedAt)}`}
-      actions={<Link to="/runs">← all runs</Link>}
+      /**
+       * The re-run control in the header, which is where a page's own verb goes — the same
+       * slot "New worker" occupies on Workers. It renders nothing unless the server offered
+       * it, so a run that was published, or one still going, keeps the header it had.
+       */
+      actions={
+        <span className="row">
+          <RerunButton run={data} />
+          <Link to="/runs">← all runs</Link>
+        </span>
+      }
     >
       <div className="card" style={{ marginBottom: 20 }}>
         <dl className="kv">
@@ -184,6 +195,25 @@ function Produced({ detail }: { detail: RunDetail }) {
             )}
           </p>
         )}
+        {/*
+          What to do about it, under the sentence that says what went wrong.
+
+          This is the gap the whole feature answers: the message above is often a cause
+          somebody can fix in a minute — an image that was never built, a token that
+          lapsed — and until now fixing it left the work stuck, because the ticket had
+          already been emitted and the ledger is at most once per ticket, forever. Said
+          here rather than only on the button, because the thing a reader needs to know
+          before pressing it is that this is the *same* job and not a new one: the ticket,
+          the prompt and the pull request it was revising are the ones it was created with,
+          and nothing is emitted a second time.
+        */}
+        {detail.rerun?.available && (outcome === 'error' || outcome === 'changes-requested') && (
+          <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
+            Fixed the cause? <strong>Run again</strong> above queues this same job — same
+            cycle run, same prompt, same ticket. Nothing is emitted a second time, and the
+            attempt that failed keeps its own record.
+          </p>
+        )}
         {outcome === 'changes-requested' && (
           <p className="error" style={{ marginTop: 0, fontSize: 13 }}>
             The verify gate rejected this run's output, so nothing was persisted —
@@ -305,6 +335,18 @@ function Produced({ detail }: { detail: RunDetail }) {
             )}
           </dl>
         ))}
+
+        {/*
+          Why the control is not there, last — after what the run produced rather than
+          before it.
+
+          The order is the argument: the refusal that matters names a pull request, and it
+          only makes sense once the reader has seen the pull request. Above the findings it
+          was a piece of housekeeping interrupting the result; here it is the conclusion
+          drawn from it. A greyed button with the reason in a `title` was the other option
+          and is where a sentence goes to not be read.
+        */}
+        <RerunRefusal run={detail} />
       </div>
     </>
   )

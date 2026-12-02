@@ -5,6 +5,7 @@ import {
   cycleDefinitionSchema,
   isTerminal,
   workerRequirements,
+  type ControlPlanePolicies,
   type CycleDefinition,
   type JobState,
   type WorkerConfig,
@@ -13,6 +14,7 @@ import {
   admit,
   modifierReadiness,
   probeProject,
+  type AdmissionVerdict,
   type FleetCredentials,
   type ModifierReadiness,
 } from './admission.ts'
@@ -120,6 +122,19 @@ export async function startCycleRun(
   const skillPrompts = await resolveSkillPrompts(db, cycle.projectId)
 
   /**
+   * The slug, because a modifier's requirements name this project's image
+   * (`projectImageLabel`) and the slug is the only key both ends can see — the control
+   * plane stores it, the runner advertises it, and neither has a filesystem opinion in
+   * common (see `projectImage`).
+   *
+   * A throw rather than a fallback. Every other read here is keyed on the same
+   * `projectId`, so a cycle whose project has gone is a graph that cannot be run at all;
+   * defaulting the slug would quietly stamp a requirement no machine could ever match.
+   */
+  const project = await db.query.projects.findFirst({ where: eq(projects.id, cycle.projectId) })
+  if (!project) throw new Error(`cycle ${cycle.id} belongs to no project`)
+
+  /**
    * Established once, here, and only when the graph actually contains a modifier.
    *
    * Once because it is a property of the project rather than of a node, and here because
@@ -187,39 +202,30 @@ export async function startCycleRun(
       if (!worker) throw new Error(`cycle references unknown worker: ${node.worker}`)
 
       const dependsOn = definition.edges.filter((e) => e.to === node.key).map((e) => e.from)
-      const verdict = worker.enabled
-        ? await admit(
-            tx,
-            {
-              id: worker.id,
-              permissions: worker.permissions,
-              // The runtime decides *which* credential has to be alive, and the timeout
-              // decides for how long — a worker permitted to run for two hours needs more
-              // of a token left than one capped at ten minutes.
-              runtime: worker.runtime,
-              ...timeoutOf(worker.config),
-              // The exemption from `modifierReadiness`, out of the stored config for the
-              // same reason `timeoutMs` is: `workers.config` is the whole parsed worker,
-              // so a worker indexed before this field existed simply has none — which is
-              // also what every ordinary worker has, and is the direction that refuses.
-              ...bootstrapOf(worker.config),
-            },
-            policies,
-            readiness,
-            input.credentials,
-          )
-        : ({ allowed: false, reason: 'worker disabled' } as const)
+      const verdict = await admitWorker(tx, worker, policies, readiness, input.credentials)
 
       /**
        * What a machine would have to advertise to claim this node, computed before the
        * insert rather than inside it because the brake is a question about it. See the
        * `requires` column below for why it is snapshotted onto the job at all.
        */
-      const requires = workerRequirements({
-        runtime: worker.runtime as WorkerConfig['runtime'],
-        sandbox: worker.sandbox as WorkerConfig['sandbox'],
-        ...requiresOf(worker.config),
-      })
+      const requires = workerRequirements(
+        {
+          runtime: worker.runtime as WorkerConfig['runtime'],
+          sandbox: worker.sandbox as WorkerConfig['sandbox'],
+          /**
+           * `permissions` and `bootstrap:` are here because a modifier that runs in the
+           * project's image requires a machine that has built it, and those two are what
+           * decide whether this worker is one (`needsProjectImage`). Both come from the
+           * same places admission reads them from, so the queue and the refusal cannot
+           * disagree about what kind of worker this is.
+           */
+          permissions: worker.permissions as WorkerConfig['permissions'],
+          ...bootstrapOf(worker.config),
+          ...requiresOf(worker.config),
+        },
+        project.slug,
+      )
 
       /**
        * The brake, asked **after** admission, only of a node admission allowed, and only of
@@ -294,6 +300,10 @@ export async function startCycleRun(
            * Stored even on a node the brake withheld, which never reaches a claim query:
            * the row is the record of what this node *would* have needed, and it is what
            * makes "three batches waiting on this label" readable off the queue later.
+           *
+           * Computed once above rather than here, because the brake asks a question about
+           * this same list before the insert happens — two call sites would be two
+           * answers one edit apart.
            */
           requires,
           state,
@@ -380,6 +390,53 @@ export async function startCycleRun(
     }
   }
   return created
+}
+
+/**
+ * Admission for one stored worker — the question every path into the queue has to ask in
+ * the same words.
+ *
+ * It was the body of the loop above and is now a function because `rerunRun` asks it
+ * too. §4.13's claim that there is no second path into the queue holds only while the two
+ * callers ask *identically*: a re-run admitted on easier terms than the cycle run it
+ * belongs to would be a way to get an open breaker, a disabled worker or a project with
+ * no image past the guard, by hand, with no record of having done so.
+ *
+ * Everything it reads apart from `enabled` comes out of `workers.config`, which is the
+ * whole parsed worker — so the two guarded spreads below are the single place that
+ * decides what a field a worker never declared means. A second copy of them is where the
+ * two paths would start disagreeing about a modifier's timeout.
+ */
+export async function admitWorker(
+  db: Db,
+  worker: typeof workers.$inferSelect,
+  policies: ControlPlanePolicies,
+  readiness: ModifierReadiness | undefined,
+  credentials: FleetCredentials | undefined,
+): Promise<AdmissionVerdict> {
+  // Not a reason `admit` could give: a disabled worker is a declaration in config.yaml
+  // rather than a judgement about this minute, and it is checked before the queries.
+  if (!worker.enabled) return { allowed: false, reason: 'worker disabled' }
+  return admit(
+    db,
+    {
+      id: worker.id,
+      permissions: worker.permissions,
+      // The runtime decides *which* credential has to be alive, and the timeout decides
+      // for how long — a worker permitted to run for two hours needs more of a token left
+      // than one capped at ten minutes.
+      runtime: worker.runtime,
+      ...timeoutOf(worker.config),
+      // The exemption from `modifierReadiness`, out of the stored config for the same
+      // reason `timeoutMs` is: `workers.config` is the whole parsed worker, so a worker
+      // indexed before this field existed simply has none — which is also what every
+      // ordinary worker has, and is the direction that refuses.
+      ...bootstrapOf(worker.config),
+    },
+    policies,
+    readiness,
+    credentials,
+  )
 }
 
 /**
@@ -681,7 +738,7 @@ export async function markCoverage(
  * The slug is what a person types and what the path map is keyed by, so the refusal can
  * name the project rather than a uuid nobody can look up.
  */
-async function probeReadiness(db: Db, projectId: string): Promise<ModifierReadiness> {
+export async function probeReadiness(db: Db, projectId: string): Promise<ModifierReadiness> {
   const project = await db.query.projects.findFirst({ where: eq(projects.id, projectId) })
   if (!project) return { ready: false, reason: 'this cycle has no project' }
   return modifierReadiness(project.slug, await probeProject(project.slug))

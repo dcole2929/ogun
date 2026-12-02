@@ -22,6 +22,7 @@ import {
   when,
 } from '../ui.tsx'
 import { useProjectScope } from '../scope.tsx'
+import { RerunLink } from '../Rerun.tsx'
 
 /**
  * The result column is one line in a dense table, and a decline's reason is a sentence
@@ -450,8 +451,32 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
   if (r.run.outcome === 'approved') {
     return <>{findings > 0 ? `${findings} finding${findings === 1 ? '' : 's'}` : 'nothing found'}</>
   }
-  if (r.run.outcome === 'changes-requested') return <>rejected by the gate</>
-  if (r.run.outcome === 'error') return <>failed</>
+  /**
+   * The two outcomes that produced nothing and left nothing behind, each offering the one
+   * thing to do about it.
+   *
+   * Right here rather than in a column of its own, and only on these rows: the control is
+   * read as part of the sentence `failed · run again`, and a tenth column holding a button
+   * on one row in six is furniture on the other five. `RerunLink` renders nothing when the
+   * server did not offer it, so a row whose job has already been re-run — or whose work
+   * was published — says only what it said before.
+   */
+  if (r.run.outcome === 'changes-requested') {
+    return (
+      <>
+        rejected by the gate
+        <RerunLink run={r} />
+      </>
+    )
+  }
+  if (r.run.outcome === 'error') {
+    return (
+      <>
+        failed
+        <RerunLink run={r} />
+      </>
+    )
+  }
   // The reason, not the word `declined` again — the pill beside it already says that, and
   // the sentence is the whole result of the run (§4.13). Truncated here; the run page
   // carries it whole.

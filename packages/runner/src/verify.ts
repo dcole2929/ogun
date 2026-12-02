@@ -1,6 +1,11 @@
 import { existsSync } from 'node:fs'
 import type { GateResult, Lens, RunEvent, VerifyConfig } from '@ogun/core'
-import { findingsDocumentSchema, parseFingerprint, PROJECT_CONFIG_PATH } from '@ogun/core'
+import {
+  findingsDocumentSchema,
+  parseFingerprint,
+  PROJECT_CONFIG_PATH,
+  SERVICES_START_EXIT_CODE,
+} from '@ogun/core'
 import {
   PROJECT_IMAGE_LENS,
   runProjectImageLens,
@@ -492,6 +497,25 @@ async function testsCheck(
         "remained of the job's timeout, and was killed. A suite that does not finish has " +
         'not passed' + outputOf(tail, stderr),
       true,
+    )
+  }
+  /**
+   * The suite never ran: the project's own `services.start` failed in the verification
+   * container, before the command below was reached (`services.ts`).
+   *
+   * Told apart from a red suite because the two mean opposite things about the patch.
+   * `ran: false` is the load-bearing half — a red suite is evidence against the diff and
+   * buys a retry round to fix it, while a stack that did not come up is evidence about the
+   * machine, and a second round would spend the rest of the budget producing the same
+   * failure. The sentence matters for the same reason: "your suite is failing" sends
+   * somebody to read a diff that is very likely fine.
+   */
+  if (code === SERVICES_START_EXIT_CODE) {
+    return fail(
+      `the project's \`services.start\` command failed in the verification container after ` +
+        `${elapsed}s, so \`${input.testCommand}\` was never run — the patch is unproved ` +
+        'rather than broken' + outputOf(tail, stderr),
+      false,
     )
   }
   if (code !== 0) {

@@ -1,12 +1,16 @@
 import { mkdir, writeFile } from 'node:fs/promises'
-import { open, settle } from './harness.ts'
+import { open, reroute, settle } from './harness.ts'
 import {
   ALL_CLEAR,
   COVERAGE,
   LINEAR_OPTIONS_UNREACHABLE,
   QUEUE_UNMATCHED,
+  RERUN_PRESSED,
+  RUN_FAILED,
+  RUN_PUBLISHED,
   RUN_WITH_EVENTS,
   RUNS,
+  RUNS_AFTER_RERUN,
 } from './fixtures.ts'
 
 /**
@@ -84,6 +88,26 @@ type Shot = {
   clip?: { x: number; y: number; width: number; height: number }
 }
 
+/**
+ * Open one source's editor, by name.
+ *
+ * `page.click('text=Edit')` used to do this, because exactly one card had the button —
+ * every other source was a github one, which had no editor. Both kinds are editable now,
+ * so a bare text selector matches several and playwright refuses it in strict mode. The
+ * name is also what the shot is actually about.
+ */
+const edit = async (page: Awaited<ReturnType<typeof open>>['page'], source: string) => {
+  await page
+    .locator('.card')
+    .filter({ hasText: source })
+    .first()
+    .getByRole('button', { name: 'Edit' })
+    .click()
+  await page.waitForSelector('.form')
+}
+
+const editLinear = (page: Awaited<ReturnType<typeof open>>['page']) => edit(page, 'linear-todo')
+
 const SHOTS: Shot[] = [
   {
     name: 'workers',
@@ -114,11 +138,35 @@ const SHOTS: Shot[] = [
     },
   },
   {
+    /**
+     * The listing: four sources, each saying what makes it fire as a grid of terms, and a
+     * failing one whose 900-character detail is a single line with a disclosure after it.
+     *
+     * `fullPage` because there are four cards now and the one this change is most about —
+     * the failing source — is the third of them.
+     */
     name: 'sources',
     path: '/sources',
+    fullPage: true,
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.waitForSelector('.card')
+      await page.waitForSelector('.conditions')
+    },
+  },
+  {
+    /** The same failing source with its disclosure open: the detail, the remedy, the polls. */
+    name: 'source-failure-open',
+    path: '/sources',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page
+        .locator('.card')
+        .filter({ hasText: 'linear-escalations' })
+        .first()
+        .locator('.source-why button')
+        .click()
+      await page.waitForSelector('.source-panel')
     },
   },
   {
@@ -126,8 +174,20 @@ const SHOTS: Shot[] = [
     path: '/sources',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
-      await page.waitForSelector('.form')
+      await editLinear(page)
+    },
+  },
+  {
+    /**
+     * The editor a github source did not have. Repositories, one label, and the branch
+     * prefix with the sentence that says what it is for rather than what it is.
+     */
+    name: 'source-editing-github',
+    path: '/sources',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await edit(page, 'pr-feedback')
     },
   },
   {
@@ -141,8 +201,7 @@ const SHOTS: Shot[] = [
     path: '/sources',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
-      await page.waitForSelector('.form')
+      await editLinear(page)
       // The statuses picker, which is the one narrowed by the teams above it.
       await page.click('.field:has(> .field-label:text-is("Statuses")) input')
       await page.waitForSelector('.picker-list')
@@ -158,7 +217,7 @@ const SHOTS: Shot[] = [
     linearOptions: 'unreachable',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
+      await editLinear(page)
       await page.waitForSelector('.note')
     },
   },
@@ -241,6 +300,75 @@ const SHOTS: Shot[] = [
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
       await page.waitForSelector('table')
+    },
+  },
+  {
+    /**
+     * The press, acknowledged in place.
+     *
+     * Photographed because the thing under review is a sentence that nearly did not
+     * survive: the press invalidates the runs query, the row comes back saying the job can
+     * no longer be repeated, and an earlier draft therefore erased its own confirmation a
+     * moment after showing it. A picture of the row holding "implement is queued again" is
+     * the evidence that reads at a glance.
+     */
+    name: 'runs-rerun',
+    path: '/runs',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs': RUNS, '/api/runs/run-error/rerun': RERUN_PRESSED },
+    act: async (page) => {
+      // The list as it is after the press, so the picture shows the settled state rather
+      // than the half-second in which the offer and its acknowledgement are both up.
+      await reroute(page, '/api/runs', RUNS_AFTER_RERUN)
+      await page
+        .locator('tr:has(a[href="/runs/run-error"]) .linklike')
+        .click()
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('tr:has(a[href="/runs/run-error"])')
+            ?.textContent?.includes('queued again') ?? false,
+      )
+    },
+  },
+  {
+    /**
+     * The reported problem and its answer in one frame: the run that failed before
+     * producing anything, the cause it failed for, and a control that repeats *that* job
+     * rather than starting a new one. Until this change the page ended at the error.
+     */
+    name: 'run-rerun',
+    path: '/runs/run-failed',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs/run-failed': RUN_FAILED },
+  },
+  {
+    /**
+     * The line, enforced. A run whose patch is already a pull request offers no control at
+     * all and says which pull request a second run would duplicate — rather than a greyed
+     * button with the reason hidden in a tooltip, which is where a sentence goes to not be
+     * read.
+     */
+    name: 'run-rerun-refused',
+    path: '/runs/run-published',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs/run-published': RUN_PUBLISHED },
+  },
+  {
+    /**
+     * The other reader of a source's conditions, expanded.
+     *
+     * Coverage renders them as one line inside a sentence, from the same pairs the cards
+     * lay out as a grid — so this shot is where the two are checked against each other.
+     * The poll history under it is the same component the Sources disclosure opens.
+     */
+    name: 'coverage-source',
+    path: '/coverage',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page.locator('tr:has-text("linear-escalations")').first().click()
+      await page.waitForSelector('table table')
     },
   },
   {
