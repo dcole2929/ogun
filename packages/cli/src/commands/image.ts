@@ -106,8 +106,14 @@ async function bundleCli(): Promise<void> {
      *
      * Externalising the boundary module keeps the import lazy, so it is reached only by
      * the `db` subcommands, which are host-side and never run in a sandbox.
+     *
+     * `@ogun/core/migrations` is the same boundary one module further out — it holds the
+     * migrator and opens its own connection — and it is listed for the same reason rather
+     * than because it is a second kind of thing. Every module that reaches postgres
+     * belongs here, and the test beside this list is what notices when one is added and
+     * this is not.
      */
-    external: ['drizzle-orm', 'postgres', '@ogun/core/db'],
+    external: ['drizzle-orm', 'postgres', '@ogun/core/db', '@ogun/core/migrations'],
     // yaml is CJS and calls require() at module scope. Bundling CJS into ESM needs a
     // createRequire shim or it dies on the first dynamic require at startup.
     banner: {

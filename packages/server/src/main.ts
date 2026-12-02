@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { createApp } from './app.ts'
 import { createContext } from './context.ts'
 import { localConfigPath } from '@ogun/core'
+import { migrationState } from '@ogun/core/migrations'
 import { assertBindIsSafe, InsecureBind, LOCAL_BINDS, resolveAuth } from './auth.ts'
 import { reconcileCoverage, reconcileStalledCycles, sweepStaleClaims } from './foreman/sweep.ts'
 import { tick } from './foreman/scheduler.ts'
@@ -51,6 +52,49 @@ try {
 }
 
 const ctx = createContext(undefined, Boolean(auth.token))
+
+/**
+ * Refuse to serve against a schema older than this code, and say which migrations are
+ * missing.
+ *
+ * This is not a precaution. It happened: the database was missing the `change_request`
+ * column and every source poll failed with `Failed query: select … change_request …`
+ * followed by fifteen UUID parameters — the worst available rendering of "run your
+ * migrations", repeated once a minute in a log, by a control plane that reported itself
+ * listening and healthy. Nothing in that output names the schema, so the search started
+ * everywhere else.
+ *
+ * Fail closed rather than warn, for the reason the runner's gateway does: the degraded
+ * mode is not a smaller version of working. Every query that touches a newer column fails,
+ * which means sources stop polling, the UI's pages 500, and the parts that happen to
+ * still work make it look like a partial outage somewhere else. A process that exits with
+ * the fix in its last line is a better outcome than one that stays up misreporting, and
+ * `ogun server -d` prints the tail of the log when a start fails, so the sentence is in
+ * front of whoever ran it either way.
+ *
+ * A database *ahead* of this code is not refused. It is a checkout rolled back under a
+ * database that moved on, every column this build reads exists, and the server works —
+ * so the honest answer is to say so once and carry on, which is also what the test harness
+ * concluded about the same situation (see `isAhead` there).
+ */
+const schemaState = await migrationState(ctx.db)
+if (schemaState.pending.length > 0) {
+  console.error(
+    `\nogun-server: this database is ${schemaState.pending.length} migration(s) behind ` +
+      'this build, so queries would fail on columns that do not exist yet:\n' +
+      schemaState.pending.map((name) => `    ${name}`).join('\n') +
+      '\n  `ogun db migrate`, then start the server again.\n',
+  )
+  await ctx.close()
+  process.exit(1)
+}
+if (schemaState.ahead > 0) {
+  console.log(
+    `  this database has ${schemaState.ahead} migration(s) this checkout does not — ` +
+      'it is ahead of the code',
+  )
+}
+
 const server = serve(
   { fetch: createApp(ctx, auth.token).fetch, port, hostname: auth.bind },
   (info) => {
