@@ -11,6 +11,7 @@ import {
   listProjectSecrets,
   loadLocalConfig,
   localConfigPath,
+  modelRouter,
   normalizeSecretInput,
   sealSecret,
   SECRET_NAMES,
@@ -150,6 +151,31 @@ systemRoutes.get('/', async (c) => {
       isRunner: Boolean(local?.runner),
       runnerName: local?.runner?.name ?? null,
     },
+    /**
+     * What `model: worker` and `model: reviewer` actually resolve to, and the variables
+     * that change them.
+     *
+     * Read-only, and reported rather than decided. The runner is the only thing that
+     * resolves a model — `resolveModel` lives there and nothing here calls it — and this
+     * endpoint prints the table core builds so that the answer exists somewhere other
+     * than a runner process's memory. Before this, "what model will this worker use" could
+     * only be answered by reading source.
+     *
+     * Writable was considered and dropped, for a reason rather than for time: there is no
+     * store for it. A role's pin comes from this *process's* environment, so writing one
+     * would mean either editing the operator's shell profile from a web page or inventing a
+     * fourth place a model id can live, beside the env, the defaults, and the worker's own
+     * `model:` — which is now the honest knob for "this worker should use that model" and
+     * is editable in the UI.
+     *
+     * Scoped to this host, like the `host` block above and for the same reason
+     * `runners.credentials` exists: the variables live on whichever machine runs the
+     * runner, and a control plane cannot read another machine's environment. On one box
+     * these are the same answer; on two, this is the control plane's own and the page says
+     * so. Reporting a remote runner's router means the runner sending it on its claims,
+     * which is a column and a heartbeat change rather than a line here.
+     */
+    modelRouter: modelRouter(),
     /**
      * Which projects have an API key on this machine — the name and nothing else.
      *

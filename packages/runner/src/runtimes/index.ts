@@ -1,3 +1,4 @@
+import { isModelRole, modelRouter, type ModelPin } from '@ogun/core'
 import { claudeRuntime } from './claude.ts'
 import { codexRuntime } from './codex.ts'
 import type { RuntimeSpec } from './types.ts'
@@ -14,45 +15,52 @@ export const resolveRuntime = (name: string): RuntimeSpec => {
 }
 
 /**
- * Model roles map to concrete models here (§4.7). The worker burns most of the tokens
- * and most of the clock; the reviewer runs several times per job and one bad approve
- * costs a bad PR. So: strong model on judgment, cheap model on the work.
+ * The router, as a table keyed the way it used to be declared here.
  *
- * **A pinned model is an account-compatibility claim, and it is the one that broke.**
- * Codex on a ChatGPT subscription — which is Ogun's whole cost model (principle 1) —
- * rejects every `-m` this router used to send, with a 400 that names the account type
- * rather than the model:
+ * The declaration moved to `@ogun/core`'s `config/models.ts`, with the incident that
+ * shaped it and the environment variable names. What stayed is this: **the runner is the
+ * only thing that resolves a model.** Core builds the table because a table of defaults
+ * plus the variables that change them is configuration, and the control plane needs to be
+ * able to *print* it; nothing on the control plane may choose from it, and nothing outside
+ * this module calls `resolveModel`.
  *
- *     The 'gpt-5.1-codex' model is not supported when using Codex with a ChatGPT account.
- *
- * So a codex worker never ran on this machine, and the failure breaker was three nights
- * from latching it off permanently as though that were policy.
- *
- * Setting either variable to the empty string sends no `-m` at all and lets the runtime
- * pick its own account default, which is the portable choice when a pin turns out to be
- * wrong on a new machine — every preset's argv builder already omits the flag when the
- * model is falsy.
+ * Kept as a derived shape rather than deleted because it is what a reader of a run's
+ * events expects to be able to look up, and because the per-process environment is read
+ * once here rather than on every job.
  */
-export const MODEL_ROUTER: Record<string, Record<string, string>> = {
-  claude: {
-    worker: process.env.OGUN_CLAUDE_WORKER_MODEL ?? 'claude-sonnet-5',
-    reviewer: process.env.OGUN_CLAUDE_REVIEWER_MODEL ?? 'claude-opus-5',
-  },
-  /**
-   * Both roles resolve to the same model because a ChatGPT account is offered exactly
-   * one. Probed against codex-cli 0.147.0: `gpt-5.1-codex`, `gpt-5.1-codex-max`,
-   * `gpt-5-codex`, `gpt-5.1`, `gpt-5`, `codex-mini-latest` and the `gpt-5.6-*` siblings
-   * are all refused; `gpt-5.6-sol` is what the account resolves to on its own. There is
-   * no cheap/strong split to spend here until an API-key runtime exists.
-   */
-  codex: {
-    worker: process.env.OGUN_CODEX_WORKER_MODEL ?? 'gpt-5.6-sol',
-    reviewer: process.env.OGUN_CODEX_REVIEWER_MODEL ?? 'gpt-5.6-sol',
-  },
+export const MODEL_ROUTER: Record<string, Record<string, string>> = router(modelRouter())
+
+function router(pins: ModelPin[]): Record<string, Record<string, string>> {
+  const table: Record<string, Record<string, string>> = {}
+  for (const pin of pins) {
+    const runtime = (table[pin.runtime] ??= {})
+    runtime[pin.role] = pin.model
+  }
+  return table
 }
 
-export const resolveModel = (runtime: string, role: string): string | undefined =>
-  MODEL_ROUTER[runtime]?.[role] ?? (role.includes('-') ? role : undefined)
+/**
+ * The concrete model to send, given a runtime and whatever the worker wrote in `model:`.
+ *
+ * Three cases, and the third is the one that changed:
+ *
+ *  - a role (`worker`, `reviewer`) resolves through the router;
+ *  - the empty string resolves to `undefined`, which every preset's argv builder reads as
+ *    "omit `-m` and let the harness choose its account default";
+ *  - **anything else is a concrete model id and is sent verbatim.**
+ *
+ * That last line used to read `role.includes('-') ? role : undefined`. The hyphen was
+ * doing the work of a decision nobody had made, and it was wrong in the silent direction:
+ * `model: opus` is not a role, has no hyphen, and resolved to *no model at all* — so a run
+ * that was asked for a specific model used the harness's default and reported the name
+ * somebody typed as though it had been honoured. A string that is not a role is now a
+ * model id, which is what a person writing one means, and a model id this account cannot
+ * serve fails at the API with the vendor's own sentence rather than silently not applying.
+ */
+export const resolveModel = (runtime: string, model: string): string | undefined => {
+  if (isModelRole(model)) return MODEL_ROUTER[runtime]?.[model] || undefined
+  return model === '' ? undefined : model
+}
 
 export * from './types.ts'
 export { claudeRuntime, codexRuntime }

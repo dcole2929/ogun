@@ -8,6 +8,7 @@ import type { ReactElement } from 'react'
 import { Markdown } from '../src/Markdown.tsx'
 import { SkillsPage } from '../src/pages/Skills.tsx'
 import { WorkersPage } from '../src/pages/Workers.tsx'
+import { WorkerForm } from '../src/pages/WorkerForm.tsx'
 import { FindingsPage } from '../src/pages/Findings.tsx'
 import { RunsPage } from '../src/pages/Runs.tsx'
 import { RunDetailPage } from '../src/pages/RunDetail.tsx'
@@ -121,6 +122,22 @@ const systemWith = (writes: SystemInfo['projectSecretWrites']): SystemInfo => ({
     isRunner: false,
     runnerName: null,
   },
+  modelRouter: [
+    {
+      runtime: 'claude',
+      role: 'worker',
+      model: 'claude-sonnet-5',
+      source: 'default' as const,
+      env: 'OGUN_CLAUDE_WORKER_MODEL',
+    },
+    {
+      runtime: 'claude',
+      role: 'reviewer',
+      model: 'claude-opus-5',
+      source: 'env' as const,
+      env: 'OGUN_CLAUDE_REVIEWER_MODEL',
+    },
+  ],
   projectSecrets: [{ project: 'ogun', name: 'linear', state: 'present' }],
   projectSecretWrites: writes,
   checkouts: [],
@@ -572,7 +589,47 @@ const workerRow = (
   nextRun: null,
   drivenBy: null,
   effectivePrompt: { text: '', source: 'skill' as const },
+  /**
+   * The gate as the server describes it — mandatory lenses for a modifier, the standing
+   * rubric for anything else, with one dropped so the struck-through state is rendered by
+   * something rather than only styled.
+   */
+  gate:
+    over.permissions === 'modifier'
+      ? {
+          lenses: [
+            { name: 'commit-message', method: 'tool' as const, origin: 'mandatory' as const, why: 'closing keywords cannot be unwritten once a branch merges' },
+            { name: 'self-gating', method: 'tool' as const, origin: 'mandatory' as const, why: 'whether this patch edits the file that decides how it is judged' },
+            { name: 'tests', method: 'tool' as const, origin: 'mandatory' as const, why: "the project's own suite" },
+            { name: 'review', method: 'agent' as const, origin: 'declared' as const },
+          ],
+          ungated: false,
+        }
+      : {
+          lenses: [
+            { name: 'schema', method: 'tool' as const, origin: 'default' as const, why: 'the output document parses' },
+            { name: 'grounded', method: 'tool' as const, origin: 'default' as const, why: 'every citation exists', skipped: 'skipDefaultLenses' as const },
+          ],
+          ungated: false,
+        },
 })
+
+const LENS_POLICY = {
+  mandatory: {
+    observer: [],
+    reviewer: [],
+    modifier: [
+      { name: 'commit-message', why: 'closing keywords cannot be unwritten once a branch merges' },
+      { name: 'self-gating', why: 'whether this patch edits the file that decides how it is judged' },
+      { name: 'tests', why: "the project's own suite, which belongs to the project" },
+    ],
+  },
+  defaults: [
+    { name: 'schema', why: 'the output document parses' },
+    { name: 'grounded', why: 'every citation exists in the tree it was read from' },
+  ],
+  bootstrapSwap: { from: 'tests', to: 'project-image', why: 'the image this patch proposes' },
+}
 
 const WORKERS = {
   workers: [
@@ -586,6 +643,7 @@ const WORKERS = {
   hashes: {},
   policies: {},
   allowSandboxDowngrade: {},
+  lensPolicy: LENS_POLICY,
 }
 
 const seedWorkers = (qc: QueryClient) => {
@@ -623,6 +681,120 @@ test('an emptied section says it is filtered rather than offering to create', ()
     qc.setQueryData(['allWorkers', 'ogun'], { ...WORKERS, workers: [] })
   })
   assert.match(html, /no workers yet/, 'a genuinely empty project still invites one')
+})
+
+/**
+ * The gate, on the card, because it was visible nowhere at all before this.
+ *
+ * The three lenses a modifier cannot remove are the point: `lensProfile: none` reads like
+ * a switch that turns the gate off, and on a modifier it is not one. A reader has to be
+ * able to see what still runs without opening the editor.
+ */
+test('a worker card says what grades it, mandatory lenses included', () => {
+  const html = renderScoped(<WorkersPage />, 'ogun', seedWorkers)
+  for (const lens of ['commit-message', 'self-gating', 'tests']) {
+    assert.match(html, new RegExp(lens), `${lens} is named on the modifier's card`)
+  }
+  assert.match(html, /always runs/, 'a mandatory lens says so on hover')
+  // A dropped default stays in the line, struck through — an omission would read the same
+  // whether somebody switched it off or this build never had it.
+  assert.match(html, /gate-skipped/, 'a switched-off lens is shown as switched off')
+  assert.match(html, /switched off by skipDefaultLenses/)
+})
+
+/**
+ * The editor: a model is choosable as a model, and the gate is editable with the part that
+ * is not editable shown beside it.
+ */
+test('the worker form offers concrete models and the roles they resolve to', () => {
+  const html = render(
+    <WorkerForm
+      projectSlug="ogun"
+      allowSandboxDowngrade={false}
+      lensPolicy={LENS_POLICY}
+      onDone={() => {}}
+    />,
+    (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+  )
+  // Both roles, each showing what it resolves to rather than standing as a bare word.
+  assert.match(html, /worker → claude-sonnet-5/)
+  assert.match(html, /reviewer → claude-opus-5/)
+  // And the concrete models themselves, as options a person can simply pick.
+  assert.match(html, /value="claude-opus-5"/)
+  assert.match(html, /another model…/)
+})
+
+test('the worker form shows the gate, and names what cannot be removed', () => {
+  const html = render(
+    <WorkerForm
+      projectSlug="ogun"
+      allowSandboxDowngrade={false}
+      lensPolicy={LENS_POLICY}
+      existing={{
+        id: 'implement',
+        name: 'implement',
+        skillRef: 'make-a-change',
+        runtime: 'claude',
+        modelRole: 'claude-opus-5',
+        permissions: 'modifier',
+        sandbox: 'container',
+        enabled: true,
+        versionHash: 'h',
+        config: { verify: { expectations: [{ name: 'review', method: 'agent' }] } },
+      }}
+      onDone={() => {}}
+    />,
+    (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+  )
+  assert.match(html, /Verify gate/)
+  for (const lens of ['commit-message', 'self-gating', 'tests']) {
+    assert.match(html, new RegExp(lens))
+  }
+  assert.match(html, /always/, 'the mandatory lenses are labelled')
+  assert.match(html, /Reviewer model/, 'a modifier can choose who reads its diff')
+  // The honest refusal, in the place somebody would otherwise go looking for the control.
+  assert.match(html, /different <em>harness<\/em>|different .?harness/)
+})
+
+/**
+ * A modifier whose own model is what the reviewer role resolves to — the trap §4.7 exists
+ * to prevent, which `.ogun/config.yaml` was in without anybody noticing.
+ */
+test('the form says when the reviewer is the model that writes the patch', () => {
+  const html = render(
+    <WorkerForm
+      projectSlug="ogun"
+      allowSandboxDowngrade={false}
+      lensPolicy={LENS_POLICY}
+      existing={{
+        id: 'implement',
+        name: 'implement',
+        skillRef: 'make-a-change',
+        runtime: 'claude',
+        modelRole: 'claude-opus-5',
+        permissions: 'modifier',
+        sandbox: 'container',
+        enabled: true,
+        versionHash: 'h',
+        config: {},
+      }}
+      onDone={() => {}}
+    />,
+    (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+  )
+  assert.match(html, /This is the model that writes the patch/)
+})
+
+/** The router, on the page that already answers "what can this machine do". */
+test('settings reports what each model role resolves to and the variable that changes it', () => {
+  const html = render(<SettingsPage />, (qc) =>
+    qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: ['linear'] })),
+  )
+  assert.match(html, /Model router/)
+  assert.match(html, /claude-sonnet-5/)
+  assert.match(html, /OGUN_CLAUDE_WORKER_MODEL/, 'the variable that changes a pin is named')
+  // A pin somebody set and a pin the build ships send a reader to different places.
+  assert.match(html, /default · OGUN_CLAUDE_WORKER_MODEL/)
 })
 
 /**

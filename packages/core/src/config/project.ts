@@ -7,6 +7,13 @@ import { envSchema, type EnvConfig } from './env.ts'
 import { servicesSchema, type ServicesConfig } from './services.ts'
 import { CONNECTED_APPS } from '../connections.ts'
 import { needsProjectImage, projectImageLabel } from '../image.ts'
+/**
+ * `MODEL_ROLES` used to be declared here. It lives in `models.ts` now, beside the table
+ * that turns a role into a model id and the environment variables that change it — the
+ * whole of which was previously invisible inside the runner. Re-exported from
+ * `config/index.ts` like everything else in this directory, so `import { MODEL_ROLES }
+ * from '@ogun/core'` is unchanged.
+ */
 
 export const RUNTIMES = ['claude', 'codex'] as const
 export type Runtime = (typeof RUNTIMES)[number]
@@ -101,9 +108,6 @@ export type BootstrapKind = (typeof BOOTSTRAP_KINDS)[number]
  */
 export const DEFAULT_WORKER_TIMEOUT_MS = 30 * 60_000
 
-/** Model names are roles, not tiers — a router maps them to specs (§4.7). */
-export const MODEL_ROLES = ['worker', 'reviewer'] as const
-
 export const lensSchema = z.object({
   name: z.string().min(1),
   method: z.enum(['tool', 'agent']),
@@ -115,18 +119,95 @@ export const lensSchema = z.object({
 })
 export type Lens = z.infer<typeof lensSchema>
 
+/**
+ * Who grades this worker's patch, when the `review` agent lens runs.
+ *
+ * ### Why this is a block and not a string
+ *
+ * The lens used to be handed `resolveModel(job.runtime, 'reviewer')` and nothing else, so
+ * a worker had exactly one reviewer: whatever its *own* runtime's `reviewer` role
+ * resolved to. That is a sensible default and a bad only-option. The thing people
+ * actually ask for is a second opinion from a different house — claude writes, an OpenAI
+ * model reads — and "a different model" and "a different harness" are not the same
+ * request, so there are two keys.
+ *
+ * ### `model` works. `runtime` is refused, with the reasons.
+ *
+ * `model:` is honoured end to end today: the lens already takes a model id, the sandbox
+ * already has the credential path for its own runtime, and the gateway already splices
+ * the right vendor's token by hostname.
+ *
+ * `runtime:` is refused by `workerSchema` below when it differs from the worker's own,
+ * because four things would silently be wrong rather than one loudly:
+ *
+ *  1. `containerCommand` prefixes every non-raw exec with the *sandbox's* runtime binary,
+ *     so a codex reviewer's argv would be handed to `claude`;
+ *  2. `credentialStubs(opts.runtime)` places one runtime's credential-shaped file, so the
+ *     other CLI starts up unauthenticated;
+ *  3. `resolveEgressAllow(policy, runtime)` builds a per-runtime allowlist on purpose —
+ *     "a claude worker carries no OpenAI rule and vice versa" — so the second harness has
+ *     no route to its own API;
+ *  4. `workerRequirements` would have to make the job need *both* binaries on the runner,
+ *     and admission would have to preflight *both* credentials, or the job is dispatched
+ *     to a machine that cannot run half of it.
+ *
+ * None of those produces a readable failure. Refused here, named, is the better one.
+ */
+export const reviewerSchema = z.object({
+  /**
+   * The harness the reviewer runs on. Only the worker's own, today — see above. Spelled
+   * anyway, rather than left out, because the field is what the refusal can point at: a
+   * person who wants cross-house review finds a sentence naming the four seams instead of
+   * a key that does not exist.
+   */
+  runtime: z.enum(RUNTIMES).optional(),
+  /**
+   * A role name or a concrete model id, same vocabulary as `worker.model`.
+   *
+   * Absent means the `reviewer` role for the worker's runtime — deliberately **not** the
+   * worker's own model. A patch graded by the model that wrote it is the cheap half of a
+   * second opinion and the wrong half (§4.7), and that must never become the accidental
+   * default. Setting it to the worker's model by hand is a person's call, and the runner
+   * notes on the timeline when the two coincide so it is a decision rather than a
+   * surprise.
+   */
+  model: z.string().min(1).optional(),
+})
+export type ReviewerConfig = z.infer<typeof reviewerSchema>
+
 export const verifySchema = z.object({
   expectations: z.array(lensSchema).default([]),
   /** Drop specific defaults by name rather than replacing the whole set. */
   skipDefaultLenses: z.array(z.string()).default([]),
   /** `none` for non-code work where the standing rubric is meaningless. */
   lensProfile: z.enum(['default', 'none']).default('default'),
+  /** Who reads the diff when the `review` lens runs. See `reviewerSchema`. */
+  reviewer: reviewerSchema.optional(),
 })
 export type VerifyConfig = z.infer<typeof verifySchema>
 
 export const workerSchema = z.object({
   skill: z.string().min(1),
   runtime: z.enum(RUNTIMES).default('claude'),
+  /**
+   * Which model this worker runs on: a role from `MODEL_ROLES`, or a concrete model id.
+   *
+   * Both are first-class now and the second one is new. `worker` and `reviewer` are in
+   * every config in the field and keep meaning what §4.7 says they mean — cheap model on
+   * the work, strong model on judgment — but they are a way of saying it rather than the
+   * only way, and `model: claude-opus-5` is now a thing a worker may plainly state.
+   *
+   * Still a `string` rather than an enum, and that is the decision: Ogun has no catalogue
+   * of models and must not grow one. A closed list here is wrong the week after it is
+   * written, and wrong in the direction that refuses the model somebody is paying for.
+   * What was replaced is the *heuristic* — `resolveModel` used to treat "contains a
+   * hyphen" as the test for a literal id, so `model: opus` resolved to no model at all
+   * and the run silently used the harness's own default under a name somebody chose.
+   *
+   * The empty string is kept and means what it means for the env overrides: send no `-m`,
+   * let the harness pick. That is the portable answer when a pin turns out to be wrong on
+   * a new machine, and it is the one spelling that cannot be confused with a model id.
+   */
   model: z.string().default('worker'),
   permissions: z.enum(PERMISSION_PROFILES).default('reviewer'),
   sandbox: z.enum(SANDBOX_KINDS).default('container'),
@@ -297,6 +378,39 @@ export const workerSchema = z.object({
         'test-command requirements every other modifier is held to, so it is only ' +
         `accepted on the worker it was written for. This one is missing ${wrong.join(', ')}. ` +
         'Remove the line, or make the worker the one it describes',
+    })
+  })
+  /**
+   * A reviewer on a different harness than the worker, refused where it is written.
+   *
+   * `reviewerSchema` lists the four things that would be wrong — the binary the sandbox
+   * prefixes, the credential stub it stages, the per-runtime egress allowlist, and the
+   * capability the job would have to require of a runner — and the reason this is a
+   * refusal rather than a warning is that not one of them fails legibly. A codex
+   * reviewer's argv handed to `claude` exits non-zero with a usage error, which
+   * `runReviewLens` reads as "no verdict file", which `reviewVerdict` correctly reports as
+   * an unreviewed patch. The run then ends `changes-requested` citing a reviewer that
+   * never answered, and nothing anywhere says the wrong binary was invoked.
+   *
+   * Refused only when it *differs*. Writing the worker's own runtime out longhand is
+   * harmless, and is how a config says "yes, deliberately the same house".
+   */
+  .check((ctx) => {
+    const worker = ctx.value
+    const wanted = worker.verify?.reviewer?.runtime
+    if (!wanted || wanted === worker.runtime) return
+    ctx.issues.push({
+      code: 'custom',
+      input: worker,
+      path: ['verify', 'reviewer', 'runtime'],
+      message:
+        `this worker runs on \`${worker.runtime}\` and asks to be reviewed on ` +
+        `\`${wanted}\`. Cross-harness review is not wired yet: the sandbox prefixes every ` +
+        "agent invocation with its own runtime's binary, stages only that runtime's " +
+        'credential, and builds a per-runtime egress allowlist — so the reviewer would be ' +
+        'started as the wrong CLI, unauthenticated, with no route to its own API, and the ' +
+        'run would report an unreviewed patch rather than a misconfiguration. ' +
+        '`verify.reviewer.model` chooses a different model on this runtime and does work',
     })
   })
 export type WorkerConfig = z.infer<typeof workerSchema>
