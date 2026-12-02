@@ -149,9 +149,12 @@ Decline, and say which of these it was:
 - **The change is ambiguous** — two defensible ways to do it and nothing in the plan, the
   write-up or the codebase choosing between them. Guessing hands a person a diff that is
   half work and half decision, and they cannot review one half without arguing the other.
-- **The change is large** — it spans a subsystem, changes an interface with other callers,
-  or needs a migration. Size is not the objection; unreviewability is. A person should be
-  able to hold your whole diff against one claim.
+- **The change is large** — it spans a subsystem, or changes an interface with other
+  callers. Size is not the objection; unreviewability is. A person should be able to hold
+  your whole diff against one claim — and a schema migration together with the code it
+  exists to serve is one claim, so carry both and let the message say why they arrived
+  together. It is the migration landing on its own, with nothing in the diff saying what
+  it is for, that nobody can review.
 - **The suite cannot see it.** A change nothing can prove is a change nobody should merge
   from an agent, and the gate will refuse it anyway.
 - **It needs something you do not have** — a credential, a host outside this sandbox's
