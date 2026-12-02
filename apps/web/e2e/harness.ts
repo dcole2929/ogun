@@ -74,6 +74,28 @@ export type Harness = {
 }
 
 /**
+ * Change what one route answers with, from now on.
+ *
+ * `open`'s `overrides` are fixed for the life of the page, which is right for every test
+ * that reads a surface and wrong for one about a *write*: a page that posts something
+ * then refetches gets the same body back, so the half of the behaviour that depends on
+ * the world having changed is never exercised. The re-run control is exactly that — a
+ * successful press makes the server stop offering it, and the acknowledgement has to
+ * survive that answer arriving.
+ *
+ * Registered after `open`'s handler and therefore ahead of it: playwright matches routes
+ * most-recently-added first. A predicate rather than a glob, because the pathname is the
+ * whole of the match and a glob would also have to describe the query string.
+ */
+export async function reroute(page: Page, pathname: string, body: unknown): Promise<void> {
+  await page.route(
+    (url) => url.pathname === pathname,
+    (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }),
+  )
+}
+
+/**
  * A browser on the built app, with `/api` answered from fixtures.
  *
  * `overrides` replaces one route's body — how a test says "now the status endpoint

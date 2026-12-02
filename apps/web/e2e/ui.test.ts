@@ -1,8 +1,17 @@
 import { strict as assert } from 'node:assert'
 import { after, before, describe, test } from 'node:test'
 import type { Page } from 'playwright'
-import { open, settle, type Harness } from './harness.ts'
-import { ALL_CLEAR, RUN_WITH_EVENTS, RUNS, SYSTEM } from './fixtures.ts'
+import { open, reroute, settle, type Harness } from './harness.ts'
+import {
+  ALL_CLEAR,
+  RERUN_PRESSED,
+  RUN_FAILED,
+  RUN_PUBLISHED,
+  RUN_WITH_EVENTS,
+  RUNS,
+  RUNS_AFTER_RERUN,
+  SYSTEM,
+} from './fixtures.ts'
 
 /**
  * The tray is a toggle, and these tests share one browser for speed — so a test that
@@ -451,6 +460,131 @@ describe('the runs list', () => {
       (el) => getComputedStyle(el, '::before').animationName,
     )
     assert.equal(name, 'pulse')
+  })
+
+  /**
+   * The control, where the word `failed` is — and *only* where the server offered it.
+   *
+   * The negative half is the one worth a browser test. The published row is `dispatched`
+   * with a pull request in its own Produced cell, so a page deriving the rule from the row
+   * in front of it would have everything it needed to get this wrong in the one direction
+   * that opens a second pull request.
+   */
+  test('a failed row offers to run it again; a published one does not', async () => {
+    const { page } = h
+    await onList(page)
+    const again = page.locator('tbody .linklike')
+    assert.equal(await again.count(), 2, 'the crash and the gate rejection, and nothing else')
+
+    const failed = page.locator('tr:has(a[href="/runs/run-error"])')
+    assert.match((await failed.textContent()) ?? '', /failed · run again/)
+
+    const publishedRow = page.locator('tr:has(a[href="/runs/run-dispatched"])')
+    assert.equal(
+      await publishedRow.locator('.linklike').count(),
+      0,
+      'a second run of a published job would open a second pull request',
+    )
+    const inflight = page.locator('tbody tr:has(.live)')
+    assert.equal(await inflight.locator('.linklike').count(), 0, 'it has not finished')
+  })
+
+  /**
+   * The press, and the acknowledgement surviving the refetch it causes.
+   *
+   * That is the bug this test exists for: a successful press invalidates the runs query,
+   * the row comes back saying the job can no longer be repeated — correctly, it is queued
+   * — and a control rendered on availability alone therefore erases its own confirmation
+   * half a second later. A press that appears to do nothing is worse than no button.
+   */
+  test('pressing run again says what it queued, and the row stops offering', async () => {
+    const h2 = await open('/runs', {
+      '/api/runs': RUNS,
+      '/api/runs/run-error/rerun': RERUN_PRESSED,
+    })
+    try {
+      const { page } = h2
+      // What the server says once the job is queued again. Without this the refetch the
+      // press triggers returns the list unchanged and the test proves nothing.
+      await reroute(page, '/api/runs', RUNS_AFTER_RERUN)
+      const row = page.locator('tr:has(a[href="/runs/run-error"])')
+      await row.locator('.linklike').click()
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('tr:has(a[href="/runs/run-error"])')
+            ?.textContent?.includes('queued again') ?? false,
+      )
+      await settle(page)
+
+      const text = (await row.textContent()) ?? ''
+      assert.match(text, /implement is queued again/)
+      assert.match(text, /review runs after it/, 'what else the retry unblocks')
+      assert.match(text, /no runner advertises docker/, '"queued" alone would be a half-truth')
+      assert.equal(
+        await row.locator('.linklike').count(),
+        0,
+        'the offer goes once the job is queued — pressing twice is the in-flight refusal',
+      )
+      assert.ok(
+        text.includes('queued again'),
+        'and the confirmation outlives the refetch that took the offer away',
+      )
+    } finally {
+      await h2.stop()
+    }
+  })
+})
+
+/**
+ * The run page's own half: the control in the header, the sentence that says what pressing
+ * it repeats, and the refusal where the line is drawn.
+ */
+describe('running a failed job again from its page', () => {
+  test('the page offers it, and says it is the same job rather than a new one', async () => {
+    const h = await open('/runs/run-failed', { '/api/runs/run-failed': RUN_FAILED })
+    try {
+      const { page } = h
+      // The cause, as reported — the sentence the operator reads before deciding.
+      assert.match(
+        (await page.textContent('.card')) ?? '',
+        /is not present/,
+      )
+      const button = page.locator('button:has-text("Run again")')
+      assert.equal(await button.count(), 1)
+      assert.equal(await button.isEnabled(), true)
+
+      // And what it will do, which is the part a reader cannot guess: the same cycle run,
+      // the same ticket, and nothing emitted twice.
+      const body = (await page.textContent('body')) ?? ''
+      assert.match(body, /same cycle run, same prompt, same ticket/)
+      assert.match(body, /Nothing is emitted a second time/)
+      assert.equal(
+        await page.locator('text=Cannot be run again').count(),
+        0,
+        'the refusal and the offer must never be on the page together',
+      )
+    } finally {
+      await h.stop()
+    }
+  })
+
+  test('a published run says why it cannot be, rather than greying a control', async () => {
+    const h = await open('/runs/run-published', { '/api/runs/run-published': RUN_PUBLISHED })
+    try {
+      const { page } = h
+      assert.equal(
+        await page.locator('button:has-text("Run again")').count(),
+        0,
+        'no control at all, enabled or otherwise',
+      )
+      const body = (await page.textContent('body')) ?? ''
+      assert.match(body, /Cannot be run again/)
+      assert.match(body, /pull\/412/, 'and which pull request it would duplicate')
+      assert.match(body, /revision source/, 'with the thing to do instead')
+    } finally {
+      await h.stop()
+    }
   })
 })
 

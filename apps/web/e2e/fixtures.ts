@@ -383,6 +383,14 @@ const run = (
   job: Record<string, unknown> = {},
   /** `null` for a run no source started — the dash case the Ticket column has to show. */
   ticket: Record<string, unknown> | null = { key: 'HEI-167', url: 'https://linear.app/heirchive/issue/HEI-167' },
+  /**
+   * The server's verdict on running this job again, which the page never derives for
+   * itself — see `rerunVerdict`. Available by default because most rows are, and the two
+   * that must refuse say so in their own words below: one is still in flight, one was
+   * published. Those two are the whole policy, so a fixture set where both are absent is
+   * one the refusals cannot be tested against.
+   */
+  rerun: Record<string, unknown> = { available: true, reason: null },
 ) => ({
   run: {
     id,
@@ -410,8 +418,32 @@ const run = (
    * ship. `run-notickets` below is the other half: a run no source started.
    */
   ticket,
+  rerun,
   produced: { findings: 2, changed: false, branch: null, prUrl: null, ...produced },
 })
+
+/** The two refusals, in the server's own words, so a fixture cannot invent a third. */
+const IN_FLIGHT_REFUSAL = {
+  available: false,
+  reason:
+    'this job is running, so it has not finished — there is nothing to do again yet. ' +
+    'Cancel it, or wait for it.',
+}
+const QUEUED_REFUSAL = {
+  available: false,
+  reason:
+    'this job is queued, so it has not finished — there is nothing to do again yet. ' +
+    'Cancel it, or wait for it.',
+}
+const PUBLISHED_REFUSAL = {
+  available: false,
+  reason:
+    'this work was published as https://github.com/Heirchive/heirchive-api/pull/412. ' +
+    'Running it again would produce a second patch for one piece of work, and the ' +
+    'publisher would either open a second pull request or move that one — so it is ' +
+    'refused. Ask for another revision on the pull request itself, which is what the ' +
+    'revision source is for.',
+}
 
 export const RUNS = {
   runs: [
@@ -422,6 +454,8 @@ export const RUNS = {
       { outcome: null, endedAt: null, durationMs: null, repoSha: null },
       {},
       { state: 'running' },
+      undefined,
+      IN_FLIGHT_REFUSAL,
     ),
     run(
       'run-dispatched',
@@ -431,6 +465,9 @@ export const RUNS = {
         branch: 'ogun/implement/3f2a9c',
         prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
       },
+      {},
+      undefined,
+      PUBLISHED_REFUSAL,
     ),
     /**
      * The three the taxonomy exists to keep apart, all on one page: a worker that read the
@@ -470,6 +507,22 @@ export const RUNS = {
 }
 
 /**
+ * The same list a moment after the failed row was pressed.
+ *
+ * The job is queued again, so the server stops offering to repeat it — which is correct
+ * and is also the thing that nearly ate the acknowledgement: the press invalidates this
+ * query, this is what comes back, and a control rendered on availability alone would wipe
+ * its own confirmation with it. A test that refetched the *unchanged* list would have
+ * proved nothing, so the change has to be fixtured.
+ */
+export const RUNS_AFTER_RERUN = {
+  ...RUNS,
+  runs: RUNS.runs.map((r) =>
+    r.run.id === 'run-error' ? { ...r, rerun: QUEUED_REFUSAL } : r,
+  ),
+}
+
+/**
  * One run as `/api/runs/:id` returns it — so a row click lands on a page that renders
  * rather than on an error, which is the half of "the row is clickable" that matters.
  *
@@ -489,6 +542,80 @@ export const RUN_DETAIL = {
   produced: { findings: [], suppressed: [], promoted: [], changes: [] },
   events: [],
   artifacts: [],
+}
+
+/**
+ * The run this whole feature exists for: it failed before producing anything, for a cause
+ * the operator can fix in a minute.
+ *
+ * The `detail` is the message that was reported — a project image that was never built.
+ * Kept verbatim rather than paraphrased, because the pairing of *that sentence* with a
+ * control that does something about it is the claim the screenshot makes.
+ */
+export const RUN_FAILED = {
+  ...run('run-failed', {
+    outcome: 'error',
+    detail:
+      'image ogun/project-heirchive-api:latest is not present — build it with `ogun image build` before running',
+    durationMs: 11_000,
+    endedAt: '2026-10-16T12:00:11.000Z',
+  }),
+  worker: { id: 'w-3', name: 'implement' },
+  job: {
+    id: 'job-run-failed',
+    nodeKey: 'implement',
+    state: 'failed',
+    cycleRunId: 'cr-7',
+    prompt: 'build the plan at .ogun-in/upstream.json',
+  },
+  produced: { findings: [], suppressed: [], promoted: [], changes: [] },
+  events: [],
+  artifacts: [],
+}
+
+/** The other side of the line: a run whose patch is already a pull request. */
+export const RUN_PUBLISHED = {
+  ...run('run-published', { outcome: 'dispatched' }, {}, {}, undefined, PUBLISHED_REFUSAL),
+  worker: { id: 'w-3', name: 'implement' },
+  job: {
+    id: 'job-run-published',
+    nodeKey: 'implement',
+    state: 'succeeded',
+    cycleRunId: 'cr-8',
+    prompt: 'build the plan at .ogun-in/upstream.json',
+  },
+  produced: {
+    findings: [],
+    suppressed: [],
+    promoted: [],
+    changes: [
+      {
+        id: 'ch-2',
+        branch: 'ogun/implement/3f2a9c',
+        filesChanged: 4,
+        testsPassed: true,
+        prUrl: 'https://github.com/Heirchive/heirchive-api/pull/412',
+      },
+    ],
+  },
+  events: [],
+  artifacts: [],
+}
+
+/**
+ * `POST /api/runs/:id/rerun` — what the press answers with.
+ *
+ * `reach: unmatched` on purpose: "queued" and "queued, and nothing here can ever claim
+ * this" are the two states the trigger route argues at length must not look alike, and the
+ * moment somebody presses a button is when they decide the system is working.
+ */
+export const RERUN_PRESSED = {
+  jobId: 'job-run-failed',
+  cycleRunId: 'cr-7',
+  nodeKey: 'implement',
+  reopened: ['review'],
+  reach: 'unmatched',
+  missing: ['docker'],
 }
 
 /**
@@ -595,7 +722,17 @@ const event = (seq: number, offset: number, type: string, payload: Record<string
  * `EventSource` the route stub cannot answer.
  */
 export const RUN_WITH_EVENTS = {
-  ...run('run-events', { model: 'claude-opus-5' }, {}, { nodeKey: 'implement' }),
+  // Published, so the re-run control is absent from it — which is the right fixture for
+  // the shot this feeds: the timeline is the subject, and a run with a pull request open
+  // against it is precisely the one that must not offer to produce a second.
+  ...run(
+    'run-events',
+    { model: 'claude-opus-5' },
+    {},
+    { nodeKey: 'implement' },
+    undefined,
+    PUBLISHED_REFUSAL,
+  ),
   worker: { id: 'w-3', name: 'implement' },
   job: {
     id: 'job-run-events',

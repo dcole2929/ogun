@@ -1151,13 +1151,53 @@ const topics: Record<string, Topic> = {
         'and recorded in the coverage ledger rather than silently dropped.',
     ],
     touches: [['the database', 'a cycle run and its jobs, queued']],
-    see: ['ogun runs', 'ogun coverage'],
+    see: ['ogun rerun', 'ogun runs', 'ogun coverage'],
+  },
+
+  rerun: {
+    summary: 'run one finished job again, with the ticket it was about',
+    usage: ['ogun rerun <run>'],
+    where:
+      'Anywhere with admin access to the control plane. A runner token cannot reach it: a ' +
+      'machine does not get to re-run its own failure.',
+    notes: [
+      'For the run that failed before producing anything — a missing image, a lapsed ' +
+        'token, a machine that went away. Fix the cause and run this.',
+      'Not the same as `ogun trigger`, which starts a fresh cycle run from a cycle\'s ' +
+        'current definition and has no ticket. This repeats one node of a run that ' +
+        'already exists, with the prompt and the ticket it was created with, inside the ' +
+        'same cycle run — so a ticket is never emitted twice and the revision it was ' +
+        'answering is still the one it answers.',
+      'One node, not the whole cycle. On a scope → plan → implement pipeline, re-running ' +
+        'a failed `implement` leaves the plan that already succeeded alone. Nodes that ' +
+        'were skipped *because* this one failed go back to blocked, so the rest of the ' +
+        'cycle carries on if the retry succeeds.',
+      'Refused for a job that has not finished, and for one whose work was already ' +
+        'published: a second run would produce a second patch, and the publisher would ' +
+        'either open a second pull request or move the first. Ask for another revision on ' +
+        'the pull request instead, which is what the revision source is for.',
+      'Admission runs again, on the same terms the cycle run passed — so an open failure ' +
+        'breaker, a worker somebody has disabled since, or a fleet whose tokens have ' +
+        'lapsed is reported here rather than bypassed.',
+      'The argument is a run id, or as much of the front of one as `ogun runs` prints. An ' +
+        'ambiguous prefix is refused rather than guessed.',
+    ],
+    touches: [
+      ['the database', 'one job back to queued, and the cycle run reopened to running'],
+      ['nothing else', 'the emission ledger is not written to — see `ogun sources`'],
+    ],
+    see: ['ogun runs', 'ogun trigger', 'ogun coverage'],
   },
 
   runs: {
     summary: 'the last 30 runs',
     usage: ['ogun runs'],
-    notes: ['No flags and no filter — the web UI is where you drill into one.'],
+    notes: [
+      'No flags and no filter — the web UI is where you drill into one.',
+      'The RUN column is the first eight characters of the id, which is what `ogun rerun` ' +
+        'takes.',
+    ],
+    see: ['ogun rerun', 'ogun trigger'],
   },
 
   coverage: {
@@ -1519,6 +1559,7 @@ ${bold('what can run')}
 
 ${bold('running')}
   ogun trigger <project> <worker>  queue a run now
+  ogun rerun <run>                 run a finished job again, ticket and all
   ogun runs                        recent runs
   ogun coverage <project>          what ran, what didn't, and why
   ogun sources [--ticket ENG-1]    is Linear still reaching us, and what came of it
