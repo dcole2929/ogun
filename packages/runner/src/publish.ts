@@ -39,18 +39,41 @@ const run = promisify(execFile)
  */
 
 /**
- * Every branch this ever creates begins here, and the prefix is load-bearing twice over.
+ * ### The `ogun/` prefix, and why there is no longer one
  *
- * It is how the PR cap recognises Ogun's own pull requests without asking who authored
- * them — the three planned credential implementations authenticate as three different
- * identities (a personal `gh` login, a GitHub App installation, a proxy), and a cap that
- * counted by author would silently start counting nothing the first time that changed.
- * The branch name is the one part that stays the same.
+ * Every branch this module made used to be `ogun/<worker>/<run id>`, and the prefix was
+ * load-bearing twice: it was how the pull request cap recognised Ogun's own pull
+ * requests, and it made "never push to the default branch" true by construction, because
+ * a ref under `ogun/` is not `main`.
  *
- * It is also what makes "never push to the default branch" true by construction rather
- * than by a check: a ref under `ogun/` is not `main`.
+ * Both of those were weaker than they looked. The cap's reasoning was right about what it
+ * rejected — author is the fact that *moves*, since the three planned credential
+ * implementations authenticate as three different identities (a personal `gh` login, a
+ * GitHub App installation, a proxy), so a cap counting by author would start counting
+ * nothing the first time that changed — and wrong about what it chose. `git push origin
+ * HEAD:ogun/wip` costs a person nothing, and then the cap counts their branch and refuses
+ * to publish Ogun's work on account of somebody else's. The revision filter had the same
+ * hole pointing the other way: a pull request on a branch called `ogun/looks-real`, a
+ * label, and Ogun would force-push over it.
+ *
+ * The answer both of them needed is the record. `changes.branch` is written by the
+ * publisher after a push succeeds (ADR-0005) and by nothing else, so it is a fact about
+ * what Ogun *did* — no credential change moves it and no stranger can forge it. Once the
+ * cap and the filter read that, the prefix had no job left, and a marker that is not
+ * evidence is just noise in a branch list. So branches are now named after the work:
+ * `hei-35-share-a-document-by-email`, not `ogun/implement/3f2a9c1d`.
+ *
+ * **"Never push to the default branch" is now a comparison rather than a shape.** It was
+ * already written that way — `branch === input.defaultBranch` — because the prefix left
+ * one case uncovered (a project whose default branch is itself under `ogun/`). Removing
+ * the prefix widens the case the comparison has to catch rather than changing the check,
+ * and it is strictly more correct than the construction it replaced: a commit subject
+ * that slugifies to `main` is refused by name instead of being impossible by accident.
+ *
+ * **The run id went with it**, and that one needed a replacement rather than an argument:
+ * it was what stopped a second run on the same work minting a branch that already exists.
+ * See `collision` below, which answers it with the record too.
  */
-export const BRANCH_PREFIX = 'ogun/'
 
 /**
  * What the publisher did, in the same shape `PatchExtraction` uses: the thing it produced
@@ -63,7 +86,15 @@ export const BRANCH_PREFIX = 'ogun/'
  * instead of being flattened into a boolean (principle 6).
  */
 export type Publication = {
-  pr?: { branch: string; url: string }
+  /**
+   * `headSha` is the commit that was put on the branch, and it is here because the
+   * control plane has to record it: `changes.head_sha` is what makes a later re-run able
+   * to prove the branch is still exactly where Ogun left it (see `collisionVerdict`).
+   * Taken from the scratch worktree's HEAD after `git am`, which is the thing that was
+   * pushed, rather than re-read from the remote afterwards — a value read back could
+   * already include somebody else's commit.
+   */
+  pr?: { branch: string; url: string; headSha: string }
   /** Always set when `pr` is absent. Written to be read by a person, on the run timeline. */
   refused?: string
   /**
@@ -106,11 +137,39 @@ export type Publication = {
  */
 export type PublishRemote = {
   /**
-   * Pull requests open on this repository right now whose head branch starts with
-   * `branchPrefix`. Read live and written down nowhere (ADR-0004) — merging or closing one
-   * has to make room immediately, and a mirrored count would be the copy that is wrong.
+   * The head branch of every pull request open on this repository right now.
+   *
+   * Read live and written down nowhere (ADR-0004) — merging or closing one has to make
+   * room in the cap immediately, and a mirrored count would be the copy that is wrong.
+   *
+   * **Branches rather than a count, which is the whole shape of this change.** This used
+   * to be `countOpenPullRequests({ repo, branchPrefix })`: the filtering happened here,
+   * against a prefix, and a number came back. But deciding which of these are Ogun's is a
+   * question about `changes.branch`, which lives in a database this process cannot open
+   * (§3) — so the only thing that can both filter and count is `publishPatch`, with the
+   * names in hand. A seam that returned a number would force the decision to be made by
+   * whichever side could not make it correctly.
+   *
+   * Every open branch, unfiltered, including `main`-targeting human ones. Filtering here
+   * would be this method having an opinion about ownership, which is the opinion that was
+   * wrong before.
    */
-  countOpenPullRequests(input: { repo: string; branchPrefix: string }): Promise<number>
+  openPullRequestBranches(input: { repo: string }): Promise<string[]>
+  /**
+   * The commit `branch` points at on the remote right now, or `undefined` when the remote
+   * has no such branch.
+   *
+   * On this seam because it reads the remote, which for a private repository needs the
+   * credential this type is the only holder of. It exists because branch names stopped
+   * being unique when the run id came off them: `publish` refuses a branch that already
+   * exists, and a refusal reading "branch already exists" for a re-run of the same job is
+   * a message about git rather than about what happened.
+   *
+   * Asked of *branches*, not of pull requests — `openPullRequestBranches` cannot answer
+   * it. A branch can exist with no pull request at all (a closed one, a push that was
+   * never opened), and that branch is still in the way of a push.
+   */
+  headOf(input: { repo: string; branch: string }): Promise<string | undefined>
   /** Get `from`'s HEAD to the remote as `branch`, and open a draft pull request for it. */
   publish(input: {
     /** The project's checkout on this host. How the remote and its credential are found. */
@@ -210,11 +269,36 @@ export type PublishRemote = {
  * because the sanitizer is what produces the name and the shape is what proves it — an
  * edit that quietly widens the first is caught by the second, and the test suite asserts
  * against the second.
+ *
+ * **Both layers got stricter when the prefix went, not looser.** The name is now built
+ * out of a ticket key and a commit subject — one carried from a tracker through a
+ * database column, the other written by an agent, which is the case the paragraph above
+ * called "one feature away". This is that feature, and it arrives with the guard already
+ * in place and already tested against `--upload-pack=touch <canary>` committed as a
+ * subject.
  */
-const MAX_COMPONENT = 40
 
-/** The only branch names this module is allowed to emit, checked after they are built. */
-const BRANCH_SHAPE = /^ogun\/[a-z0-9][a-z0-9._-]*\/[a-z0-9]{4,}$/
+/**
+ * How long a branch name may be. It was 40 while the name was one *component* of
+ * `ogun/<worker>/<run>`; it bounds the whole name now, so it is wider.
+ *
+ * 60 rather than 40 because 40 truncates real examples:
+ * `pin-the-sidebar-so-main-scrolls-on-its-own` is 41 characters, and a name cut off
+ * mid-word is worse than a long one — the point of naming a branch after the work is that
+ * somebody can read it. `hei-35-share-a-document-by-email` is 32 and fits either way.
+ */
+const MAX_NAME = 60
+
+/**
+ * The only branch names this module is allowed to emit, checked after they are built.
+ *
+ * One path component, with no `/` permitted at all. The old shape had two separators
+ * because the name carried a worker and a run id; without them, allowing a slash would
+ * only let a slugified subject build a nested ref — `refs/heads/a/b` where `a` may
+ * already exist as a branch, which git refuses with a message about a lock file. A single
+ * component cannot collide with its own parent.
+ */
+const BRANCH_SHAPE = /^[a-z0-9][a-z0-9._-]*$/
 
 /** A base commit is a hex object name and nothing else — it is also handed to git. */
 const SHA_SHAPE = /^[0-9a-f]{7,40}$/
@@ -229,7 +313,7 @@ function slug(raw: string): string {
     // and this string ends up in one.
     .replace(/\.{2,}/g, '.')
     .replace(/-{2,}/g, '-')
-    .slice(0, MAX_COMPONENT)
+    .slice(0, MAX_NAME)
 
   // Loop rather than one pass: trimming `.lock` can expose a separator and trimming a
   // separator can expose `.lock`. Git rejects a ref component that ends either way.
@@ -242,16 +326,45 @@ function slug(raw: string): string {
 }
 
 /**
- * `ogun/<worker>/<run>` — the prefix that identifies Ogun's branches, the worker so a
- * person can tell what opened it, and the run id so two nights of the same worker never
- * collide. Nothing is derived from the diff or from anything the agent wrote.
+ * The branch, named after the work: `hei-35-share-a-document-by-email`.
+ *
+ * **The ticket first, because that is what somebody searches for**, then a few words of
+ * what was done. The old name was `ogun/implement/cdba0f87811b`, which said two things
+ * and neither was wanted: which modifier ran, which is on the pull request, and a run id,
+ * which is in the database. A branch name is read in a branch list, in a pull request
+ * title and in `git log --all`, and in all three the question is "what is this".
+ *
+ * The blurb is the agent's own first commit subject — the one string in the whole publish
+ * that already says what the branch is *for*, and the same string `titleFor` gives the
+ * pull request, so the two agree without either being derived from the other.
+ *
+ * **Both parts are untrusted and neither is special-cased.** They are joined and then put
+ * through `slug` once, so there is a single place where a hostile string can become a ref
+ * and a single allowlist guarding it — a ticket that arrived from a tracker through a
+ * database column, and a subject an agent wrote inside a sandbox, get identical
+ * treatment. Rejected: slugging each part and joining the results, which is the same
+ * answer for every input anybody has tried and two places to keep in step.
+ *
+ * Falls back to the worker name, then to `modifier`. Both rungs are reachable rather than
+ * defensive: a run with no ticket and a subject of pure punctuation leaves nothing, and so
+ * does a worker whose entire name is punctuation. A silly name is not a reason to strand a
+ * patch that has already passed every gate, so neither throws.
+ *
+ * **Deliberately not unique**, which is the one thing that changed from the shape this
+ * replaced. A run id at the end would disambiguate, and it is what the old name used —
+ * but two runs of one job *should* want one branch, and `collisionVerdict` answers that
+ * with the record instead: Ogun knows whether a branch is its own, so it updates the one
+ * it already published rather than minting `…-cdba0f87` beside it.
  */
-export function branchFor(input: { workerName: string; runId: string }): string {
-  // `modifier` rather than a throw: a worker whose entire name is punctuation is a silly
-  // config, not a reason to strand a patch that already passed every gate.
-  const worker = slug(input.workerName) || 'modifier'
-  const run = input.runId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)
-  const branch = `${BRANCH_PREFIX}${worker}/${run}`
+export function branchFor(input: {
+  /** `HEI-35`, or `owner/repo#42`. Absent on a run that answers to no ticket. */
+  ticket?: string
+  /** The first commit's subject. Absent when there is none to read. */
+  subject?: string
+  workerName: string
+}): string {
+  const about = [input.ticket, input.subject].filter((p) => p && p.trim() !== '').join(' ')
+  const branch = slug(about) || slug(input.workerName) || 'modifier'
   if (!BRANCH_SHAPE.test(branch)) {
     // Reached only if the sanitizer above stops doing its job, which is the case worth
     // failing loudly on — a branch name that got here unsanitised is an argument to git.
@@ -269,6 +382,11 @@ export async function publishPatch(input: {
   workerName: string
   /** What the pull request targets, and what must never be pushed to. */
   defaultBranch: string
+  /**
+   * `HEI-35` — what the branch is named after, in front of the commit subject. Absent on
+   * a scheduled or manually triggered run, which answers to no ticket.
+   */
+  ticket?: string
   /**
    * The pull request this run revises, when it revises one (§4.13).
    *
@@ -310,55 +428,44 @@ export async function publishPatch(input: {
    */
   bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
   remote: PublishRemote
+  /**
+   * Of these branches, which ones has this project recorded publishing? The control-plane
+   * half of the cap — `ControlPlane.recordedBranches` in practice.
+   *
+   * **Not on `PublishRemote`**, deliberately. That type is documented as "the one thing in
+   * the publisher that holds a credential", and this holds none: it is a call to Ogun's own
+   * control plane, over the same channel the run's report goes on. Folding it in would
+   * make the credential seam two unrelated things and would mean the day an installation
+   * token arrives, whoever writes that implementation has to reimplement a database
+   * lookup they have no business knowing about.
+   *
+   * Required rather than optional, so that every caller — including a future retry path —
+   * has to decide what it knows. An optional one defaults to "ask nobody", which silently
+   * reverts the cap to counting by prefix.
+   *
+   * `undefined` is the answer when the control plane could not be asked. See the cap below
+   * for what that does, and why it is not the same as an empty list.
+   */
+  recordedBranches(branches: string[]): Promise<string[] | undefined>
+  /**
+   * What this run's **job** already published to `branch`, if anything — the other
+   * control-plane fact, and the one that makes a re-run safe.
+   *
+   * Job-scoped where `recordedBranches` is project-scoped, and the difference is the
+   * whole point. "Some run of this project published this branch" is the cap's question;
+   * "the job I am a re-run of published this branch, and left it at this commit" is the
+   * only thing that licenses a force-push. A project-scoped answer would let one worker
+   * overwrite another's branch because both happened to pick the same subject.
+   *
+   * On this input rather than on `PublishRemote` for the reason `recordedBranches` is:
+   * it holds no credential and reaches Ogun's own control plane.
+   */
+  priorPublish(branch: string): Promise<PriorPublish>
 }): Promise<Publication> {
   const gate = refuseBefore(input)
   if (gate) return { refused: gate }
   // Narrowed by `refuseBefore`, which returns a reason when it is absent.
   const policies = input.policies!
-
-  /**
-   * A revision pushes to the branch the pull request already has; everything else mints
-   * one. `branchFor` is not consulted in the revision case, because a new name is exactly
-   * what must not happen — a fresh branch is a fresh pull request, which is the bug.
-   */
-  const branch = input.changeRequest
-    ? input.changeRequest.branch
-    : branchFor({ workerName: input.workerName, runId: input.runId })
-
-  /**
-   * The prefix already makes this impossible, and it is checked anyway. **Kept
-   * deliberately** — the question was asked, so here is the answer.
-   *
-   * `directPush: false` is the rule that Ogun proposes rather than pushes, and the only
-   * way this module could break it is a project whose default branch is itself under
-   * `ogun/`. That is a legal branch name — `git branch -m ogun/fixer/a1b2c3d4e5f6` costs
-   * nothing and nothing warns — and it is the one case `branchFor`'s structure does not
-   * cover. It is not a hypothetical the check has to be justified by, either: the branch
-   * this publisher would then push to is the branch the pull request would target, so
-   * without this the failure is Ogun writing straight onto a project's default branch
-   * with no review, which is the single thing §4.6 promises it will never do.
-   *
-   * So it is a guard against a narrow case rather than a check that cannot fire, and it
-   * is exercised: `publish.test.ts`'s "a default branch that collides with a published
-   * branch" constructs exactly that project and asserts the refusal. A check nobody can
-   * make run would be the other answer to this question, and it is not this one.
-   *
-   * Written against the policy rather than against the prefix, so that if a direct-push
-   * path is ever built it finds the gate already in the right shape. Which is the other
-   * half of the honesty owed here: **there is no `directPush: true` path**. Nothing in
-   * this file can write to a branch it did not construct, so a project setting the flag
-   * gets the same draft pull request as a project that never heard of it. That is
-   * recorded on the schema, where somebody writing the line will read it, and
-   * `ogun project sync` says it out loud (`inertPolicies`) — a flag that silently does
-   * nothing being the exact failure this file's neighbours were fixed for.
-   */
-  if (!policies.directPush && branch === input.defaultBranch) {
-    return {
-      refused:
-        `refusing to publish onto "${branch}", which is this project's default branch, ` +
-        'because policies.directPush is false',
-    }
-  }
 
   const worktree = join(input.scratch, 'publish', input.runId)
   /**
@@ -419,39 +526,6 @@ export async function publishPatch(input: {
       return { refused: 'the patch applied cleanly and left the tree identical to its base' }
     }
 
-    /**
-     * The cap, read last and read live.
-     *
-     * Deliberately after the patch has been applied rather than before it, even though
-     * that means doing local work that may be thrown away. Two reasons, and the second is
-     * the real one: a patch that does not apply is a defect worth reporting whether or not
-     * the cap happens to be full, and this is the last moment before the irreversible
-     * step, so the count is as fresh as it can be. Closing a pull request while a run is
-     * in flight should make room for it.
-     */
-    /**
-     * Skipped when revising, because the cap counts pull requests and a revision opens
-     * none — it moves one that is already open and already counted.
-     *
-     * Applying it here would be worse than redundant. A project at its cap would stop
-     * being able to *fix* the pull requests that are holding the cap, which is the one
-     * action guaranteed to bring the number down.
-     */
-    const open = input.changeRequest
-      ? 0
-      : await input.remote.countOpenPullRequests({
-          repo: input.repo,
-          branchPrefix: BRANCH_PREFIX,
-        })
-    if (!input.changeRequest && open >= policies.maxOpenPullRequests) {
-      return {
-        refused:
-          `${open} ogun pull request(s) are already open and policies.maxOpenPullRequests ` +
-          `is ${policies.maxOpenPullRequests}. The patch is kept at ${input.patchRef}; ` +
-          'merging or closing one of them makes room.',
-      }
-    }
-
     // `--reverse` on both, so the pull request reads in the order the agent worked rather
     // than backwards, which is how `git log` would give it.
     const range = `${input.baseSha}..HEAD`
@@ -459,6 +533,59 @@ export async function publishPatch(input: {
     const subjects = (await gitIn(worktree, ['log', '--reverse', '--format=%s', range])).stdout
       .split('\n')
       .filter(Boolean)
+
+    /**
+     * A revision pushes to the branch the pull request already has; everything else is
+     * named after the work. `branchFor` is not consulted in the revision case, because a
+     * new name is exactly what must not happen — a fresh branch is a fresh pull request,
+     * which is the bug.
+     *
+     * **Minted here rather than at the top of the function**, which is where it used to
+     * be, because the name now carries the first commit's subject and the subjects do not
+     * exist until `git am` has run. The cost is that a refusal below happens after local
+     * work that is then thrown away — which the cap already accepted, for the reason given
+     * there, and which buys a branch name a person can read.
+     */
+    const branch = input.changeRequest
+      ? input.changeRequest.branch
+      : branchFor({
+          ...(input.ticket ? { ticket: input.ticket } : {}),
+          subject: subjects[0],
+          workerName: input.workerName,
+        })
+
+    /**
+     * `directPush: false` is the rule that Ogun proposes rather than pushes, and this is
+     * the check that makes it true.
+     *
+     * It used to be a guard against a narrow case, because the `ogun/` prefix made a
+     * collision with the default branch impossible except for the one project whose
+     * default branch was itself under `ogun/`. Without the prefix the case is ordinary: a
+     * repository whose default branch is `main` and a commit subject of "Main" slugify to
+     * the same ref. So the comparison does more work than it used to and is written
+     * exactly as it was — against `input.defaultBranch` by name, which is strictly more
+     * correct than a shape that happened to exclude it.
+     *
+     * The failure it prevents is the one §4.6 promises cannot happen: the branch this
+     * publisher would push to is the branch the pull request would target, so without
+     * this Ogun writes straight onto a project's default branch with no review.
+     *
+     * Written against the policy rather than against the name, so that if a direct-push
+     * path is ever built it finds the gate already in the right shape. Which is the other
+     * half of the honesty owed here: **there is no `directPush: true` path**. Nothing in
+     * this file can write to a branch it did not construct, so a project setting the flag
+     * gets the same draft pull request as a project that never heard of it. That is
+     * recorded on the schema, where somebody writing the line will read it, and
+     * `ogun project sync` says it out loud (`inertPolicies`) — a flag that silently does
+     * nothing being the exact failure this file's neighbours were fixed for.
+     */
+    if (!policies.directPush && branch === input.defaultBranch) {
+      return {
+        refused:
+          `refusing to publish onto "${branch}", which is this project's default branch, ` +
+          'because policies.directPush is false',
+      }
+    }
 
     /**
      * A revision moves the branch and says so; it does not open anything.
@@ -525,28 +652,108 @@ export async function publishPatch(input: {
       }
 
       return {
-        pr: { branch, url: pullRequestUrl(slug, number) },
+        pr: { branch, url: pullRequestUrl(slug, number), headSha: head },
         ...(labelWarning ? { warning: labelWarning } : {}),
       }
     }
 
-    const { url } = await input.remote.publish({
+    /**
+     * Does this branch already exist, and if it does, is it ours?
+     *
+     * The question the run id used to answer by making it unreachable. See
+     * `collisionVerdict` for the three answers and why each is the only safe one.
+     */
+    const collision = await collisionVerdict(input, branch)
+    if (collision.act === 'refuse') {
+      return { refused: `${collision.reason} The patch is kept at ${input.patchRef}.` }
+    }
+
+    /**
+     * The cap, read last and read live.
+     *
+     * Deliberately after the patch has been applied rather than before it, even though
+     * that means doing local work that may be thrown away. Two reasons, and the second is
+     * the real one: a patch that does not apply is a defect worth reporting whether or not
+     * the cap happens to be full, and this is the last moment before the irreversible
+     * step, so the count is as fresh as it can be. Closing a pull request while a run is
+     * in flight should make room for it.
+     *
+     * Skipped when revising, and now also when updating a branch this job already
+     * published, because the cap counts pull requests and neither of those opens one —
+     * both move a branch that is already open and already counted. Applying it to them
+     * would be worse than redundant: a project at its cap would stop being able to *fix*
+     * the pull requests that are holding the cap, which is the one action guaranteed to
+     * bring the number down.
+     */
+    if (collision.act === 'push') {
+      const counted = await countOurs(input)
+      if (counted === undefined) {
+        return {
+          refused:
+            'how many of this project\'s pull requests are open could not be established: ' +
+            'the control plane did not answer, and the only record of which branches are ' +
+            `Ogun's is there. The patch is kept at ${input.patchRef}; nothing is published ` +
+            'on a guessed cap.',
+        }
+      }
+      if (counted >= policies.maxOpenPullRequests) {
+        return {
+          refused:
+            `${counted} ogun pull request(s) are already open and ` +
+            `policies.maxOpenPullRequests is ${policies.maxOpenPullRequests}. Counted ` +
+            'against the branches Ogun recorded publishing for this project. The patch ' +
+            `is kept at ${input.patchRef}; merging or closing one of them makes room.`,
+        }
+      }
+
+      const { url } = await input.remote.publish({
+        repo: input.repo,
+        from: worktree,
+        branch,
+        base: input.defaultBranch,
+        title: titleFor(subjects, input.workerName),
+        body: bodyFor({
+          workerName: input.workerName,
+          runId: input.runId,
+          baseSha: input.baseSha,
+          branch,
+          commits: subjects.length,
+          log,
+          ...(input.bootstrap ? { bootstrap: input.bootstrap } : {}),
+        }),
+      })
+      return { pr: { branch, url, headSha: head } }
+    }
+
+    /**
+     * A re-run of work that was already published: the branch is ours and is exactly
+     * where Ogun left it, so the new commits replace the old ones on it.
+     *
+     * `revise` rather than `publish`, reused rather than reimplemented — it is the method
+     * whose entire contract is "move a branch somebody else can see", and the lease it
+     * builds (`--force-with-lease=<branch>:<expect>`) is the thing that makes the
+     * overwrite atomic against the remote. `publish` deliberately refuses a branch that
+     * already exists, which is the right behaviour for it and the wrong one here.
+     *
+     * No comment is posted. A revision comments because somebody asked for the change and
+     * is waiting on the thread; a re-run is Ogun doing the same job again, and a thread
+     * that fills up with "re-ran this" every time an operator retries a failed job is
+     * noise on somebody else's pull request. The run timeline says it instead — see the
+     * warning below.
+     */
+    await input.remote.revise({
       repo: input.repo,
       from: worktree,
       branch,
-      base: input.defaultBranch,
-      title: titleFor(subjects, input.workerName),
-      body: bodyFor({
-        workerName: input.workerName,
-        runId: input.runId,
-        baseSha: input.baseSha,
-        branch,
-        commits: subjects.length,
-        log,
-        ...(input.bootstrap ? { bootstrap: input.bootstrap } : {}),
-      }),
+      expect: collision.expect,
     })
-    return { pr: { branch, url } }
+    return {
+      pr: { branch, url: collision.prUrl, headSha: head },
+      warning:
+        `"${branch}" already existed and carried this job's previous publish at ` +
+        `${collision.expect.slice(0, 12)}, so it was updated in place rather than opened ` +
+        'again. The pull request on it is the same one.',
+    }
   } finally {
     // Whatever happened. The objects `am` wrote live in the shared store and are either
     // pushed or unreferenced; what must not survive is a registered worktree pointing at
@@ -555,6 +762,189 @@ export async function publishPatch(input: {
     await rm(worktree, { recursive: true, force: true }).catch(() => undefined)
     await hostGit(input.repo, ['worktree', 'prune']).catch(() => undefined)
   }
+}
+
+/**
+ * How many pull requests of Ogun's are open on this repository right now — live against
+ * GitHub, joined against what Ogun recorded publishing.
+ *
+ * Two reads and an intersection: the remote says what is open (only the credential can
+ * ask), the control plane says which of those branches this project recorded (only the
+ * database knows). Neither side can answer alone, which is why this is a function here
+ * rather than a method on either seam.
+ *
+ * ### A branch with no record does not count, and that is the fail-*open* direction
+ *
+ * An open pull request that no `changes` row carries is not counted. Three things look
+ * like that: somebody else's branch (the bug this change exists for — it used to be
+ * counted whenever its name started with `ogun/`, and now it is never counted whatever it
+ * is called), a pull request Ogun opened before `changes.branch` was being written, and
+ * one whose row was lost.
+ *
+ * For the latter two, not counting them means the cap can be briefly exceeded — a project
+ * at `maxOpenPullRequests: 3` with three such legacy pull requests open could open a
+ * fourth. That is accepted on purpose, and it is the opposite choice from the revision
+ * filter's, which refuses what it cannot prove (see `RequestProvenance`). The two differ
+ * because the consequences differ: admitting an unproven branch for revision means
+ * force-pushing over a stranger's work, while counting an unproven branch toward the cap
+ * means refusing to publish work that passed every gate because a record is missing. The
+ * cap is a throttle on an unattended modifier, not a boundary; a throttle that jams shut
+ * is worse than one that is loose for a week.
+ *
+ * ### A control plane that did not answer establishes nothing, and nothing is published
+ *
+ * `undefined` from `recordedBranches` is not an empty answer and must not be read as one:
+ * zero would switch the cap off entirely during an outage, which is the moment a runaway
+ * is least likely to be noticed. There is also no longer a name-shaped rule to fall back
+ * on — that was the `ogun/` prefix, and it is gone precisely because it counted the wrong
+ * branches.
+ *
+ * So this returns `undefined` and the caller refuses, which is the same answer
+ * `refuseBefore` already gives for a policy it could not read: the patch is still on disk,
+ * the `changes` row still exists, and nothing is published on a guessed cap. Note this is
+ * *not* the "a record is missing" case above — a record that is absent is evidence, and a
+ * database that could not be reached is not.
+ */
+async function countOurs(input: {
+  repo: string
+  remote: PublishRemote
+  recordedBranches(branches: string[]): Promise<string[] | undefined>
+}): Promise<number | undefined> {
+  const openBranches = await input.remote.openPullRequestBranches({ repo: input.repo })
+  const recorded = await input.recordedBranches(openBranches)
+  if (recorded === undefined) return undefined
+
+  // `Set` on the answer rather than on the question: the control plane returns a subset
+  // of what was asked about, so this both deduplicates and ignores anything it invented.
+  const ours = new Set(recorded)
+  return openBranches.filter((b) => ours.has(b)).length
+}
+
+/**
+ * What this job already published to a branch, as the publisher needs to hear it.
+ *
+ * Three states and not a nullable object, for the reason `ProjectSecret` has five: each
+ * of these leads somewhere different, and the one that must never be mistaken for another
+ * is `unknown`. "Ogun published this branch and left it at this commit" licenses a
+ * force-push; "this job has published nothing here" and "I could not find out" must both
+ * refuse, and they refuse with different sentences because one is fixed by looking at the
+ * branch and the other by looking at the control plane.
+ */
+export type PriorPublish =
+  | {
+      state: 'published'
+      /**
+       * The commit Ogun left on the branch. Null for a `changes` row written before
+       * `head_sha` existed — recorded, but with nothing to compare against.
+       */
+      headSha: string | null
+      /** The pull request opened for it. Null for a row that recorded no url. */
+      prUrl: string | null
+    }
+  | { state: 'none' }
+  | { state: 'unknown'; detail: string }
+
+/**
+ * What to do about a branch name that is already taken.
+ *
+ * The run id used to make this unreachable, and taking it off makes it ordinary rather
+ * than rare: a re-run of a failed job (see `rerun-a-failed-run`) creates a new `runs` row
+ * for the same job, the agent writes much the same commit subject, and `branchFor`
+ * produces the same name. `publish` pushes without `--force` and would refuse with a
+ * message about a ref that exists, which reads as a bug in Ogun rather than as the second
+ * attempt it is.
+ *
+ * Answered with the same tool as everything else in this change — the record — and the
+ * three answers are forced by what is at stake:
+ *
+ *  - **the branch does not exist** → push, which is every first publish;
+ *  - **the branch is ours and untouched** → update it in place, under a lease;
+ *  - **anything else** → refuse, naming the branch.
+ *
+ * "Anything else" is doing real work. It covers a branch somebody else pushed under a
+ * name Ogun would pick, a branch Ogun published that a person has since added a commit
+ * to, and a branch recorded before `head_sha` existed. All three refuse, because the
+ * action on the table is a force-push and the only thing that justifies one is proof that
+ * the ref is exactly where Ogun left it. Rejected: pushing with a lease against whatever
+ * the remote currently reads, which would be atomic but would prove nothing — it accepts
+ * a push that happened before this function looked, which is exactly the human commit
+ * worth not destroying. Rejected too: minting `name-2`, which answers a question nobody
+ * asked and leaves two pull requests for one job.
+ *
+ * The refusals name the branch and say which of the cases it is, because they are the
+ * sentence on the run timeline and the remedy differs: delete the branch, merge the pull
+ * request, or go and look at who pushed.
+ */
+async function collisionVerdict(
+  input: {
+    repo: string
+    remote: PublishRemote
+    priorPublish(branch: string): Promise<PriorPublish>
+  },
+  branch: string,
+): Promise<
+  | { act: 'push' }
+  | { act: 'update'; expect: string; prUrl: string }
+  | { act: 'refuse'; reason: string }
+> {
+  const existing = await input.remote.headOf({ repo: input.repo, branch })
+  if (existing === undefined) return { act: 'push' }
+
+  const prior = await input.priorPublish(branch)
+
+  if (prior.state === 'unknown') {
+    return {
+      act: 'refuse',
+      reason:
+        `"${branch}" already exists on the remote and whether Ogun published it could ` +
+        `not be established: ${prior.detail}. Nothing is force-pushed on an unproven ` +
+        'branch.',
+    }
+  }
+
+  if (prior.state === 'none') {
+    return {
+      act: 'refuse',
+      reason:
+        `"${branch}" already exists on the remote and this job has no record of ` +
+        'publishing it, so it is somebody else\'s branch — or an earlier job\'s. It is ' +
+        'not overwritten.',
+    }
+  }
+
+  if (prior.headSha === null) {
+    return {
+      act: 'refuse',
+      reason:
+        `"${branch}" was published by this job, but no head commit was recorded for it ` +
+        '(the row predates `changes.head_sha`), so there is nothing to prove it is still ' +
+        'where Ogun left it. Merging or deleting the branch lets the next run publish.',
+    }
+  }
+
+  if (prior.headSha !== existing) {
+    return {
+      act: 'refuse',
+      reason:
+        `"${branch}" was published by this job at ${prior.headSha.slice(0, 12)} and now ` +
+        `points at ${existing.slice(0, 12)} — somebody has pushed to it since. Their ` +
+        'commits are not discarded.',
+    }
+  }
+
+  if (prior.prUrl === null) {
+    return {
+      act: 'refuse',
+      reason:
+        `"${branch}" was published by this job but no pull request url was recorded for ` +
+        'it, so updating the branch would leave the work with nothing pointing at it.',
+    }
+  }
+
+  // The lease is built from the *recorded* head, not from what was just read — the two
+  // are equal here, and using the record keeps the guarantee stated in terms of the thing
+  // Ogun wrote down rather than the thing it observed.
+  return { act: 'update', expect: prior.headSha, prUrl: prior.prUrl }
 }
 
 /**
@@ -873,17 +1263,47 @@ const GH_ENV = {
  */
 export function githubCli(): PublishRemote {
   return {
-    async countOpenPullRequests({ repo, branchPrefix }) {
+    async openPullRequestBranches({ repo }) {
       const { stdout } = await run(
         'gh',
         ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'headRefName'],
         { cwd: repo, env: GH_ENV, maxBuffer: 4 * 1024 * 1024 },
       )
       const rows = JSON.parse(stdout) as Array<{ headRefName?: string }>
-      // Counted by branch prefix, not by author — see BRANCH_PREFIX. The 100 ceiling is
-      // fine for a cap that is meant to be a single digit; a project already past it is
-      // over any cap worth setting.
-      return rows.filter((r) => (r.headRefName ?? '').startsWith(branchPrefix)).length
+      /**
+       * Unfiltered, and whose they are is decided by `countOurs` against what Ogun
+       * recorded — not here by a prefix, and not by `--author`. See `BRANCH_PREFIX` for
+       * why author is the fact that moves and the prefix the fact anybody can forge.
+       *
+       * The 100 ceiling is fine for a cap meant to be a single digit, and it is now also
+       * the bound on what goes to the control plane in one lookup. A repository with more
+       * than a hundred open pull requests is over any cap worth setting, and the names
+       * beyond the hundredth could only raise the count.
+       */
+      return rows.map((r) => r.headRefName ?? '').filter(Boolean)
+    },
+
+    async headOf({ repo, branch }) {
+      /**
+       * `ls-remote` rather than `gh api`, because the question is about a *ref* and git is
+       * what owns refs — `gh` would answer it through the contents API and 404 for three
+       * different reasons. Fully qualified and after `--`, so a branch name can never be
+       * read as a pattern or an option; `branchFor` has already proved its shape, and this
+       * is the second layer that holds if it ever stops.
+       *
+       * Empty output is the answer for "no such branch", which is also what git says for a
+       * repository it cannot see — and that case has already failed louder, since the same
+       * remote was cloned to make this checkout.
+       */
+      const { stdout } = await hostGit(repo, [
+        'ls-remote',
+        '--heads',
+        'origin',
+        '--',
+        `refs/heads/${branch}`,
+      ])
+      const sha = stdout.trim().split(/\s+/)[0]
+      return sha && SHA_SHAPE.test(sha) ? sha : undefined
     },
 
     async publish({ repo, from, branch, base, title, body }) {

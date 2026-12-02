@@ -40,6 +40,7 @@ import {
 } from '../integrations/github.ts'
 import { projectGithubCredential } from '../integrations/github-credential.ts'
 import { fleetCredentials } from './admission.ts'
+import { recordedBranches } from './branches.ts'
 import { startCycleRun } from './cycles.ts'
 
 const { cycles, projects, sourceEmissions, sourcePolls, sources } = schema
@@ -880,7 +881,33 @@ async function pollChangeRequests(
    */
   const guarded = seen.map((r) => ({ ...r, comments: loopGuard(r.comments, credential.login) }))
 
-  const verdicts = guarded.map((request) => ({ request, verdict: admitsRequest(filter, request) }))
+  /**
+   * Which of the branches GitHub just showed us are branches Ogun recorded publishing.
+   *
+   * **This is new ordering and it is the point of the change.** The filter used to run
+   * against nothing but GitHub's answer and a prefix, which is why `ogun/looks-real`
+   * worked: a branch name is a string a stranger can choose, and the filter believed it.
+   * The record cannot be chosen from outside — see `recordedBranches`.
+   *
+   * One query for the whole poll rather than one per pull request. Fifty round trips to
+   * answer one question about one list is slower, and worse, inconsistent: a publish
+   * landing halfway down would give a poll whose rows disagree about the same fact.
+   *
+   * Not wrapped in a `try`. A database this poller cannot read is not a condition to
+   * degrade through — degrading would mean deciding every branch is ours or none is, and
+   * the first is the hole being closed while the second is a source that silently stops.
+   * The throw lands in `pollSources`' catch, which records the poll as `failed` with the
+   * message, which is a poll a person can see.
+   */
+  const ours = await recordedBranches(db, {
+    projectId: row.projectId,
+    branches: guarded.map((r) => r.branch),
+  })
+
+  const verdicts = guarded.map((request) => ({
+    request,
+    verdict: admitsRequest(filter, request, { branchRecorded: ours.has(request.branch) }),
+  }))
   const admitted = verdicts.flatMap((v) => (v.verdict.admitted ? [v.verdict.request] : []))
 
   /**
@@ -932,7 +959,7 @@ async function pollChangeRequests(
       ? [
           `${seen.length} open pull request(s) read across ${config.conditions.repos.join(', ')};`,
           `none is waiting on a revision. Looking for the label "${config.conditions.label}"`,
-          `on a branch under "${config.conditions.branchPrefix}".`,
+          `on a branch Ogun recorded publishing (${ours.size} of the ${seen.length} read).`,
           ...failures,
         ].join(' ')
       : failures.join('; ')

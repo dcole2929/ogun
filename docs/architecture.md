@@ -718,8 +718,16 @@ job finalizes — and *after* the report, so a publish that fails halfway leaves
 row with a null `branch` rather than a live pull request the database has never heard of.
 Its gates are the run's recorded outcome being `dispatched`, `changes.tests_passed` being
 true rather than merely not-false, and `policies.maxOpenPullRequests` counted live against
-open pull requests under the `ogun/` branch prefix. The credential reaches it through one
-two-method interface with one implementation (`git` + `gh`); a repo-scoped GitHub App
+the open pull requests **whose branch this project recorded publishing** — `changes.branch`,
+joined through `runs` → `jobs`. It used to be counted by the `ogun/` branch prefix, which
+anybody with push access could satisfy, so a colleague's `ogun/wip` both filled the cap and
+(through the revision source) could be force-pushed over. A prefix is a convention; the
+record is a fact Ogun wrote down. The join cannot happen on either side alone — the runner
+holds the credential and the control plane holds the database — so the runner sends the open
+branch names to `POST /api/runs/:id/branches` and gets back the subset that is Ogun's. A
+control plane that cannot answer establishes no cap, and nothing is published on a guessed
+one. The credential reaches it through one four-method interface with one implementation
+(`git` + `gh`); a repo-scoped GitHub App
 installation token is the second, and its condition is a runner that is not your own
 machine. The diff-size limit named above is applied at *extraction* as `MAX_PATCH_BYTES`
 rather than at publish, since a patch over it never becomes an artefact at all.
@@ -1177,7 +1185,8 @@ policies:
   # and never from the database. See "Where each policy is read from" below.
   directPush: false
   allowSandboxDowngrade: false
-  maxOpenPullRequests: 3   # the publisher's cap, counted live on the remote
+  maxOpenPullRequests: 3   # the publisher's cap, counted live on the remote against
+                           # the branches Ogun recorded publishing
 
   # Stored on the project row by `ogun project sync`, read by the foreman.
   maxConcurrentModifiers: 1
@@ -1206,13 +1215,28 @@ explicit before somebody tidies it up.
 | `maxConcurrentModifiers` | `projects.policies` | foreman, at admission and at claim | a scheduling decision, taken before a sandbox exists |
 | `failureBreakerThreshold` | `projects.policies` | foreman, at finalize | ditto |
 
-`directPush: true` has no implementation and is accepted anyway. Every branch the
-publisher builds is `ogun/<worker>/<run>` and every publication is a draft pull request,
-so a project setting the flag gets exactly the behaviour of one that never heard of it —
-`publishPatch` keeps the check for the one case the prefix does not cover, a default
-branch that is itself under `ogun/`. `ogun project sync` says so out loud rather than
-leaving you to infer it, because a setting that silently does nothing is the same failure
-as `requires:` being ignored, wearing a different key.
+`directPush: true` has no implementation and is accepted anyway. Every publication is a
+draft pull request on a branch named after the work — the ticket key and then the first
+commit's subject, slugified, as in `hei-35-share-a-document-by-email`; a run that answers
+to no ticket is just the blurb, and one with neither falls back to the worker's name — so
+a project setting the flag gets exactly
+the behaviour of one that never heard of it. `publishPatch` keeps the check, and without a
+prefix it does more than it used to: it compares the minted name against the project's
+default branch by name, which catches the ordinary case of a commit subject that slugifies
+to `main` as well as the exotic one the `ogun/<worker>/<run>` shape left uncovered.
+`ogun project sync` says the flag is inert out loud rather than leaving you to infer it,
+because a setting that silently does nothing is the same failure as `requires:` being
+ignored, wearing a different key.
+
+**Branch names are no longer unique, and that is answered by the record too.** The run id
+in the old shape was what stopped a second run of one job minting a branch that already
+exists; re-running a failed job now mints the same name. `publish` pushes without
+`--force`, so the publisher asks the remote whether the branch exists and the control
+plane whether *this job* published it, at which commit (`changes.head_sha`, via
+`GET /api/runs/:id/prior-publish`). Ours and exactly where Ogun left it is updated in
+place under `--force-with-lease`; anything else — somebody else's branch, one of ours that
+has been pushed to since, one recorded before the head column existed — refuses and names
+it. Nothing is force-pushed on a branch that cannot be proved to be Ogun's.
 
 The first three are read with `git show <baseSha>:.ogun/config.yaml` because a modifier
 has write access to its own checkout: one line appended to `config.yaml` in the workspace

@@ -141,6 +141,63 @@ const liftLegacy = (raw: unknown): unknown => {
 }
 
 /**
+ * Condition keys this build no longer reads, by source kind, with the sentence a person
+ * gets when they still have one written down.
+ *
+ * A table rather than a chain of `if`s because it is expected to grow and shrink, and
+ * because the message belongs next to the key it is about — `inertPolicies` is the same
+ * shape for the same reason.
+ */
+const RETIRED_CONDITIONS: Record<string, Record<string, string>> = {
+  github: {
+    branchPrefix:
+      'conditions.branchPrefix is no longer read. Whether a pull request is Ogun\'s is ' +
+      'now decided by `changes.branch` — the branch Ogun recorded publishing — because a ' +
+      'branch name is a convention anybody with push access can satisfy. Minted branches ' +
+      'are named after the work and carry no prefix, so the key would refuse every ' +
+      'branch Ogun opens. Delete the line.',
+  },
+}
+
+/**
+ * Retired keys still written in a source's `conditions:` block, as sentences.
+ *
+ * Exported beside `usesLegacyShape` and read by `ogun project sync`, which is the one
+ * moment a person is looking at this file. The lift below strips these so the source
+ * still parses and still polls — the alternative, refusing, produces a `sources` row
+ * `pollSources` skips in silence, which is worse than a key that does nothing.
+ */
+export const retiredSourceKeys = (raw: unknown): string[] => {
+  if (typeof raw !== 'object' || raw === null) return []
+  const source = raw as Record<string, unknown>
+  const retired = RETIRED_CONDITIONS[String(source.kind)]
+  if (!retired) return []
+  const conditions = (source.conditions ?? {}) as Record<string, unknown>
+  return Object.entries(retired)
+    .filter(([key]) => conditions[key] !== undefined)
+    .map(([, message]) => message)
+}
+
+/**
+ * Strips what `retiredSourceKeys` reports, so the rest of the source survives it.
+ *
+ * Zod strips unknown keys on its own, which is precisely the problem: it would drop
+ * `branchPrefix` with no record that anybody had written it. Doing it here, beside the
+ * table that holds the explanation, is what makes the removal sayable.
+ */
+const liftRetired = (raw: unknown): unknown => {
+  if (typeof raw !== 'object' || raw === null) return raw
+  const source = raw as Record<string, unknown>
+  const retired = RETIRED_CONDITIONS[String(source.kind)]
+  if (!retired || typeof source.conditions !== 'object' || source.conditions === null) {
+    return raw
+  }
+  const conditions = { ...(source.conditions as Record<string, unknown>) }
+  for (const key of Object.keys(retired)) delete conditions[key]
+  return { ...source, conditions }
+}
+
+/**
  * What every source has, whatever it watches.
  *
  * The note that used to sit on `kind` said this becomes a discriminated union "the day
@@ -230,13 +287,26 @@ export const requestConditionsSchema = z.object({
    */
   label: z.string().min(1),
   /**
-   * Only branches Ogun opened. The publisher's own prefix, which is `ogun/`.
+   * ### `branchPrefix:` is retired, and it is retired loudly
    *
-   * Configurable because the prefix is a constant in the runner and a project could in
-   * principle change it; not optional, because a source that polls every pull request in
-   * a repository and asks an agent about each one is a different and much worse feature.
+   * It defaulted to `ogun/` and it was what decided whether a pull request was Ogun's.
+   * That is now `changes.branch` — the branch Ogun recorded publishing — because a prefix
+   * is a convention anybody with push access can satisfy, and a pull request on
+   * `ogun/looks-real` with the label on it got force-pushed over. See `RequestProvenance`
+   * in `sources/change-request.ts`.
+   *
+   * Once the record decided ownership the prefix had no job left, so minted branches are
+   * named after the work instead, and a prefix condition would now refuse every genuine
+   * branch Ogun publishes. There is nothing left for the key to mean.
+   *
+   * **Stripped rather than refused**, by `liftRetired` below, for the reason the legacy
+   * lift gives: a stored source config this build cannot parse is *skipped* by
+   * `pollSources`, so refusing the key would produce a poller that silently stopped
+   * instead of an error anybody sees. `retiredSourceKeys` is exported beside it so
+   * `ogun project sync` says the thing out loud at the one moment a person is looking —
+   * the same arrangement `usesLegacyShape` and `inertPolicies` have, and for the same
+   * reason: a key that does nothing must not look like a key that works.
    */
-  branchPrefix: z.string().min(1).default('ogun/'),
   /** Ogun's own pull requests are opened as drafts, so this defaults on. */
   includeDrafts: z.boolean().default(true),
 })
@@ -257,7 +327,7 @@ const githubShape = z.object({
  * about teams and statuses it has never heard of.
  */
 export const sourceSchema = z.preprocess(
-  liftLegacy,
+  (raw) => liftRetired(liftLegacy(raw)),
   z.discriminatedUnion('kind', [linearShape, githubShape]),
 )
 export type SourceConfig = z.infer<typeof sourceSchema>
@@ -275,7 +345,6 @@ export type GithubSourceConfig = Extract<SourceConfig, { kind: 'github' }>
 export const requestFilterOf = (source: GithubSourceConfig): RequestFilter => ({
   repos: source.conditions.repos,
   label: source.conditions.label,
-  branchPrefix: source.conditions.branchPrefix,
   includeDrafts: source.conditions.includeDrafts,
 })
 

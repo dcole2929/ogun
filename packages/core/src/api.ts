@@ -129,6 +129,21 @@ export const claimedJobSchema = z.object({
    */
   bootstrap: z.enum(BOOTSTRAP_KINDS).optional(),
   /**
+   * What this run answers to, as a person writes it: `HEI-35`, or `owner/repo#42`.
+   *
+   * For the branch name, and nothing else. Absent on a scheduled run and on a manual
+   * trigger, because neither came from a ticket — and a branch for one of those falls
+   * back to naming the worker, which is what every branch did before.
+   *
+   * The ledger's `externalKey`, not its `externalId`: the id is a Linear UUID, and a
+   * branch named after a UUID is the problem this field exists to fix.
+   *
+   * **Not trusted.** It is whatever the tracker returned as an identifier, carried through
+   * a poll and a database column, and it reaches `git push` as part of a ref — so it goes
+   * through the same allowlist as everything else `branchFor` builds from.
+   */
+  ticket: z.string().optional(),
+  /**
    * The pull request this job is a revision of (§4.13, ADR-0009).
    *
    * Absent on every ordinary job, which is the safe direction and what a runner older
@@ -318,11 +333,101 @@ export type RunReport = z.infer<typeof runReportSchema>
  */
 export const runPublishedSchema = z.object({
   runId: z.string(),
-  /** Fully qualified is not wanted here; this is the short name, e.g. `ogun/fixer/3f2a`. */
+  /**
+   * Fully qualified is not wanted here; this is the short name, and it is now named after
+   * the work — `share-a-document-by-email`, where it used to be `ogun/fixer/3f2a`.
+   */
   branch: z.string().min(1),
+  /**
+   * The commit the publisher put on that branch.
+   *
+   * Optional, so a runner older than this field still publishes — it simply records no
+   * head, and `changes.head_sha` says why that matters: without it, a later re-run of the
+   * same job cannot prove the branch is still where Ogun left it and refuses to push
+   * rather than force over somebody's work. The safe direction for a missing value.
+   */
+  headSha: z.string().min(7).optional(),
   prUrl: z.string().min(1),
 })
 export type RunPublished = z.infer<typeof runPublishedSchema>
+
+/**
+ * What a job already published to one branch — the second control-plane fact the
+ * publisher needs, and the one that makes a re-run safe.
+ *
+ * Branch names stopped being unique when the run id came off them, so a re-run of a job
+ * mints a name that already exists on the remote. Pushing to it means `--force`, and the
+ * only thing that licenses a force-push is proof the ref is exactly where Ogun left it:
+ * this job's own `changes` row, with the head it recorded.
+ *
+ * **Job-scoped, where `branchLookupSchema` is project-scoped**, and the scope is the
+ * safety property. "Some run of this project published this branch" is the cap's
+ * question; it must not license an overwrite, because two different workers can pick the
+ * same name from the same commit subject. The route derives the job from the run id, so a
+ * runner cannot widen its own scope.
+ */
+export const priorPublishResponseSchema = z.object({
+  /** Absent when this job has published nothing to that branch. */
+  publish: z
+    .object({
+      branch: z.string(),
+      /** Null for a row written before `changes.head_sha` existed. */
+      headSha: z.string().nullable(),
+      prUrl: z.string().nullable(),
+    })
+    .optional(),
+})
+
+/**
+ * "Of these branches, which ones did this project record publishing?" — the runner's way
+ * of reaching a control-plane fact it cannot compute (ADR-0004, ADR-0009).
+ *
+ * The open pull request cap used to be answered entirely on the runner: list what is open
+ * on the remote, keep the ones whose head branch starts with `ogun/`, count them. The
+ * prefix is a convention, so that count included a human's `ogun/wip` and a cap that
+ * counts somebody else's branch is a cap that stops Ogun for somebody else's work. The
+ * branch Ogun published is in `changes.branch` — on the control plane, which holds the
+ * database, while the credential that can list open pull requests is on the runner.
+ *
+ * So the question is split rather than either half moved. The runner reads GitHub live
+ * (the cap must stay live — merging one has to make room immediately) and sends the head
+ * branches here; the control plane does the join and sends back the subset it recorded.
+ * Rejected: shipping the project's recorded branches down on the claim, which grows with
+ * every night the factory runs and would mirror a growing list to answer a question about
+ * at most a hundred names.
+ *
+ * Scoped to a **run** rather than to a project, like `/published` beside it, so the
+ * project is derived from the run the runner already holds instead of named by the
+ * runner. A runner cannot ask about a project it was not given work for.
+ *
+ * POST for a read, which is the one awkward part. A hundred branch names do not belong in
+ * a query string — several carry `/`, and GitHub's own ref rules allow more — and a body
+ * is the shape that does not need escaping twice. Nothing is written.
+ */
+export const branchLookupSchema = z.object({
+  runId: z.string(),
+  /**
+   * Head branches of the pull requests open right now, as GitHub spells them.
+   *
+   * Bounded at 200 because the caller reads at most `gh pr list --limit 100`, and an
+   * unbounded list is an unbounded `IN` clause that a runner can ask for. Twice the
+   * expected ceiling, so the limit is a guard rather than a thing to tune.
+   */
+  branches: z.array(z.string().min(1)).max(200),
+})
+export type BranchLookup = z.infer<typeof branchLookupSchema>
+
+/**
+ * The answer: the subset of what was asked about that this project recorded.
+ *
+ * A subset rather than a count, for the reason `recordedBranches` returns a set — and so
+ * that a caller which wants to say *which* branches it is counting can. Parsed with a
+ * schema on the runner for the reason `claimResponseSchema` is: a control plane that
+ * answered something else must not be read as agreeing.
+ */
+export const branchLookupResponseSchema = z.object({
+  recorded: z.array(z.string()),
+})
 
 export const triggerRunSchema = z.object({
   projectSlug: z.string().min(1),

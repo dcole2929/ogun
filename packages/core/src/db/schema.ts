@@ -458,6 +458,23 @@ export const changes = pgTable('changes', {
     .notNull()
     .references(() => runs.id, { onDelete: 'cascade' }),
   branch: text('branch'),
+  /**
+   * The commit the publisher put on `branch`, written with it by `/published`.
+   *
+   * It is what makes a *re-run* of a job safe now that branch names are no longer unique
+   * (the `ogun/<worker>/<run>` shape went, along with the run id that disambiguated it).
+   * A second run of the same job mints the same branch name and has to force-push onto a
+   * ref somebody can see, and the only thing that licenses that is proof the ref is
+   * exactly where Ogun left it: this column compared against the remote's head. See
+   * `collisionVerdict` in the runner's `publish.ts`.
+   *
+   * Nullable, and null is not zero. It is null for a row written before this column
+   * existed and for a run whose publish was refused — and the publisher refuses to
+   * force-push a branch whose recorded head is null, because "recorded, with nothing to
+   * compare" is not the same as "recorded and unchanged". Backfilling it from the remote
+   * would be the database inventing a fact about a push nobody witnessed.
+   */
+  headSha: text('head_sha'),
   baseSha: text('base_sha'),
   patchRef: text('patch_ref'),
   filesChanged: integer('files_changed'),

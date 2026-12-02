@@ -185,6 +185,16 @@ export async function projectSync(args: string[], serverUrl: string): Promise<vo
         ),
     )
   }
+
+  /**
+   * Condition keys this build has stopped reading. Stripped so the source keeps polling,
+   * and said out loud here for the same reason the block above exists: a line that does
+   * nothing is indistinguishable from a line that works, and this is the one moment
+   * somebody is looking at the file it is written in.
+   */
+  for (const note of loaded.retiredSourceKeys) {
+    console.log(yellow(`\n  ${note}`))
+  }
   // Said out loud for the same reason a removed worker is: a sync that deletes quietly
   // is a sync you cannot check. A skill leaving the index un-binds every worker that
   // named it, which is a bigger consequence than the one line it used to get.

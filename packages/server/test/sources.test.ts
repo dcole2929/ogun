@@ -1,8 +1,15 @@
 import { strict as assert } from 'node:assert'
 import { after, before, describe, test } from 'node:test'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, ne } from 'drizzle-orm'
 import { schema } from '@ogun/core/db'
-import { sealSecret, singleWorkerCycle, sourceSchema, type Ticket } from '@ogun/core'
+import {
+  sealSecret,
+  singleWorkerCycle,
+  sourceSchema,
+  type ChangeRequest,
+  type Ticket,
+} from '@ogun/core'
+import { startCycleRun } from '../src/foreman/cycles.ts'
 import { pollSource, pollSources, type SourceDeps } from '../src/foreman/sources.ts'
 import {
   LinearUnavailable,
@@ -614,6 +621,248 @@ describe('a source', () => {
     const [orphaned] = (await emissions()).filter((e) => e.externalId === known.id)
     assert.equal(orphaned?.sourceId, null)
     assert.equal(orphaned?.sourceName, 'renamed')
+  })
+})
+
+/**
+ * A `github` source, polled end to end — and the one thing it must never do.
+ *
+ * The filter used to decide whether a pull request was Ogun's by asking whether its
+ * branch name started with `ogun/`. A branch name is a string anybody with push access
+ * chooses, so the consequence of that was concrete: push to `ogun/looks-real`, open a
+ * pull request, apply the label, and an agent would force-push its own commits over it.
+ *
+ * `admitsRequest` is a pure function and `change-request.test.ts` asserts the rule
+ * directly. What is asserted *here* is the wiring — that `pollGithub` actually asks the
+ * database and passes the answer in. A rule that is right and never consulted is the same
+ * bug with a better unit test.
+ */
+describe('a github source admits only pull requests Ogun recorded publishing', () => {
+  let h: Awaited<ReturnType<typeof startHarness>>
+  let db: Awaited<ReturnType<typeof startHarness>>['db']
+  const slug = `revise-${Date.now()}`
+  const runnerName = `revise-runner-${Date.now()}`
+  let projectId = ''
+  let cycleId = ''
+
+  before(async () => {
+    h = await startHarness()
+    db = h.db
+    const [p] = await db.insert(schema.projects).values({ slug }).returning()
+    projectId = p!.id
+    await db.insert(schema.workers).values({
+      projectId,
+      name: 'fixer',
+      skillRef: 'fix-the-thing',
+      runtime: 'claude',
+      versionHash: 'v1',
+      config: { permissions: 'modifier' },
+    })
+    const [c] = await db
+      .insert(schema.cycles)
+      .values({ projectId, name: 'fixer', definition: singleWorkerCycle('fixer') })
+      .returning()
+    cycleId = c!.id
+    // A machine for the claim below to come from; the ticket only reaches a runner.
+    await db.insert(schema.runners).values({
+      name: runnerName,
+      labels: ['claude', 'docker'],
+      maxConcurrency: 5,
+      enrolledAt: new Date(),
+      lastSeenAt: new Date(),
+    })
+  })
+
+  after(async () => {
+    await db.delete(schema.projects).where(eq(schema.projects.id, projectId))
+    await db.delete(schema.runners).where(eq(schema.runners.name, runnerName))
+    await h.stop()
+  })
+
+  const pull = (over: Partial<ChangeRequest> = {}): ChangeRequest => ({
+    repo: 'acme/api',
+    number: 473,
+    title: 'Make failed auth actions visible',
+    body: 'Opened by Ogun.',
+    url: 'https://github.com/acme/api/pull/473',
+    headSha: 'a'.repeat(40),
+    branch: 'share-a-document-by-email',
+    author: 'someone',
+    isDraft: true,
+    labels: ['ogun-revise'],
+    comments: [
+      {
+        id: 'issue-1',
+        author: 'reviewer',
+        body: 'please rename the helper',
+        createdAt: '2026-11-17T10:00:00Z',
+        kind: 'issue',
+      },
+    ],
+    updatedAt: '2026-11-17T10:00:00Z',
+    ...over,
+  })
+
+  /** A source row, as `ogun project sync` would have written it. */
+  const githubSource = async (name: string) => {
+    const config = sourceSchema.parse({
+      kind: 'github',
+      cycle: 'fixer',
+      conditions: { repos: ['acme/api'], label: 'ogun-revise' },
+    })
+    const [row] = await db
+      .insert(schema.sources)
+      .values({
+        projectId,
+        name,
+        kind: config.kind,
+        cycleName: config.cycle,
+        config: config as unknown as Record<string, unknown>,
+        enabled: config.enabled,
+      })
+      .returning()
+    return { row: row!, config }
+  }
+
+  /**
+   * Both network seams stubbed, on the same terms the Linear tests use them: a rule this
+   * file enforces has to be testable on a machine with no GitHub token.
+   *
+   * `login: 'ogun-bot'` so the reviewer's comment survives `loopGuard` — a request with
+   * nothing on it but Ogun's own writing is refused for a different reason, and that
+   * refusal would mask the one under test.
+   */
+  const githubDeps = (pulls: ChangeRequest[]): SourceDeps => ({
+    githubCredential: async () => ({
+      state: 'ready',
+      credential: { kind: 'token', token: 't', login: 'ogun-bot' },
+    }),
+    github: () => ({ changeRequests: async () => pulls }),
+  })
+
+  /** Records a published branch for this project, the way the publisher does. */
+  const recordPublish = async (branch: string) => {
+    const { cycleRunId } = await startCycleRun(db, { cycleId, trigger: 'test' })
+    const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.cycleRunId, cycleRunId))
+    const [run] = await db
+      .insert(schema.runs)
+      .values({ jobId: job!.id, runnerName: 'test' })
+      .returning()
+    await db.insert(schema.changes).values({
+      runId: run!.id,
+      branch,
+      headSha: 'b'.repeat(40),
+      baseSha: 'c'.repeat(40),
+    })
+    /**
+     * Finished, because this helper exists to leave a `changes` row behind and not a job
+     * waiting for a machine. A queued modifier here would sit in front of the one the
+     * claim test is about — `maxConcurrentModifiers` is 1 — and the test would fail on
+     * the wrong job rather than on the field it is asserting.
+     */
+    await db.update(schema.jobs).set({ state: 'succeeded' }).where(eq(schema.jobs.id, job!.id))
+  }
+
+  test('a branch named like Ogun’s that Ogun never published is not admitted', async () => {
+    const { row, config } = await githubSource('forged')
+
+    /**
+     * The attack, in full: a pull request on `ogun/looks-real` with the label on it and a
+     * review asking for changes. Nothing about it is missing except a `changes` row, and
+     * that is the only thing that should matter.
+     */
+    const result = await pollSource(
+      db,
+      row,
+      config,
+      githubDeps([pull({ branch: 'ogun/looks-real' })]),
+    )
+
+    assert.equal(result.outcome, 'ok')
+    assert.equal(result.seen, 1, 'the poll did not read the pull request at all')
+    assert.equal(result.admitted, 0, 'a branch Ogun never published was admitted for revision')
+    assert.deepEqual(result.emitted, [])
+
+    // Nothing was queued, which is the fact that matters: an emission is a container, an
+    // agent and a force-push.
+    const emissions = await db
+      .select()
+      .from(schema.sourceEmissions)
+      .where(eq(schema.sourceEmissions.projectId, projectId))
+    assert.equal(emissions.length, 0)
+
+    // And the poll says what it was looking for, so "admitted 0" is not a silence.
+    assert.match(result.detail ?? '', /Ogun recorded publishing/)
+  })
+
+  test('the same pull request on a branch Ogun did publish is admitted', async () => {
+    const { row, config } = await githubSource('genuine')
+    await recordPublish('share-a-document-by-email')
+
+    const result = await pollSource(db, row, config, githubDeps([pull()]))
+
+    assert.equal(result.outcome, 'ok')
+    assert.equal(result.admitted, 1, 'a branch Ogun published was refused')
+    assert.deepEqual(result.emitted, ['acme/api#473'])
+
+    /**
+     * And the job carries the branch, so the publisher pushes to the pull request's own
+     * branch rather than opening a second one.
+     */
+    const [emission] = await db
+      .select()
+      .from(schema.sourceEmissions)
+      .where(eq(schema.sourceEmissions.projectId, projectId))
+    assert.equal(
+      (emission?.changeRequest as { branch?: string } | null)?.branch,
+      'share-a-document-by-email',
+    )
+
+    /**
+     * And the ledger's `externalKey` reaches the runner as `ticket`, which is what the
+     * branch is named after.
+     *
+     * Asserted through the claim rather than off the row, because the row has been
+     * correct all along — what was missing was the wire. A branch called
+     * `rename-the-helper` with no `acme/api#473` in it is a branch nobody can search for,
+     * and the ledger knowing the key is no help to a person reading `git branch -r`.
+     */
+    const [job] = await db
+      .select()
+      .from(schema.jobs)
+      .where(eq(schema.jobs.cycleRunId, emission!.cycleRunId!))
+    assert.ok(job, 'the emission created no job to claim')
+    /**
+     * Everything else queued in this database gets out of the way first.
+     *
+     * The claim is bounded by the machine's own `maxConcurrentJobs`, so the older jobs
+     * that earlier describes in this file left behind would fill every slot and this
+     * would fail on a queue depth rather than on the field it is about.
+     */
+    await db
+      .update(schema.jobs)
+      .set({ state: 'succeeded' })
+      .where(and(eq(schema.jobs.state, 'queued'), ne(schema.jobs.id, job!.id)))
+    await db.update(schema.jobs).set({ state: 'queued' }).where(eq(schema.jobs.id, job!.id))
+
+    const res = await h.fetch('/api/jobs/claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      // The labels the job `requires`, which is the runtime and the sandbox it needs.
+      // Capacity for more than one, because earlier describes in this file leave their
+      // own queued jobs behind and they are older — a capacity of 1 would hand back
+      // somebody else's and say nothing about this one.
+      body: JSON.stringify({ runnerName, labels: ['claude', 'docker'], capacity: 25 }),
+    })
+    // Read once: `res.text()` as the assertion message would consume the body eagerly,
+    // and the success path needs it.
+    const body = await res.text()
+    assert.equal(res.status, 200, body)
+    const claimed = JSON.parse(body) as { jobs: Array<{ jobId: string; ticket?: string }> }
+
+    const mine = claimed.jobs.find((j) => j.jobId === job!.id)
+    assert.ok(mine, 'the queued job was not claimable')
+    assert.equal(mine.ticket, 'acme/api#473')
   })
 })
 

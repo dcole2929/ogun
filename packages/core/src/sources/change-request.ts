@@ -90,8 +90,12 @@ export type AdmittedRequest = ChangeRequest & { readonly [passedTheFilter]: true
  *
  * Deliberately smaller than `TicketFilter`. A ticket arrives from an open tracker where
  * anybody may have written anything; a pull request here is one Ogun itself opened, so
- * most of the narrowing has already happened by construction — `branchPrefix` is a fact
- * about the branch Ogun pushed, not a condition somebody has to maintain.
+ * most of the narrowing has already happened by construction.
+ *
+ * What is *not* in here is the one fact that matters most — whether Ogun actually opened
+ * this pull request. That is not a filter condition, because it is not something somebody
+ * writes in a config file: it is a row in `changes`. It arrives as `RequestProvenance`,
+ * decided by the caller, which is on the control plane and can ask the database.
  */
 export type RequestFilter = {
   /**
@@ -120,16 +124,60 @@ export type RequestFilter = {
    */
   label: string
   /**
-   * Only pull requests on branches Ogun opened. Defaults to the publisher's own prefix.
+   * ### There is no `branchPrefix` here any more
    *
-   * This is what makes "a pull request opened by Ogun" a fact rather than a guess while
-   * the author field says a human. It is the weaker half of the identity problem above
-   * and it is honest about being weak: a person can push to `ogun/anything`, and this
-   * would believe them.
+   * There was, it defaulted to `ogun/`, and it was the whole of the identity check. Its
+   * own doc comment was honest about being weak — "a person can push to `ogun/anything`,
+   * and this would believe them" — but that is not a weakness a comment can carry, because
+   * what it bought somebody was a force-push over their own branch: open a pull request on
+   * `ogun/looks-real`, apply the label, and Ogun revised it.
+   *
+   * `RequestProvenance.branchRecorded` replaced it, and then the prefix stopped existing
+   * at all: minted branches are now named after the work (`hei-35-share-a-document-by-email`), so
+   * a prefix check would refuse every genuine branch Ogun publishes. A narrowing that
+   * rejects the thing it was meant to admit is not a narrowing.
+   *
+   * The key is not silently ignored. `liftRetired` in `config/source.ts` strips it with
+   * the rest of the retired shape and `ogun project sync` names it, because a source whose
+   * stored config this build cannot parse is **skipped** by `pollSources` — so refusing
+   * the old key would produce a poller that stopped without saying so, which is the exact
+   * failure that file's legacy lift exists to prevent.
    */
-  branchPrefix: string
   /** Whether a draft pull request is eligible. Ogun's own are drafts, so: yes. */
   includeDrafts: boolean
+}
+
+/**
+ * What the *caller* knows about a pull request that the pull request cannot say about
+ * itself: whether Ogun recorded opening it.
+ *
+ * A separate parameter rather than a field on `ChangeRequest`, because `ChangeRequest` is
+ * what the GitHub adapter builds out of GitHub's answer and nothing in that answer can
+ * establish this. Folding it in would mean a type whose shape invites the adapter to
+ * default it, and the safe default for this field does not exist — see `admitsRequest`.
+ *
+ * `admitsRequest` takes it as a **required** third argument, which is the point. An
+ * optional one, or a field with a default, is one a new call site forgets; a required one
+ * is a type error until somebody has decided what they know.
+ */
+export type RequestProvenance = {
+  /**
+   * Whether this project's `changes` table holds a row whose `branch` is this request's
+   * head branch — which is to say, whether Ogun published it.
+   *
+   * `changes.branch` is written by the publisher on every successful publish (ADR-0005),
+   * through `POST /api/runs/:id/published`, and it is written by nothing else. A human
+   * cannot cause a row to appear there by naming a branch well.
+   *
+   * **False when the caller could not find out.** This is the fail-closed direction and
+   * it is the right one here: the consequence of admitting a request is an agent
+   * force-pushing over the branch, so "I could not prove this is ours" and "this is not
+   * ours" must lead to the same place. The cost is that a pull request Ogun opened before
+   * this column was filled, or one whose row was lost, can no longer be revised — a
+   * person closes it and labels the next one, which is a nuisance rather than a loss. The
+   * cap in `publish.ts` makes the opposite trade for the opposite reason; see there.
+   */
+  branchRecorded: boolean
 }
 
 export type RequestVerdict =
@@ -213,7 +261,19 @@ export const requestLabel = (request: ChangeRequest): string =>
 export const loopGuard = (comments: ChangeComment[], self: string): ChangeComment[] =>
   comments.filter((c) => fold(c.author) !== fold(self))
 
-export function admitsRequest(filter: RequestFilter, request: ChangeRequest): RequestVerdict {
+/**
+ * Stays pure, and the third argument is how.
+ *
+ * Everything this reads is either in `filter` (a config file) or in `request` (GitHub's
+ * answer) or in `provenance` (what the caller established). It opens no connection and
+ * asks nobody anything, which is what lets the dangerous case — a stranger's branch that
+ * is named like one of ours — be asserted in a unit test with no database at all.
+ */
+export function admitsRequest(
+  filter: RequestFilter,
+  request: ChangeRequest,
+  provenance: RequestProvenance,
+): RequestVerdict {
   const repos = filter.repos.map(fold)
   if (!repos.includes(fold(request.repo))) {
     return {
@@ -223,16 +283,30 @@ export function admitsRequest(filter: RequestFilter, request: ChangeRequest): Re
   }
 
   /**
-   * Before the label, because it is the cheaper fact and the one a person is more likely
-   * to have got wrong. A pull request somebody labelled by hand on a branch Ogun never
-   * wrote is a request to revise work that has no run, no base and no patch behind it.
+   * Before the label, because a pull request that is not Ogun's is not a near miss.
+   * Somebody who labelled a colleague's pull request has made a mistake with no run, no
+   * base and no patch behind it, and a message about labels would read as "nearly right".
+   *
+   * **This is the boundary, and it used to be a `startsWith` against `ogun/`.** A branch
+   * name is a string anybody with push access can choose, so that check proved nothing:
+   * `git push origin HEAD:ogun/looks-real`, the label, and Ogun would force-push over
+   * somebody else's work on the strength of a naming convention. What Ogun can vouch for
+   * is what it wrote down — a `changes` row carrying this branch, from a run on this
+   * project.
+   *
+   * The refusal says *recorded* rather than *authored* on purpose. Author is the fact that
+   * is not available: Ogun publishes as whichever account holds the credential, and the
+   * three planned credential implementations authenticate as three different identities,
+   * so a check against a login would change answer when the credential does. The record
+   * does not move.
    */
-  if (!request.branch.startsWith(filter.branchPrefix)) {
+  if (!provenance.branchRecorded) {
     return {
       admitted: false,
       reason:
-        `branch "${request.branch}" is not one of Ogun's — it does not start with ` +
-        `"${filter.branchPrefix}", so there is no run behind it to revise`,
+        `branch "${request.branch}" is not one of Ogun's — no \`changes\` row on this ` +
+        'project records publishing it, so there is no run, base or patch behind it to ' +
+        'revise and nothing here will push to it',
     }
   }
 

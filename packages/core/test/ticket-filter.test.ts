@@ -4,11 +4,14 @@ import assert from 'node:assert/strict'
 import {
   admitsTicket,
   remoteNarrowing,
+  requestFilterOf,
+  retiredSourceKeys,
   sourceSchema,
   ticketBrief,
   ticketDigest,
   ticketFilterOf,
   usesLegacyShape,
+  type GithubSourceConfig,
   type Ticket,
   type TicketFilter,
 } from '../src/index.ts'
@@ -436,5 +439,63 @@ describe('a source written in the old shape', () => {
   it('still refuses a filter with no status, which was never defaultable', () => {
     const parsed = sourceSchema.safeParse({ kind: 'linear', cycle: 'ticket', team: 'ENG' })
     assert.equal(parsed.success, false, 'no status anywhere is still a parse failure')
+  })
+})
+
+/**
+ * A condition key this build has stopped reading.
+ *
+ * `conditions.branchPrefix` decided whether a pull request was Ogun's, and it decided it
+ * wrong: a prefix is a convention anybody with push access can satisfy, so a pull request
+ * on `ogun/looks-real` with the label on it got force-pushed over. `changes.branch` — what
+ * Ogun recorded publishing — answers it now, and minted branches carry no prefix at all,
+ * which leaves the key with nothing to mean.
+ *
+ * The question these cover is what happens to the people who already wrote the line, and
+ * the answer is forced by where a source lives: its definition is stored as jsonb on the
+ * `sources` row, and `pollSources` *skips a row it cannot parse*. So refusing the key
+ * would not produce an error anybody sees — it would produce a poller that stopped
+ * polling, which is the failure the legacy lift above exists to prevent. It is stripped,
+ * the source keeps working, and `ogun project sync` says the line is dead.
+ */
+describe('a source condition that is no longer read', () => {
+  const withPrefix = {
+    kind: 'github',
+    cycle: 'revise',
+    conditions: {
+      repos: ['acme/api'],
+      label: 'ogun-revise',
+      branchPrefix: 'ogun/',
+    },
+  }
+
+  it('still parses, and still polls', () => {
+    const parsed = sourceSchema.safeParse(withPrefix)
+    assert.equal(parsed.success, true, 'a retired key stopped a source from parsing')
+    const source = parsed.data as GithubSourceConfig
+    assert.deepEqual(source.conditions.repos, ['acme/api'])
+    assert.equal(source.conditions.label, 'ogun-revise')
+    // Gone from the parsed shape, and gone from the filter the rule reads.
+    assert.equal(Object.hasOwn(source.conditions, 'branchPrefix'), false)
+    assert.equal(Object.hasOwn(requestFilterOf(source), 'branchPrefix'), false)
+  })
+
+  it('is reported, so the line is not left looking like it works', () => {
+    const [note, ...rest] = retiredSourceKeys(withPrefix)
+    assert.equal(rest.length, 0, 'one retired key, one sentence')
+    assert.match(note ?? '', /conditions\.branchPrefix is no longer read/)
+    // It says what replaced it and what to do, because a warning that only says "ignored"
+    // leaves somebody guessing whether their source is still safe.
+    assert.match(note ?? '', /changes\.branch/)
+    assert.match(note ?? '', /Delete the line/)
+  })
+
+  it('says nothing about a source that never wrote it', () => {
+    assert.deepEqual(retiredSourceKeys({ ...withPrefix, conditions: { repos: ['a/b'], label: 'x' } }), [])
+    // And nothing about a linear source, whose conditions have no such key to retire.
+    assert.deepEqual(
+      retiredSourceKeys({ kind: 'linear', cycle: 'c', conditions: { team: ['ENG'], status: ['Todo'] } }),
+      [],
+    )
   })
 })

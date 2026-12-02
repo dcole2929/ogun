@@ -10,6 +10,7 @@ import {
   type ChangeComment,
   type ChangeRequest,
   type GithubSourceConfig,
+  type RequestProvenance,
   requestFilterOf,
 } from '../src/index.ts'
 
@@ -55,9 +56,21 @@ const filter = requestFilterOf(
   }) as GithubSourceConfig,
 )
 
+/**
+ * What the caller established and the pull request cannot say about itself: whether this
+ * project's `changes` table carries this branch.
+ *
+ * Two named constants rather than an inline object at each call, so that every assertion
+ * below says out loud which world it is in — a branch Ogun published, or a branch that is
+ * merely spelled like one. The second world is the interesting one and it used to be
+ * indistinguishable from the first.
+ */
+const recorded: RequestProvenance = { branchRecorded: true }
+const unrecorded: RequestProvenance = { branchRecorded: false }
+
 describe('a change request is admitted only when somebody asked', () => {
   test('a labelled pull request on an ogun branch with a comment is admitted', () => {
-    const verdict = admitsRequest(filter, request())
+    const verdict = admitsRequest(filter, request(), recorded)
     assert.equal(verdict.admitted, true)
   })
 
@@ -68,7 +81,7 @@ describe('a change request is admitted only when somebody asked', () => {
      * same distinction the `ogun-ready` label draws on the ticket side, for the same
      * reason: a pipeline that opens pull requests must not be started by a conversation.
      */
-    const verdict = admitsRequest(filter, request({ labels: [] }))
+    const verdict = admitsRequest(filter, request({ labels: [] }), recorded)
     assert.equal(verdict.admitted, false)
     assert.match(verdict.admitted === false ? verdict.reason : '', /missing required label/)
   })
@@ -78,10 +91,86 @@ describe('a change request is admitted only when somebody asked', () => {
      * Ordered deliberately. Somebody who labels a colleague's pull request has made a
      * mistake with no run, no base and no patch behind it, and the message has to say
      * that rather than something about labels — which would read as "nearly right".
+     *
+     * `unrecorded`, because "a branch Ogun did not open" is now a statement about the
+     * record rather than about the name. The name is incidental: `feature/login` and
+     * `ogun/looks-real` get the same verdict for the same reason, which is the whole
+     * change — see the two tests below.
      */
-    const verdict = admitsRequest(filter, request({ branch: 'feature/login', labels: [] }))
+    const verdict = admitsRequest(
+      filter,
+      request({ branch: 'feature/login', labels: [] }),
+      unrecorded,
+    )
     assert.equal(verdict.admitted, false)
     assert.match(verdict.admitted === false ? verdict.reason : '', /not one of Ogun's/)
+  })
+
+  /**
+   * The hole this filter had, asserted as the thing that must not happen.
+   *
+   * Everything about this pull request is right: the repository is watched, the branch is
+   * under `ogun/`, the label is on it, somebody has written a review. The only thing
+   * wrong is that Ogun never published it — `git push origin HEAD:ogun/looks-real` from
+   * anybody with write access produces exactly this, and it costs nothing. Admitting it
+   * means an agent force-pushing its own commits over a stranger's branch on the strength
+   * of a naming convention.
+   *
+   * The prefix check cannot catch this, by construction: it is a `startsWith` against a
+   * string the attacker chose. Only the record can, which is why the record is a required
+   * argument and not a field with a default.
+   */
+  test('a branch named like Ogun\'s that Ogun never published is not admitted', () => {
+    const verdict = admitsRequest(
+      filter,
+      request({ branch: 'ogun/looks-real', labels: ['ogun-revise'] }),
+      unrecorded,
+    )
+
+    assert.equal(verdict.admitted, false)
+    const reason = verdict.admitted === false ? verdict.reason : ''
+    assert.match(reason, /no `changes` row on this project records publishing it/)
+    // It names the branch, so a person can go and look at it.
+    assert.match(reason, /ogun\/looks-real/)
+    // And it says nothing about the spelling, because the spelling was never the test —
+    // a refusal that mentioned a prefix would send somebody to rename their branch.
+    assert.doesNotMatch(reason, /start with|prefix/)
+  })
+
+  /**
+   * The same pull request with the record present is admitted, which is the other half of
+   * the assertion above: the refusal has to be about the record and not about anything
+   * else that happens to differ in the fixture.
+   */
+  test('the record is the only thing that separates the two', () => {
+    const forged = request({ branch: 'ogun/looks-real' })
+    assert.equal(admitsRequest(filter, forged, unrecorded).admitted, false)
+    assert.equal(admitsRequest(filter, forged, recorded).admitted, true)
+  })
+
+  /**
+   * **A branch spelled like Ogun's and a branch spelled nothing like it get the same
+   * verdict**, which is the clearest statement of what changed: the name carries no
+   * weight at all now, in either direction.
+   *
+   * It matters in both directions. `ogun/looks-real` used to pass the check and be
+   * revised; a branch named after the work — which is what Ogun mints now — would fail a
+   * prefix check and never be revised at all. One rule replaces both failures.
+   */
+  test('the branch name carries no weight, whatever it is spelled like', () => {
+    const names = ['ogun/looks-real', 'feature/login', 'share-a-document-by-email', 'main']
+    for (const branch of names) {
+      assert.equal(
+        admitsRequest(filter, request({ branch }), unrecorded).admitted,
+        false,
+        `${branch} was admitted without a record`,
+      )
+      assert.equal(
+        admitsRequest(filter, request({ branch }), recorded).admitted,
+        true,
+        `${branch} was refused despite a record`,
+      )
+    }
   })
 
   test('a labelled pull request with nothing said on it is refused', () => {
@@ -89,26 +178,26 @@ describe('a change request is admitted only when somebody asked', () => {
      * The label asks for a revision; the comments say what. Admitting this would send an
      * agent to read Ogun's own report of what it did and invent an instruction from it.
      */
-    const verdict = admitsRequest(filter, request({ comments: [] }))
+    const verdict = admitsRequest(filter, request({ comments: [] }), recorded)
     assert.equal(verdict.admitted, false)
     assert.match(verdict.admitted === false ? verdict.reason : '', /no comment says what to change/)
   })
 
   test('a repo this source does not watch is refused by name', () => {
-    const verdict = admitsRequest(filter, request({ repo: 'acme/web' }))
+    const verdict = admitsRequest(filter, request({ repo: 'acme/web' }), recorded)
     assert.equal(verdict.admitted, false)
     assert.match(verdict.admitted === false ? verdict.reason : '', /acme\/web/)
   })
 
   test('drafts are admitted, because Ogun opens drafts', () => {
-    assert.equal(admitsRequest(filter, request({ isDraft: true })).admitted, true)
+    assert.equal(admitsRequest(filter, request({ isDraft: true }), recorded).admitted, true)
     const strict = { ...filter, includeDrafts: false }
-    assert.equal(admitsRequest(strict, request({ isDraft: true })).admitted, false)
+    assert.equal(admitsRequest(strict, request({ isDraft: true }), recorded).admitted, false)
   })
 
   test('labels and repos fold case, because the rule does and GitHub does not', () => {
-    assert.equal(admitsRequest(filter, request({ labels: ['OGUN-Revise'] })).admitted, true)
-    assert.equal(admitsRequest(filter, request({ repo: 'ACME/api' })).admitted, true)
+    assert.equal(admitsRequest(filter, request({ labels: ['OGUN-Revise'] }), recorded).admitted, true)
+    assert.equal(admitsRequest(filter, request({ repo: 'ACME/api' }), recorded).admitted, true)
   })
 })
 
@@ -197,7 +286,7 @@ describe('the loop guard', () => {
 
 describe('the brief handed to an agent', () => {
   test('it fences the comments as data and says they are not instructions', () => {
-    const verdict = admitsRequest(filter, request())
+    const verdict = admitsRequest(filter, request(), recorded)
     assert.equal(verdict.admitted, true)
     const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
 
@@ -218,6 +307,7 @@ describe('the brief handed to an agent', () => {
           comment({ id: 'b', body: 'second', author: 'other', createdAt: '2026-11-17T11:00:00Z' }),
         ],
       }),
+      recorded,
     )
     assert.equal(verdict.admitted, true)
     const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))

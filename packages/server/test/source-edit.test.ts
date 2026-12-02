@@ -266,7 +266,6 @@ sources:
     conditions: {
       repos: ['acme/api', 'acme/web'],
       label: 'ogun-revise',
-      branchPrefix: 'ogun/',
       includeDrafts: true,
     },
   }

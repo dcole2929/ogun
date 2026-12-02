@@ -44,7 +44,8 @@ type Condition = {
   /**
    * What makes the answer true, where that is a mechanism rather than part of the answer.
    *
-   * It exists for exactly one condition — see `branchPrefix` below — and it is a separate
+   * It exists for a condition whose mechanism is worth a footnote — see `opened by`
+   * below — and it is a separate
    * field rather than text appended to `answer` so that the grid can mute it and the line
    * can parenthesise it without either of them rewriting the other's sentence.
    */
@@ -66,21 +67,20 @@ function conditionsOf(conditions: SourceConditions): Condition[] {
       { term: 'label', answer: conditions.label },
       {
         /**
-         * `branchPrefix` said "branches under ogun/", which is the implementation
-         * describing itself: it names the mechanism and leaves the reader to work out what
-         * it buys. What it buys is the whole point of the condition — **only pull requests
-         * Ogun itself opened** — because Ogun's publisher only ever creates branches under
-         * that prefix. So the fact is the answer and the prefix is the footnote, which is
-         * also the order in which somebody reading a list of sources needs them.
+         * Still the condition worth naming — **only pull requests Ogun itself opened** —
+         * and no longer a field anybody configures.
+         *
+         * It used to render `branchPrefix` ("branches under ogun/"), which was the
+         * implementation describing itself and, worse, describing a guarantee it did not
+         * give: a prefix is a convention anybody with push access can satisfy. Whose a
+         * pull request is, is decided against `changes.branch` now — what Ogun recorded
+         * publishing. The fact stays in the grid because it is what makes a source fire;
+         * the note says where it comes from rather than naming a key that has left the
+         * file.
          */
         term: 'opened by',
         answer: 'Ogun itself, nothing else',
-        note: (
-          <>
-            its publisher only ever branches under{' '}
-            <span className="mono">{conditions.branchPrefix}</span>
-          </>
-        ),
+        note: 'matched against the branches Ogun recorded publishing, not against a name',
       },
       {
         term: 'drafts',
@@ -174,7 +174,7 @@ export function ConditionGrid({ conditions }: { conditions: SourceConditions }) 
 const searchableConditions = (conditions: SourceConditions | null): string => {
   if (!conditions) return ''
   if (isGithubConditions(conditions)) {
-    return [...conditions.repos, conditions.label, conditions.branchPrefix].join(' ')
+    return [...conditions.repos, conditions.label].join(' ')
   }
   return [
     ...conditions.team,
@@ -973,22 +973,12 @@ function RequestConditionFields({
         </small>
       </label>
 
-      <label>
-        <span>Branch prefix</span>
-        <input
-          type="text"
-          value={value.branchPrefix}
-          onChange={(e) => onChange({ ...value, branchPrefix: e.target.value })}
-        />
-        {/* The field is the mechanism; the sentence is what it is for. A source that
-            polled every pull request in a repository and asked an agent about each one is
-            a different and much worse feature, and this is the line that prevents it. */}
-        <small>
-          What limits this source to pull requests <strong>Ogun itself opened</strong> —
-          its publisher only ever creates branches under this prefix. Nothing else in a
-          repository is touched.
-        </small>
-      </label>
+      <p className="muted" style={{ fontSize: 12, gridColumn: '1 / -1', margin: 0 }}>
+        This source only ever sees pull requests <strong>Ogun itself opened</strong>.
+        That is not a setting: a pull request is matched against the branches Ogun
+        recorded publishing, so nothing else in a repository is touched — and a branch
+        somebody else named to look like one of Ogun's is not one.
+      </p>
 
       <label className="inline">
         <input

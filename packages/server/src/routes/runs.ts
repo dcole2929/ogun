@@ -3,6 +3,7 @@ import { streamSSE } from 'hono/streaming'
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import { schema } from '@ogun/core/db'
 import {
+  branchLookupSchema,
   eventBatchSchema,
   isTerminal,
   runPublishedSchema,
@@ -14,6 +15,7 @@ import {
 } from '@ogun/core'
 import type { Env } from '../context.ts'
 import { RUNNER_STALE_MS } from '../foreman/admission.ts'
+import { recordedBranches } from '../foreman/branches.ts'
 import { finalizeRun } from '../foreman/finalize.ts'
 import { fleet } from '../foreman/reach.ts'
 import { publishedByJob, rerunRun, rerunVerdict } from '../foreman/rerun.ts'
@@ -157,7 +159,17 @@ runsRoutes.post('/:id/published', async (c) => {
 
   const [updated] = await db
     .update(changes)
-    .set({ branch: body.branch, prUrl: body.prUrl })
+    .set({
+      branch: body.branch,
+      prUrl: body.prUrl,
+      /**
+       * Written only when the runner sent one, so a build that does not know the field
+       * leaves null rather than having a value invented for it. `changes.head_sha` says
+       * what null costs: a re-run of this job will refuse to force-push rather than
+       * overwrite a branch it cannot prove is untouched.
+       */
+      ...(body.headSha ? { headSha: body.headSha } : {}),
+    })
     .where(and(eq(changes.runId, body.runId), isNull(changes.branch)))
     .returning()
 
@@ -168,6 +180,96 @@ runsRoutes.post('/:id/published', async (c) => {
       : c.json({ error: `run ${body.runId} recorded no change to publish` }, 404)
   }
   return c.json({ ok: true, change: updated })
+})
+
+/**
+ * The publisher's read: of these branches, which did this project record publishing?
+ *
+ * The control-plane half of the open pull request cap. The runner lists what is open on
+ * the remote — live, because merging one has to make room immediately (ADR-0004) — and
+ * cannot tell whose branches they are, because `changes.branch` is here. It sends the
+ * head branches; this does the join. See `branchLookupSchema` for why the question is
+ * split this way rather than either half moved, and `recordedBranches` for the join.
+ *
+ * Placed beside `/published` because it is the publisher's other call to this file, and
+ * the two are read together: one asks who owns a branch, the other says Ogun now does.
+ *
+ * The project comes from the run, not from the body. A runner holds run ids for work it
+ * was given, so deriving the scope means it cannot ask about a project it has no job for;
+ * a `projectId` parameter would be the runner naming the scope of its own question.
+ *
+ * A run this control plane does not know is a 404 and not an empty answer. "No branches
+ * of yours are open" and "I have never heard of that run" lead to opposite places — the
+ * first says publish, the second says something is badly wrong — and the caller fails
+ * *open* on an error, so collapsing them would turn a mistyped run id into a disabled cap.
+ */
+runsRoutes.post('/:id/branches', async (c) => {
+  const { db } = c.var.ctx
+  const body = branchLookupSchema.parse({ ...(await c.req.json()), runId: c.req.param('id') })
+
+  const [row] = await db
+    .select({ projectId: jobs.projectId })
+    .from(runs)
+    .innerJoin(jobs, eq(jobs.id, runs.jobId))
+    .where(eq(runs.id, body.runId))
+  if (!row) return c.json({ error: 'no such run' }, 404)
+
+  const recorded = await recordedBranches(db, {
+    projectId: row.projectId,
+    branches: body.branches,
+  })
+  return c.json({ recorded: [...recorded] })
+})
+
+/**
+ * The publisher's other read: has the job this run belongs to already published this
+ * branch, and what did it leave on it?
+ *
+ * Branch names are named after the work and are not unique, so a re-run of a job wants a
+ * branch that already exists. Pushing to it is a force-push, and the only thing that
+ * licenses one is this row — see `priorPublishResponseSchema` for why the scope is the
+ * job and not the project, and `collisionVerdict` in the runner for the verdicts.
+ *
+ * The join is `changes` → `runs` → `jobs`, taking the most recent publish by any run of
+ * the same job. Most recent because a job re-run three times has three rows for the same
+ * branch, and the one that describes the ref as it now stands is the last to have pushed.
+ *
+ * `GET`, unlike `/branches` beside it: one branch name, and branch names are a single
+ * `[a-z0-9._-]` component now, so there is nothing to escape twice.
+ *
+ * Registered above `GET /:id`, which would otherwise take `prior-publish` for a run id
+ * and hand postgres a string that is not a uuid.
+ */
+runsRoutes.get('/:id/prior-publish', async (c) => {
+  const { db } = c.var.ctx
+  const branch = c.req.query('branch')
+  if (!branch) return c.json({ error: 'branch is required' }, 400)
+
+  const [run] = await db
+    .select({ jobId: runs.jobId })
+    .from(runs)
+    .where(eq(runs.id, c.req.param('id')))
+  if (!run) return c.json({ error: 'no such run' }, 404)
+
+  const [prior] = await db
+    .select({ branch: changes.branch, headSha: changes.headSha, prUrl: changes.prUrl })
+    .from(changes)
+    .innerJoin(runs, eq(runs.id, changes.runId))
+    .where(and(eq(runs.jobId, run.jobId), eq(changes.branch, branch)))
+    .orderBy(desc(runs.startedAt))
+    .limit(1)
+
+  /**
+   * An empty result is `{}` and not a 404. "This job has published nothing here" is an
+   * answer — it is the answer that makes the publisher refuse to overwrite the branch —
+   * whereas a 404 is what the caller reads as "I could not find out", and those two lead
+   * to different sentences on the run timeline.
+   */
+  return c.json(
+    prior?.branch
+      ? { publish: { branch: prior.branch, headSha: prior.headSha, prUrl: prior.prUrl } }
+      : {},
+  )
 })
 
 /**

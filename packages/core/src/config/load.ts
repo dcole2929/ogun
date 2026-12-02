@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { projectConfigSchema, type ProjectConfig } from './project.ts'
-import { usesLegacyShape } from './source.ts'
+import { retiredSourceKeys, usesLegacyShape } from './source.ts'
 import { skillAgentConfigSchema, type SkillAgentConfig } from './skill.ts'
 
 export const expandHome = (p: string): string =>
@@ -39,6 +39,15 @@ export type LoadedProject = {
    * moment somebody is looking at this file.
    */
   legacySources: string[]
+  /**
+   * Keys a source still writes that this build no longer reads, as `<source>: <sentence>`.
+   *
+   * Computed off the raw yaml for the same reason `legacySources` is, and it is the same
+   * kindness with the same cost: `sourceSchema` strips a retired key so the source keeps
+   * polling, which means nothing would ever tell anybody the line is dead. See
+   * `retiredSourceKeys`.
+   */
+  retiredSourceKeys: string[]
 }
 
 /** Reads .ogun/config.yaml fresh. Config is never cached: an edit takes effect on the
@@ -51,7 +60,17 @@ export async function loadProjectConfig(root: string): Promise<LoadedProject> {
   const legacySources = Object.entries(raw?.sources ?? {})
     .filter(([, source]) => usesLegacyShape(source))
     .map(([name]) => name)
-  return { root, configPath, config, configHash: hashContent(text), legacySources }
+  const retired = Object.entries(raw?.sources ?? {}).flatMap(([name, source]) =>
+    retiredSourceKeys(source).map((message) => `${name}: ${message}`),
+  )
+  return {
+    root,
+    configPath,
+    config,
+    configHash: hashContent(text),
+    legacySources,
+    retiredSourceKeys: retired,
+  }
 }
 
 /**

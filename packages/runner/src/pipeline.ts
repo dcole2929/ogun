@@ -1546,6 +1546,9 @@ async function publishIfReady(input: {
       runId: input.job.runId,
       workerName: input.job.workerName,
       defaultBranch: input.job.projectDefaultBranch,
+      // Names the branch, in front of the subject. Absent on a scheduled or manually
+      // triggered run, which answers to no ticket.
+      ...(input.job.ticket ? { ticket: input.job.ticket } : {}),
       baseSha: input.baseSha,
       patchRef: input.patchRef,
       outcome: input.outcome,
@@ -1559,6 +1562,25 @@ async function publishIfReady(input: {
       // The only place a credential enters this pipeline. `publishPatch` takes it as a
       // parameter so every gate above it can be tested without one (ADR-0009).
       remote: githubCli(),
+      /**
+       * The other half of the open pull request cap, and the reason it is wired here
+       * rather than inside the publisher: the join is between a live read of GitHub,
+       * which needs the credential above, and `changes.branch`, which is in a database
+       * this process never opens (§3). This is the only place that holds both — the
+       * credential seam and the control-plane client — so this is where they meet.
+       *
+       * Scoped by `runId` rather than by project slug, because the control plane derives
+       * the project from the run and a runner should not be able to ask about a project
+       * it was given no work for.
+       */
+      recordedBranches: (branches) => input.cp.recordedBranches(input.job.runId, branches),
+      /**
+       * And the job-scoped half, for the branch this publish is about to mint. Branch
+       * names are named after the work now and are not unique, so a re-run of this job
+       * wants a ref that already exists — this is what says whether that ref is Ogun's
+       * own previous attempt or somebody else's work.
+       */
+      priorPublish: (branch) => input.cp.priorPublish(input.job.runId, branch),
     })
 
     if (!published.pr) {
@@ -1586,7 +1608,12 @@ async function publishIfReady(input: {
      * still says null is wrong but recoverable from GitHub, where the branch name carries
      * the run id.
      */
-    await input.cp.published(input.job.runId, published.pr.branch, published.pr.url)
+    await input.cp.published(
+      input.job.runId,
+      published.pr.branch,
+      published.pr.url,
+      published.pr.headSha,
+    )
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     note(`publishing failed: ${detail}. The patch is kept at ${input.patchRef}.`)

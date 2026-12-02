@@ -294,8 +294,8 @@ test('requirements are deduplicated, trimmed and stably ordered', () => {
 /**
  * `inertPolicies` — settings this build accepts, stores, and does not act on.
  *
- * `directPush: true` is the only one today. The publisher builds every branch as
- * `ogun/<worker>/<run>` and opens a draft pull request; there is no code path anywhere
+ * `directPush: true` is the only one today. The publisher names every branch after the
+ * work it contains and opens a draft pull request; there is no code path anywhere
  * that pushes to a default branch, so a project setting this gets exactly the behaviour
  * of a project that never heard of it. That is the same silent shape as `requires:` being
  * ignored, and the same fix: say so at the moment somebody wrote the line.

@@ -505,3 +505,208 @@ describe('a modifier is not dispatched into a project that cannot verify it', ()
     assert.equal(cov?.outcome, 'pending')
   })
 })
+
+/**
+ * The two reads the publisher makes, and the join behind both: `changes.branch` is how
+ * Ogun recognises its own work (§4.4, ADR-0004).
+ *
+ * The runner holds the credential and can list what is open on a remote; it cannot open a
+ * database. The control plane holds the record and cannot reach GitHub. So the question
+ * "is this branch ours?" is split, and these cover the half that lives here — including
+ * the thing the branch name used to decide, and got wrong.
+ */
+describe('which branches a project recorded publishing', () => {
+  let h: Awaited<ReturnType<typeof startHarness>>
+  let db: Awaited<ReturnType<typeof startHarness>>['db']
+  const slug = `recorded-${Date.now()}`
+  let projectId = ''
+  let cycleId = ''
+  /** A second project, so "scoped to this project" is asserted and not assumed. */
+  let otherProjectId = ''
+  let otherCycleId = ''
+
+  const project = async (name: string) => {
+    const [p] = await db.insert(schema.projects).values({ slug: name }).returning()
+    await db.insert(schema.workers).values({
+      projectId: p!.id,
+      name: 'fixer',
+      skillRef: 'fix-the-thing',
+      runtime: 'claude',
+      versionHash: 'v1',
+      config: { permissions: 'modifier' },
+    })
+    const [c] = await db
+      .insert(schema.cycles)
+      .values({ projectId: p!.id, name: 'fixer', definition: singleWorkerCycle('fixer') })
+      .returning()
+    return { projectId: p!.id, cycleId: c!.id }
+  }
+
+  before(async () => {
+    h = await startHarness()
+    db = h.db
+    const mine = await project(slug)
+    projectId = mine.projectId
+    cycleId = mine.cycleId
+    const theirs = await project(`${slug}-other`)
+    otherProjectId = theirs.projectId
+    otherCycleId = theirs.cycleId
+  })
+
+  after(async () => {
+    await db.delete(schema.projects).where(eq(schema.projects.id, projectId))
+    await db.delete(schema.projects).where(eq(schema.projects.id, otherProjectId))
+    await h.stop()
+  })
+
+  /**
+   * One run that published a branch, through the real route — so what is read back is
+   * what the publisher actually writes rather than a row a test invented.
+   *
+   * Returns the run and its job, because the two scopes differ: the cap asks about the
+   * project and the collision rule asks about the job, and a test that could not tell
+   * them apart would pass against a route that confused them.
+   */
+  const publishedRun = async (
+    where: { cycleId: string },
+    branch: string,
+    headSha?: string,
+  ): Promise<{ runId: string; jobId: string }> => {
+    const { cycleRunId } = await startCycleRun(db, { cycleId: where.cycleId, trigger: 'test' })
+    const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.cycleRunId, cycleRunId))
+    const [run] = await db
+      .insert(schema.runs)
+      .values({ jobId: job!.id, runnerName: 'test' })
+      .returning()
+    await finalizeRun(db, {
+      runId: run!.id,
+      outcome: 'dispatched',
+      gates: [{ name: 'tests', method: 'tool', passed: true }],
+      change: {
+        baseSha: 'c'.repeat(40),
+        filesChanged: 1,
+        patchRef: '/scratch/p/changes.patch',
+        testsRun: true,
+        testsPassed: true,
+      },
+      coverage: { outcome: 'changed' },
+      artifacts: [],
+    })
+    const res = await h.fetch(`/api/runs/${run!.id}/published`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        branch,
+        prUrl: `https://github.com/o/r/pull/${branch}`,
+        ...(headSha ? { headSha } : {}),
+      }),
+    })
+    assert.equal(res.status, 200, await res.text())
+    return { runId: run!.id, jobId: job!.id }
+  }
+
+  const ask = async (runId: string, branches: string[]): Promise<string[]> => {
+    const res = await h.fetch(`/api/runs/${runId}/branches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branches }),
+    })
+    // `res.text()` as the assertion message would consume the body eagerly, and the
+    // success path needs it — so the body is read once and the status checked against it.
+    const body = await res.text()
+    assert.equal(res.status, 200, body)
+    return (JSON.parse(body) as { recorded: string[] }).recorded
+  }
+
+  test('a branch Ogun published is recognised; one merely named like it is not', async () => {
+    const { runId } = await publishedRun({ cycleId }, 'share-a-document-by-email', 'a'.repeat(40))
+
+    /**
+     * The security case, and the one a branch name could not answer. `ogun/looks-real` is
+     * a branch a person creates with one command, and the old rule — "does the name start
+     * with `ogun/`" — said yes to it. The record says no, and that is the whole change.
+     */
+    const answer = await ask(runId, ['share-a-document-by-email', 'ogun/looks-real', 'main'])
+    assert.deepEqual(answer, ['share-a-document-by-email'])
+  })
+
+  test('the record is scoped to the project, not to the control plane', async () => {
+    const mine = await publishedRun({ cycleId }, 'pin-the-sidebar', 'b'.repeat(40))
+    await publishedRun({ cycleId: otherCycleId }, 'somebody-elses-work', 'c'.repeat(40))
+
+    /**
+     * A branch another project on this machine published is not this project's. It is a
+     * smaller hole than a branch name but it is still one: two projects can share a
+     * repository, and `maxOpenPullRequests` is a per-project number.
+     */
+    const answer = await ask(mine.runId, ['pin-the-sidebar', 'somebody-elses-work'])
+    assert.deepEqual(answer, ['pin-the-sidebar'])
+  })
+
+  test('nothing asked about is nothing answered, and a run nobody knows is a 404', async () => {
+    const { runId } = await publishedRun({ cycleId }, 'rename-the-helper', 'd'.repeat(40))
+    assert.deepEqual(await ask(runId, []), [])
+
+    /**
+     * A 404 rather than an empty list, because the publisher fails *open* on a lookup it
+     * could not make: "no branches of yours are open" says publish, and "I have never
+     * heard of that run" has to say something is wrong. Collapsing them would turn a
+     * mistyped run id into a silently disabled cap.
+     */
+    const res = await h.fetch('/api/runs/00000000-0000-4000-8000-000000000000/branches', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branches: ['x'] }),
+    })
+    assert.equal(res.status, 404)
+  })
+
+  /**
+   * The job-scoped read, which is what makes a *re-run* safe. Branch names are named after
+   * the work and are not unique, so a second run of the same job wants a branch that
+   * already exists — and only this row licenses force-pushing over it.
+   */
+  test('a job can be asked what it published, and the head it left on the branch', async () => {
+    const first = await publishedRun({ cycleId }, 'correct-the-answer', 'e'.repeat(40))
+
+    const prior = (await h
+      .fetch(`/api/runs/${first.runId}/prior-publish?branch=correct-the-answer`)
+      .then((r) => r.json())) as { publish?: { headSha: string | null; prUrl: string | null } }
+    assert.equal(prior.publish?.headSha, 'e'.repeat(40))
+    assert.equal(prior.publish?.prUrl, 'https://github.com/o/r/pull/correct-the-answer')
+
+    /**
+     * And a branch this job did not publish is `{}` rather than a 404 — "this job has
+     * published nothing here" is an answer, and it is the answer that makes the publisher
+     * refuse to overwrite somebody else's branch.
+     */
+    const none = (await h
+      .fetch(`/api/runs/${first.runId}/prior-publish?branch=ogun%2Flooks-real`)
+      .then((r) => r.json())) as { publish?: unknown }
+    assert.equal(none.publish, undefined)
+
+    /**
+     * A different job that published a different branch does not answer for this one. Two
+     * workers can pick the same name from the same commit subject, and a project-scoped
+     * answer here would license one overwriting the other.
+     */
+    const other = await publishedRun({ cycleId }, 'correct-the-answer-again', 'f'.repeat(40))
+    const crossed = (await h
+      .fetch(`/api/runs/${other.runId}/prior-publish?branch=correct-the-answer`)
+      .then((r) => r.json())) as { publish?: unknown }
+    assert.equal(crossed.publish, undefined)
+  })
+
+  /**
+   * A row written by a runner that does not send the head. Recorded, with nothing to
+   * compare against — which the publisher treats as unprovable and refuses to force-push,
+   * rather than reading null as "unchanged".
+   */
+  test('a publish that recorded no head says so, rather than inventing one', async () => {
+    const { runId } = await publishedRun({ cycleId }, 'legacy-publish')
+    const prior = (await h
+      .fetch(`/api/runs/${runId}/prior-publish?branch=legacy-publish`)
+      .then((r) => r.json())) as { publish?: { headSha: string | null } }
+    assert.equal(prior.publish?.headSha, null)
+  })
+})
