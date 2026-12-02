@@ -120,6 +120,31 @@ export const COVERAGE_OUTCOMES = [
   'cancelled',
   /** Ended without reporting, and the ledger had to infer that from job state. */
   'abandoned',
+  /**
+   * Not enqueued, on purpose: this project's queue already holds batches of work waiting
+   * on the same capability no machine here advertises, so Ogun stopped adding to the pile
+   * (§4.3, `queueBrake`).
+   *
+   * The jobs already queued are **not** touched — they wait, and they run the moment a
+   * machine advertises what they need. What this row records is the *next* night's copy of
+   * them, which was never created. That is the half with no other evidence: the queued jobs
+   * are at least visible on the Runs page, while a cycle that quietly declined to enqueue
+   * leaves nothing at all behind it (principle 6).
+   *
+   * Not `refused`, although admission is where it happens. `refused` means a verdict about
+   * *this worker* — its breaker is open, it is disabled, its credential is gone — and sends
+   * a reader to the Workers page to clear a latch that in this case is not set. Nothing is
+   * wrong with this worker; the fleet is missing a capability, and the remedy is on a
+   * machine. Two different sentences, and the Coverage page's remedy is keyed on this value.
+   *
+   * Not `blocked` either: nothing in the cycle blocked it. The dependents it strands get
+   * `blocked`, and that difference is the point — this row names the fleet, theirs name
+   * this node.
+   *
+   * `reason` carries the labels nothing advertised, how many batches are already waiting on
+   * them, and what to type (see `unmetRemedy`).
+   */
+  'withheld',
 
   /** Not part of this batch. */
   'not-selected',

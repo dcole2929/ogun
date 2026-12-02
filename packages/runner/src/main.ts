@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util'
-import { imageState, loadLocalConfig, LocalConfigError } from '@ogun/core'
+import { heldProjectImages, imageState, loadLocalConfig, LocalConfigError } from '@ogun/core'
 import { credentialOutlook, defaultSocketPath, startGateway } from '@ogun/gateway'
+import { labelReporter, unbuiltProjectImages } from './advertise.ts'
 import { ControlPlane } from './client.ts'
 import { executeJob } from './pipeline.ts'
 
@@ -75,6 +76,39 @@ if (image.state !== 'current') {
           '  or another checkout on this machine built it  —  `ogun image build`',
   )
 }
+
+/**
+ * And the per-project images, which are a different fact with a different fix.
+ *
+ * A modifier job for a project whose image is not here is no longer claimed at all — its
+ * `requires` names `project-image:<slug>` and this machine does not advertise it, so the
+ * job waits for a box that can run it (see `projectImageLabel`). That is the right
+ * behaviour and it is also silent from this side, so the machine says which projects it is
+ * declining to work on before anybody wonders why a nightly produced nothing.
+ *
+ * Reviewers are unaffected: they run in `ogun/base` and need none of this.
+ */
+const heldImages = await heldProjectImages()
+const unbuilt = unbuiltProjectImages({
+  localProjects: Object.keys(local.projects),
+  held: heldImages,
+})
+if (unbuilt.length > 0) {
+  console.log(
+    `  no project image here for: ${unbuilt.join(', ')} — their modifier jobs stay queued\n` +
+      '  for a machine that has one  —  `ogun image build <dir>` in each checkout',
+  )
+}
+
+/**
+ * The labels sent with every claim: the stored set, plus the project images above as they
+ * are at the time of each poll. See `labelReporter` for why the image half cannot be the
+ * stored kind.
+ */
+const labels = labelReporter({
+  configured: runner.labels,
+  localProjects: Object.keys(local.projects),
+})
 
 /**
  * The egress gateway, in this process rather than beside it.
@@ -195,7 +229,9 @@ const tick = async (): Promise<void> => {
    */
   const jobs = await cp.claim(
     runner.name,
-    runner.labels,
+    // Read per claim rather than taken from the config, because which project images this
+    // box holds changes whenever somebody runs `ogun image build` — see `labelReporter`.
+    await labels(),
     capacity,
     credentialOutlook(gateway.credentials()),
   )

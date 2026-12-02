@@ -81,4 +81,37 @@ if [ -n "${OGUN_EGRESS_SOCKET:-}" ]; then
   done
 fi
 
+# The project's own stack, exactly as the project's `.ogun/config.yaml` declared it
+# (`services:` — see packages/core/src/config/services.ts).
+#
+# Here rather than in a hand-written project entrypoint, which is where this used to live.
+# That file had to check `${OGUN_PROJECT_SERVICES:-1}` to find out whether Ogun wanted the
+# stack at all, and a convention a project can forget is one Ogun cannot rely on. This way
+# round the variable *is* the command: it is set for the jobs that need the stack and unset
+# for every other, so a container that was not given one starts nothing and there is no
+# check for a repository to get wrong.
+#
+# After the egress forwarder, so a start command can reach whatever the job's allowlist
+# permits — a migration that pulls an extension, say. Before `exec "$@"`, because "before
+# the agent" is the only moment that is true for both containers a job runs: the agent's
+# and the verification pass's, which are separate `docker run`s of this same image.
+#
+# Its stdout goes to stderr (`>&2`), which is the one redirection here that is load-bearing.
+# The agent's stdout is a JSONL stream the runner parses, and the suite's stdout is what the
+# tests lens quotes back as the reason a patch was refused; a stack's startup chatter belongs
+# in neither. The runner keeps the last 64KB of stderr and prints it with the failure, so
+# nothing is lost — it just stops pretending to be a result.
+if [ -n "${OGUN_SERVICES_START:-}" ]; then
+  echo "ogun-entrypoint: starting this project's services: $OGUN_SERVICES_START" >&2
+  if ! sh -c "$OGUN_SERVICES_START" >&2; then
+    echo "ogun-entrypoint: the project's \`services.start\` command failed: $OGUN_SERVICES_START" >&2
+    # 97, not 1. The runner translates this one code into a sentence naming the command, so
+    # that a stack that did not come up reads as a stack that did not come up rather than
+    # as an agent that crashed or a suite that is red. The number is
+    # SERVICES_START_EXIT_CODE in packages/core/src/config/services.ts, which says why it
+    # is 97 and that this line is its second copy.
+    exit 97
+  fi
+fi
+
 exec "$@"

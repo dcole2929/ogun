@@ -37,6 +37,110 @@ export const STAMP_LABEL = 'dev.ogun.sandbox-stamp'
 export const projectImage = (slug: string): string => `ogun/project-${slug}:latest`
 
 /**
+ * The capability label a machine advertises for a project image it actually holds, and
+ * the label a job that has to run in that image requires (§4.5).
+ *
+ * This exists because an unbuilt image used to be discovered from inside the run. The job
+ * was claimed, a `runs` row was written, an attempt was spent, and the run was recorded as
+ * failed with "image ogun/project-x:latest is not present" — a sentence about the machine,
+ * filed as a verdict on the patch. Nothing about the patch had happened yet. And it
+ * repeated: every modifier job for that project did the same thing, once per poll, until
+ * the failure breaker opened on a worker that had never run.
+ *
+ * So it travels as a label, through the mechanism that already exists for "do not offer
+ * this job to a machine that cannot run it" — the same path as `docker` and `gpu`. The job
+ * stays `queued` instead, which is a state `reach.ts` can explain: `unmatched`, naming the
+ * label, on the Runs page, in `ogun project sync`, and in the response to a manual
+ * trigger. The alternative was building the image at claim time, which §4.6 and ADR-0016
+ * refuse for a reason that has not changed — a nightly that builds first is a nightly that
+ * fails on a bad network, at 2am, having turned one infrastructure problem into another.
+ *
+ * Prefixed rather than bare so it cannot collide with a capability somebody declares by
+ * hand in `requires:`. A project called `gpu` would otherwise advertise `gpu`.
+ */
+export const PROJECT_IMAGE_LABEL_PREFIX = 'project-image:'
+
+export const projectImageLabel = (slug: string): string =>
+  `${PROJECT_IMAGE_LABEL_PREFIX}${slug}`
+
+/**
+ * Whether a label is one of those, for a reader that has only the label.
+ *
+ * Written down once, like the tag above and for the same reason: the reader this exists
+ * for is a diagnostic that tells somebody what to do about an unmet requirement, and a
+ * diagnostic that recognises the label by a second copy of the prefix is one that
+ * silently stops recognising it the day the prefix changes.
+ */
+export const isProjectImageLabel = (label: string): boolean =>
+  label.startsWith(PROJECT_IMAGE_LABEL_PREFIX)
+
+/**
+ * Whether a job for this worker cannot start until the machine holds the project's image.
+ *
+ * Deliberately **not** the runner's `runsInProjectImage`, which answers the neighbouring
+ * question of which image tag a job names (and therefore whether the project's services
+ * come up for it). The two differ on one worker shape: a `sandbox: worktree` modifier runs
+ * on the host and never asks docker for anything, so requiring an image it will not use
+ * would leave its jobs queued against a machine perfectly able to run them.
+ *
+ * `bootstrap:` is excluded for the reason it gets the base image at all: the project has
+ * no image yet, which is the entire reason that worker was dispatched (ADR-0016). Requiring
+ * one here would make the worker that fixes a missing image unrunnable exactly when it is
+ * needed.
+ */
+export const needsProjectImage = (worker: {
+  permissions: string
+  sandbox: string
+  bootstrap?: string | undefined
+}): boolean =>
+  worker.permissions === 'modifier' && worker.sandbox === 'container' && !worker.bootstrap
+
+/**
+ * Which project images this machine holds right now, by slug.
+ *
+ * Asked of docker on every poll rather than recorded when `ogun image build` ran, because
+ * a record is a claim about the past: an image pruned by `docker system prune`, or built on
+ * a box that was then reimaged, would keep being advertised and every modifier job for that
+ * project would be claimed and fail — which is the bug this label exists to remove, moved
+ * one layer out. The memo in the runner's reporter is what keeps the cost of asking down.
+ *
+ * `code !== 0` is "docker did not answer", and the honest reading of that is no project
+ * images rather than all of them: a machine with no docker daemon cannot run a container
+ * job anyway, and it already fails the `docker` label.
+ */
+export async function heldProjectImages(): Promise<string[]> {
+  const { stdout, code } = await dockerOutput([
+    'image',
+    'ls',
+    // Narrowed in the daemon so this does not list every image on a machine that builds
+    // other things; the tag is still checked below, because the filter's glob also
+    // matches the `:candidate-*` tags the project-image lens leaves behind.
+    '--filter',
+    'reference=ogun/project-*',
+    '--format',
+    '{{.Repository}}:{{.Tag}}',
+  ])
+  if (code !== 0) return []
+  return projectImageSlugs(stdout)
+}
+
+/**
+ * The parsing half, separated so a test can hold the format to `projectImage` without a
+ * docker daemon.
+ *
+ * Only `:latest` counts. `candidateImage` tags an image built out of a patch nobody has
+ * read yet, and counting one would advertise a project image on the strength of a run that
+ * may have been refused — the same substitution `candidateImage` exists to prevent.
+ */
+export function projectImageSlugs(dockerImageList: string): string[] {
+  const slugs = dockerImageList
+    .split('\n')
+    .map((line) => /^ogun\/project-(.+):latest$/.exec(line.trim())?.[1])
+    .filter((slug): slug is string => Boolean(slug))
+  return [...new Set(slugs)].sort()
+}
+
+/**
  * What the `project-image` lens tags the image it builds out of a patch (ADR-0016).
  *
  * **Not `projectImage(slug)`, and the difference is the whole point.** That tag is what

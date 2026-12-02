@@ -4,7 +4,9 @@ import { cycleConfigSchema } from './cycle.ts'
 import { sourceSchema } from './source.ts'
 import { egressSchema } from './egress.ts'
 import { envSchema, type EnvConfig } from './env.ts'
+import { servicesSchema, type ServicesConfig } from './services.ts'
 import { CONNECTED_APPS } from '../connections.ts'
+import { needsProjectImage, projectImageLabel } from '../image.ts'
 
 export const RUNTIMES = ['claude', 'codex'] as const
 export type Runtime = (typeof RUNTIMES)[number]
@@ -304,12 +306,22 @@ export type WorkerConfig = z.infer<typeof workerSchema>
  * worker (§4.5) — `jobs.requires`, and the left-hand side of the `requires <@ labels`
  * test the claim query makes.
  *
- * Two sources, unioned, and the union is the point. The derived half is what the
+ * Three sources, unioned, and the union is the point. The derived half is what the
  * worker's shape implies and no config can waive: a `codex` runtime needs the `codex`
- * binary, a `container` sandbox needs `docker`. The declared half is `requires:` — the
- * capabilities Ogun has no way to detect, which is why they can only be asserted by
- * hand at both ends (`ogun runner init --labels gpu` on the machine, `requires: [gpu]`
- * on the worker).
+ * binary, a `container` sandbox needs `docker`, and a modifier that runs in its project's
+ * image needs a machine that holds that image (`projectImageLabel`). The declared half is
+ * `requires:` — the capabilities Ogun has no way to detect, which is why they can only be
+ * asserted by hand at both ends (`ogun runner init --labels gpu` on the machine,
+ * `requires: [gpu]` on the worker).
+ *
+ * The project image is derived here rather than checked by the runner mid-run for the
+ * reason `projectImageLabel` gives: discovered inside the sandbox it costs a `runs` row,
+ * an attempt and a recorded failure for a machine that was never ready, once per poll,
+ * forever. Discovered here it costs a queued job that `reach.ts` can name.
+ *
+ * `projectSlug` is required rather than optional, because the half of this derivation a
+ * caller forgets is the half that silently stops being enforced — which is exactly how
+ * `requires:` came to be honoured by nobody for as long as it was.
  *
  * The declared half was being dropped entirely: the derivation lived in `cycles.ts` and
  * never looked at the worker's config, so `requires:` was parsed by the schema, stored
@@ -328,9 +340,17 @@ export type WorkerConfig = z.infer<typeof workerSchema>
  * reshuffles makes diffs and screenshots lie about a change that did not happen.
  */
 export function workerRequirements(
-  worker: Pick<WorkerConfig, 'runtime' | 'sandbox'> & { requires?: string[] | undefined },
+  worker: Pick<WorkerConfig, 'runtime' | 'sandbox' | 'permissions'> & {
+    requires?: string[] | undefined
+    bootstrap?: string | undefined
+  },
+  projectSlug: string,
 ): string[] {
-  const derived = [worker.runtime, ...(worker.sandbox === 'container' ? ['docker'] : [])]
+  const derived = [
+    worker.runtime,
+    ...(worker.sandbox === 'container' ? ['docker'] : []),
+    ...(needsProjectImage(worker) ? [projectImageLabel(projectSlug)] : []),
+  ]
   // Trimmed and emptied-out, because these reach a postgres array comparison against
   // labels that `listFlag` already trimmed on the way in. A `requires: ["gpu "]` that
   // matches nothing on any machine is indistinguishable from the feature being broken.
@@ -588,6 +608,13 @@ export const projectConfigSchema = z.object({
    * another worker's gate never got.
    */
   env: envSchema.prefault({}),
+  /**
+   * How the project's own stack is brought up (`services.ts`). A peer of `tests:` and
+   * `env:`, and the third member of the same family: one repository has one way to start
+   * itself, and the reason it is declared here rather than written into an entrypoint is
+   * that Ogun has to be able to *not* run it — see the header of `services.ts`.
+   */
+  services: servicesSchema.prefault({}),
   policies: policiesSchema.prefault({}),
 })
 export type ProjectConfig = z.infer<typeof projectConfigSchema>
@@ -618,6 +645,36 @@ export function readEnv(yamlText: string): EnvConfig | undefined {
   }
   const parsed = z.object({ env: envSchema.prefault({}) }).safeParse(raw)
   return parsed.success ? parsed.data.env : undefined
+}
+
+/**
+ * The `services:` block out of a `config.yaml`, from text, on the same terms as `readEnv`
+ * and for the same reason: this is read from the blob at the pinned base, and the blob may
+ * carry a `workers:` block written by a build of Ogun that is not the one reading it. What
+ * runs *around* an agent must not depend on the rest of the file parsing.
+ *
+ * The pinned blob and never the workspace, which is the part that makes it trustworthy at
+ * all. A modifier has a read-write checkout; `services.start` is a command Ogun runs inside
+ * that container before the agent gets a turn, so read off disk it would be an agent
+ * choosing what the host executes on its behalf — one line in its own `config.yaml`. The
+ * blob at the pinned base is the copy a person reviewed and merged (ADR-0009, §4.6).
+ *
+ * Follows `readEnv`'s asymmetry rather than `readTestCommand`'s, because this is a
+ * prerequisite and not a gate. `undefined` means the file did not parse *or* its `services:`
+ * block did not, and the caller refuses the run; an empty object means the file parsed and
+ * declared nothing, which is what nearly every repository says and what every repository
+ * written before this block existed says. Folding those together would stop every job on
+ * every project that has no stack.
+ */
+export function readServices(yamlText: string): ServicesConfig | undefined {
+  let raw: unknown
+  try {
+    raw = parseYaml(yamlText)
+  } catch {
+    return undefined
+  }
+  const parsed = z.object({ services: servicesSchema.prefault({}) }).safeParse(raw)
+  return parsed.success ? parsed.data.services : undefined
 }
 
 /**

@@ -67,6 +67,14 @@ triggerRoutes.post('/', async (c) => {
   const result = await startCycleRun(db, {
     cycleId: cycle.id,
     trigger: 'manual',
+    /**
+     * The enqueue brake does not apply to a person pressing run (see `byHand`). A project
+     * three batches deep in work no machine can claim stops being given more by cron and by
+     * its sources — but somebody who has just built the missing image and wants to watch a
+     * job move is the one caller whose request is not another copy of what is queued, and
+     * answering them "withheld" is how a guard gets switched off for good.
+     */
+    byHand: true,
     credentials: await fleetCredentials(db),
     ...(body.prompt ? { promptOverrides: { [body.worker]: body.prompt } } : {}),
   })

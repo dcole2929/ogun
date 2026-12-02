@@ -22,6 +22,7 @@ import {
   when,
 } from '../ui.tsx'
 import { useProjectScope } from '../scope.tsx'
+import { RerunLink } from '../Rerun.tsx'
 
 /**
  * The result column is one line in a dense table, and a decline's reason is a sentence
@@ -245,9 +246,26 @@ export function RunsPage() {
                   <span className="mono">
                     {[...new Set(pending.flatMap((p) => p.missing))].join(', ')}
                   </span>
-                  . Those jobs will wait indefinitely. See <Link to="/runners">Runners</Link> for
-                  what each machine can do — a capability Ogun cannot detect is declared with{' '}
-                  <span className="mono">ogun runner init --labels</span>.
+                  . These jobs keep waiting — they run the moment a machine advertises it —
+                  but once several batches are waiting on the same label, Ogun stops creating
+                  more and records each one it withheld on{' '}
+                  <Link to="/coverage">Coverage</Link>.
+                  {/* "Several" rather than the number: the threshold has one home, in the
+                      server's `WITHHOLD_AFTER_BATCHES`, and a copy of it in a bundle is the
+                      copy that still says three the day somebody changes it. */}
+                  {/*
+                    This said the jobs "will wait indefinitely", which was true of the jobs
+                    and never true of the schedule: the queue was the symptom, and what was
+                    actually unbounded was cron adding to it. Both halves are stated here
+                    because the queue is where somebody is looking while they can still fix
+                    it, and "nothing will ever run this" and "and nothing more will be
+                    created" are two different things to know.
+                  */}{' '}
+                  See <Link to="/runners">Runners</Link> for what each machine can do — a
+                  capability Ogun cannot detect is declared with{' '}
+                  <span className="mono">ogun runner init --labels</span>, and a project image
+                  nobody has built is built with <span className="mono">ogun image build .</span>{' '}
+                  in its checkout on the runner.
                 </>
               )}
             </p>
@@ -433,8 +451,32 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
   if (r.run.outcome === 'approved') {
     return <>{findings > 0 ? `${findings} finding${findings === 1 ? '' : 's'}` : 'nothing found'}</>
   }
-  if (r.run.outcome === 'changes-requested') return <>rejected by the gate</>
-  if (r.run.outcome === 'error') return <>failed</>
+  /**
+   * The two outcomes that produced nothing and left nothing behind, each offering the one
+   * thing to do about it.
+   *
+   * Right here rather than in a column of its own, and only on these rows: the control is
+   * read as part of the sentence `failed · run again`, and a tenth column holding a button
+   * on one row in six is furniture on the other five. `RerunLink` renders nothing when the
+   * server did not offer it, so a row whose job has already been re-run — or whose work
+   * was published — says only what it said before.
+   */
+  if (r.run.outcome === 'changes-requested') {
+    return (
+      <>
+        rejected by the gate
+        <RerunLink run={r} />
+      </>
+    )
+  }
+  if (r.run.outcome === 'error') {
+    return (
+      <>
+        failed
+        <RerunLink run={r} />
+      </>
+    )
+  }
   // The reason, not the word `declined` again — the pill beside it already says that, and
   // the sentence is the whole result of the run (§4.13). Truncated here; the run page
   // carries it whole.

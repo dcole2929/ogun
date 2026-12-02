@@ -67,6 +67,11 @@ export type ReindexResult = {
    * Counted against every runner ever registered, online or not: an offline machine that
    * advertises `gpu` is proof such a machine exists and will come back. Whether one is
    * *up* is a different question, answered per job by the queue view in `routes/runs.ts`.
+   *
+   * The commonest entry here is now `project-image:<slug>` — a modifier whose project
+   * image nobody has built. That used to be reported by a failed run at 3am rather than
+   * by this list at the moment somebody added the worker, which is the whole reason the
+   * requirement is derived (`projectImageLabel`).
    */
   unmetRequirements: Array<{ worker: string; missing: string[] }>
   /**
@@ -332,7 +337,7 @@ export async function reindexProject(
     removed: removed.map((r) => r.name),
     overriddenSchedules,
     sources: await syncSources(db, project.id, file.sources ?? {}),
-    ...(await requirementGaps(db, file.workers)),
+    ...(await requirementGaps(db, slug, file.workers)),
   }
 }
 
@@ -399,6 +404,7 @@ async function syncSources(
  */
 async function requirementGaps(
   db: Db,
+  slug: string,
   fileWorkers: Record<string, WorkerConfig>,
 ): Promise<Pick<ReindexResult, 'unmetRequirements' | 'registeredRunners'>> {
   /**
@@ -415,7 +421,7 @@ async function requirementGaps(
     // A disabled worker produces no jobs, so it cannot be the one sitting in the queue —
     // and warning about it would be a warning with no failure behind it.
     if (!config.enabled) return []
-    const { missing } = machines.verdict(workerRequirements(config))
+    const { missing } = machines.verdict(workerRequirements(config, slug))
     return missing.length > 0 ? [{ worker, missing }] : []
   })
   return { unmetRequirements, registeredRunners: machines.live }

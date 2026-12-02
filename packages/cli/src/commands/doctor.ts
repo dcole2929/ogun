@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import {
   applicationIdentifier,
   describeGrant,
+  heldProjectImages,
   imageState,
   listApplications,
   listGrants,
@@ -443,11 +444,33 @@ export async function doctor(serverUrl: string): Promise<void> {
       console.log(dim('  none — projects are cloned from their remote instead'))
       console.log(dim('  `ogun project add .` inside a repo to use a local copy'))
     }
+    /**
+     * Per checkout: the repository, and whether this machine holds that project's image.
+     *
+     * The image is the half that used to cost a run. A modifier for a project with no
+     * image here is not offered to this machine at all now (`projectImageLabel`), so the
+     * only way to see it from this side is to ask — which is what this line is. Named
+     * beside the checkout rather than as a `checks` entry because there is one answer per
+     * project and the fleet may legitimately split them: a box that holds one project's
+     * image and not another's is a correct machine, not a broken one, which is also why
+     * it is not fatal.
+     */
+    const held = new Set(dockerOk ? await heldProjectImages() : [])
     for (const [slug, path] of entries) {
       const present = existsSync(join(path, '.git'))
       console.log(
-        `  ${present ? green('ok  ') : red('FAIL')}  ${cyan(slug.padEnd(20))} ${dim(path)}`,
+        `  ${present ? green('ok  ') : red('FAIL')}  ${cyan(slug.padEnd(20))} ${dim(path)}` +
+          (held.has(slug) ? dim('  image built') : ''),
       )
+      // A line of its own only when there is something to do about it, so a machine with
+      // every image built reads as one line per project rather than two.
+      if (!held.has(slug)) {
+        console.log(
+          dockerOk
+            ? yellow('        no image — its modifier jobs stay queued  —  `ogun image build .`')
+            : dim('        image unknown — docker did not answer'),
+        )
+      }
     }
     const labels = new Set(config.runner?.labels ?? [])
     const derived = derivedLabels(checks)

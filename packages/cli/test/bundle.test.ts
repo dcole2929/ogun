@@ -10,7 +10,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
  * the weak point of this test — but importing that function would run a docker build.
  * If the two drift, this passes while the image breaks, so change both together.
  */
-const EXTERNAL = ['drizzle-orm', 'postgres', '@ogun/core/db']
+const EXTERNAL = ['drizzle-orm', 'postgres', '@ogun/core/db', '@ogun/core/migrations']
 
 /**
  * The CLI that ships inside the sandbox image must load with no `node_modules`.

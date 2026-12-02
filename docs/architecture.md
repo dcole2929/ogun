@@ -250,6 +250,72 @@ still `queued`, nothing recorded, taken on a later poll — per project, never a
 global counter, since a busy repository throttling a quiet one is a rule neither
 `config.yaml` mentions.
 
+**The enqueue brake: a queue nothing can drain stops being filled.** [built] A job whose
+`requires` no runner advertises is never offered to anything — `requires <@ labels` does not
+match — so it stays `queued`, and that is deliberate: a runner is restarting, an image is
+mid-build, somebody is about to run `ogun image build`, and discarding the night's work for
+a gap that closes before lunch is worse than the wait (§4.5, `foreman/reach.ts`). Keeping
+the work is the behaviour; what was unbounded is the *other* end. Nothing drains that queue
+and cron keeps adding to it, so a project whose image nobody builds accumulates a job a
+night forever, with a growing queue depth as the only symptom.
+
+`queueBrake` counts, per label, how many **distinct cycle runs** already have a queued job
+nothing can claim on it. At three it withholds any new node asking for that label: a
+`skipped` job and a `withheld` coverage row carrying the label, the count and what to type.
+Batches and not jobs, because a cycle with four modifiers in it is one occasion of the
+problem and not four; per label and not per worker, because one unbuilt image is one fact
+with one fix however many workers it stops.
+
+Six things about it are decisions rather than details:
+
+- **It withholds a node, not a project or a cycle.** A nightly whose modifier needs an
+  unbuilt image and whose three reviewers run in `ogun/base` keeps reviewing. Halting the
+  whole run would stop work that was succeeding, which is a larger hole than the one filled.
+- **It is asked at both moments a job is enqueued**, which are cycle-run creation for a
+  graph's entry nodes and `releasePass` for everything behind them. Creation alone would
+  miss the case that actually accumulates: in a ticket pipeline the hard requirement is on
+  `implement`, not on `scope`, so scope and plan would succeed every night — spending two
+  agent runs — and queue one more `implement` nothing can claim. A dependent node is
+  deliberately *not* judged at creation: the queue three hours from now is not the queue
+  being read, and a verdict there would overwrite the sentence that matters when its
+  dependency declines, which has not happened yet.
+- **A person pressing run is never braked** (`byHand`). Somebody who has just built the
+  image and wants to watch a job move is the one caller whose request is not another copy of
+  what is queued, and a guard that answers them "withheld" is a guard they will remove. They
+  are also bounded by their own patience, which cron and a source poll are not. At creation
+  the caller says so explicitly; at release the caller is a job reporting hours later, so the
+  exemption is re-derived from `cycle_runs.trigger` — the frozen record of who asked, and the
+  only witness left by then. The cost is honest: a new by-hand trigger value has to be added
+  there too, or it silently becomes a braked path.
+- **Nothing is stored and it clears itself.** The brake is a reading of `jobs` and
+  `runners`: the moment a machine advertises the label, the queued jobs are claimed and the
+  count is gone. That is the opposite of the failure breaker on purpose — consecutive
+  failures are history nothing else records, so that one latches and a human clears it,
+  while this is a live fact anybody can read off the queue, and a latch would be the copy
+  that is wrong the morning somebody builds the image. It cannot oscillate either: what it
+  stops is not what drains the queue, so the condition only ever clears once, when the
+  actual problem is fixed. **This is also why the jobs are not aged out.** An expiry would
+  drain the queue, close the brake, and let the next batch refill it — a loop whose period
+  is the expiry window, built out of the one mechanism that also throws the work away.
+- **A fleet with no runner at all is not its business.** There every label is unadvertised,
+  so a per-label brake would halt every schedule on the control plane and file rows blaming
+  labels nobody forgot to declare. That is one fact with one fix — `ogun runner init` — and
+  sync and the Runs page already say it off `registeredRunners`. The brake is about a fleet
+  that exists and is missing one capability.
+- **It is not the failure breaker and does not duplicate it.** `breakers` counts consecutive
+  *failures of one worker* — jobs that were claimed, ran and broke — and latches until
+  cleared; those jobs never accumulate, because a refused node is written `skipped`
+  immediately. This counts jobs that **never started**, which no failure count can see. A
+  worker whose breaker is open never reaches the brake: admission speaks first, and its
+  sentence is the operative one.
+
+Notification is a seam and not a channel: `announceWithheld` is one function with one call
+site, writing the control-plane log today. The durable surfaces are the `withheld` coverage
+rows and the Runs page queue; a channel that pushes — an issue comment through the GitHub
+App installation token Ogun already holds, which needs no new credential — goes behind that
+function, and owns its own dedupe, because only the channel knows what "too often" is.
+**[open]**
+
 **The credential preflight.** [settled] Both agent CLIs authenticate with OAuth access
 tokens that expire, and the gateway does not refresh them — it re-reads the file the
 host's own `claude` rewrites when a human runs it (ADR-0010). Nothing runs it on an
@@ -351,6 +417,14 @@ that PR is in its lifecycle.
 A runner claims jobs over HTTP and executes them. It advertises capability labels;
 jobs declare requirements. Today there is one runner on WSL2; the protocol is the
 same when a home server appears.
+
+**Some labels are facts about this minute, so they ride the claim.** [settled] `claude`,
+`codex` and `docker` are detected once at `ogun runner init` and stored; the project
+images this machine holds (`project-image:<slug>`, §4.6) are read from docker on each
+poll, behind a short memo, because `ogun image build` is run in a checkout by a person
+long after the machine joined. A stored set would mean the build taking effect only after
+somebody re-ran `ogun runner init` — a second step nothing tells you about. The credential
+outlook travels the same way for the same reason (§4.3).
 
 **The repo registry is per-runner, never global.** `/home/doug/dev/x` on WSL2 vs
 `/Users/doug/dev/x` on macOS. No absolute path is ever stored in the database.
@@ -505,9 +579,17 @@ Base carries `claude`, `codex`, `git`, node. The project layer adds its toolchai
 - Tag by content hash of Dockerfile + lockfile.
 - Rebuild when either changes, or the image ages past N days.
 - Build at `ogun project add`, **not** at 2am. Which means a merged `.ogun/Dockerfile`
-  is not an installed image: somebody still runs `ogun image build <dir>`, and until they
-  do, the next modifier fails on an image docker cannot find. A containerisation pull
-  request says so in its body, in front of whoever presses merge (ADR-0016).
+  is not an installed image: somebody still runs `ogun image build <dir>`. A
+  containerisation pull request says so in its body, in front of whoever presses merge
+  (ADR-0016).
+- **An unbuilt image is a queued job, not a failed run.** [corrected] Until they do, a
+  modifier's jobs wait: a machine advertises `project-image:<slug>` for each project image
+  it holds and such a job requires it, so the work stays `queued` and is reported as
+  `unmatched` by §4.3's three surfaces, naming the label. Previously the job was claimed
+  and the missing image was discovered by the sandbox — which cost a `runs` row, an
+  attempt, and a failure recorded against a patch that had not been written, once per poll
+  until the breaker opened. The rule above is unchanged and is the reason this is a wait
+  rather than a build.
 - Mount a persistent package-manager cache volume, or every nightly run re-downloads
   the world. One volume per runtime, read-write in every concurrent sandbox — which is
   the one shared mutable thing here that is safe, and only for a specific reason. pnpm's
@@ -719,6 +801,18 @@ better. Consequences, in order of when they bite:
   `.ogun/Dockerfile` installs them; the entrypoint starts them before the agent runs.
   This is what per-project images are for, and it keeps the job a single unit with
   nothing to orchestrate.
+- **The project declares how to start them, and Ogun decides whether to.** [built] A
+  `services:` block in `.ogun/config.yaml` names one command — `start: .ogun/stack.sh up`
+  — read from the blob at the pinned base, and run by the base image's entrypoint inside
+  the sandbox before the agent's first turn.
+  The runner sends it only for a job where `runsInProjectImage` is true (a modifier that
+  is not bootstrapping), so a reviewer's container is never told the command exists.
+  That inverts what came before, which was `OGUN_PROJECT_SERVICES=0` and a *convention*
+  that the project's own entrypoint check it: a project that never wrote the check got
+  the stack anyway, and nothing could tell that from a saving. A failed start command
+  exits a reserved code and fails the job with the command named, rather than surfacing
+  later as a suite that could not connect. A project with no `services:` block behaves
+  exactly as it did, env var and all.
 - **A project whose suite genuinely requires orchestrating multiple containers is out
   of scope for autonomous runs** until there's a better answer. Record that as a
   limitation rather than reaching for the socket.
@@ -1555,7 +1649,7 @@ manual trigger call — so admission, the breaker, `maxConcurrentModifiers`, the
 preflight and the coverage ledger apply to a ticket without a line being written for it.
 There is no second path into the queue.
 
-Five things about it are decisions rather than details:
+Six things about it are decisions rather than details:
 
 - **The filter is code, and the type system enforces that it runs first.** `admitsTicket`
   is a pure total function in `@ogun/core` — no client, no database — and it returns a
@@ -2594,12 +2688,23 @@ canvas, auto-merge, agent memory, model auto-selection, remote runner mesh.
    too eagerly, or not eagerly enough — is an empirical question needing a real inbox over
    real weeks. `EVIDENCE_CONTEXT_LINES` and `EVIDENCE_MIN_CHARS` are the knobs.
 
-10. **A fleet that degrades after admission starves its queue.** [open] Admission refuses
-    only when *no* live runner can authenticate, and the claim holds back jobs the claimer
-    cannot run — deliberately under-refusing, which is the safe direction. The gap is what
-    happens when every capable machine goes away *after* a job is admitted: it stays
-    `queued`, correctly, and nothing sweeps it or says so. The same shape as an
-    unsatisfiable `requires:`, which §4.3 now reports at three surfaces; this one has none.
+10. **A fleet that degrades after admission starves its queue.** [partly closed] Admission
+    refuses only when *no* live runner can authenticate, and the claim holds back jobs the
+    claimer cannot run — deliberately under-refusing, which is the safe direction. The gap
+    is what happens when every capable machine goes away *after* a job is admitted: it stays
+    `queued`, correctly, and nothing sweeps it or says so.
+
+    The job itself still stays, which is the intended behaviour and not the hole. What is
+    closed is the accumulation: the enqueue brake (§4.3) stops a project being given more
+    work on a label that has already backed up three batches, and writes a `withheld` row
+    per node it did not create. So the queue is bounded and the fact is recorded, while the
+    work that was saved is still there to run.
+
+    What is still unswept is the credential half, and it is a different shape: a job whose
+    only capable machine advertises the right labels with a dead token is `claimable` by
+    every measure the brake has, held back silently at each claim, and indistinguishable
+    from a job waiting its turn. The claim is the only place that knows, and it writes
+    nothing. **[open]**
 
 11. **The pnpm store is shared across concurrent sandboxes on one guarantee.** [open] One
     cache volume per runtime is mounted read-write into every concurrent container, and the

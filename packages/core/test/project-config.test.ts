@@ -204,16 +204,68 @@ test('a config that never mentions extends is unaffected', () => {
  */
 test('a declared requirement is added to the derived ones, never substituted for them', () => {
   assert.deepEqual(
-    workerRequirements({ runtime: 'claude', sandbox: 'container', requires: ['gpu'] }),
+    workerRequirements(
+      { runtime: 'claude', sandbox: 'container', permissions: 'reviewer', requires: ['gpu'] },
+      'acme',
+    ),
     ['claude', 'docker', 'gpu'],
     'declaring a label must not waive the ones the worker`s own shape implies',
   )
-  assert.deepEqual(workerRequirements({ runtime: 'codex', sandbox: 'container' }), [
-    'codex',
-    'docker',
-  ])
+  assert.deepEqual(
+    workerRequirements({ runtime: 'codex', sandbox: 'container', permissions: 'reviewer' }, 'acme'),
+    ['codex', 'docker'],
+  )
   // A worktree sandbox needs no docker — it is a process on the host.
-  assert.deepEqual(workerRequirements({ runtime: 'claude', sandbox: 'worktree' }), ['claude'])
+  assert.deepEqual(
+    workerRequirements({ runtime: 'claude', sandbox: 'worktree', permissions: 'reviewer' }, 'acme'),
+    ['claude'],
+  )
+})
+
+/**
+ * The project image as a requirement, which is the half that used to be discovered from
+ * inside the run: the job was claimed, a `runs` row written, an attempt spent, and the run
+ * recorded as failed because the *machine* had never built an image. Every modifier job
+ * for that project did it again on the next poll.
+ *
+ * The three negatives are the whole design, and each one is a machine that would sit idle
+ * holding work it could have run if the requirement were drawn any wider:
+ *
+ *  - A reviewer runs in `ogun/base` and reads a diff; it has no use for the project's
+ *    toolchain and must not wait for it.
+ *  - A `worktree` modifier runs on the host and never asks docker for anything.
+ *  - A `bootstrap: project-image` modifier exists *because* the project has no image
+ *    (ADR-0016); requiring one would make the worker that fixes this unrunnable in
+ *    exactly the situation it was written for.
+ */
+test('a modifier requires the image of its own project, and only a modifier does', () => {
+  assert.deepEqual(
+    workerRequirements({ runtime: 'claude', sandbox: 'container', permissions: 'modifier' }, 'acme'),
+    ['claude', 'docker', 'project-image:acme'],
+  )
+  assert.deepEqual(
+    workerRequirements(
+      { runtime: 'claude', sandbox: 'container', permissions: 'reviewer' },
+      'acme',
+    ),
+    ['claude', 'docker'],
+  )
+  assert.deepEqual(
+    workerRequirements({ runtime: 'claude', sandbox: 'worktree', permissions: 'modifier' }, 'acme'),
+    ['claude'],
+  )
+  assert.deepEqual(
+    workerRequirements(
+      {
+        runtime: 'claude',
+        sandbox: 'container',
+        permissions: 'modifier',
+        bootstrap: 'project-image',
+      },
+      'acme',
+    ),
+    ['claude', 'docker'],
+  )
 })
 
 /**
@@ -224,13 +276,17 @@ test('a declared requirement is added to the derived ones, never substituted for
  */
 test('requirements are deduplicated, trimmed and stably ordered', () => {
   assert.deepEqual(
-    workerRequirements({
-      runtime: 'claude',
-      sandbox: 'container',
-      // `docker` again, a label with the whitespace a yaml list picks up easily, and one
-      // that is nothing but whitespace.
-      requires: ['docker', ' gpu ', '   ', 'vpn'],
-    }),
+    workerRequirements(
+      {
+        runtime: 'claude',
+        sandbox: 'container',
+        permissions: 'reviewer',
+        // `docker` again, a label with the whitespace a yaml list picks up easily, and one
+        // that is nothing but whitespace.
+        requires: ['docker', ' gpu ', '   ', 'vpn'],
+      },
+      'acme',
+    ),
     ['claude', 'docker', 'gpu', 'vpn'],
   )
 })

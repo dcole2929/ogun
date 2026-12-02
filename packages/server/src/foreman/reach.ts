@@ -50,6 +50,52 @@ export type ReachVerdict = {
 }
 
 /**
+ * What to type, for labels nothing in this fleet advertises.
+ *
+ * In the server rather than only in the CLI — which has its own prose for the three
+ * surfaces §4.3 reports at — because this sentence is *stored*. `queueBrake` writes it into
+ * `coverage.reason`, where it is read weeks later, from the Coverage page and from `ogun
+ * coverage`, by somebody asking what last Tuesday's nightly did. Composing it at render
+ * time would compose it against *today's* fleet and answer a question nobody asked; the
+ * ledger's job is to be true about the night it describes (principle 6).
+ *
+ * Two remedies, because the generic one is actively wrong for one class of label.
+ * `project-image:<slug>` says an image nobody has built yet, and the fix is a build in that
+ * project's checkout on the machine — never `ogun runner init --labels`, which would assert
+ * the image exists and put the failure back inside a run, which is the bug the requirement
+ * was added to remove. Everything else is a capability Ogun cannot detect, and declaring it
+ * is exactly what that flag is for.
+ *
+ * There is deliberately no third branch for "no runner has joined at all", although that is
+ * the third way a label goes unadvertised. Nothing composes this sentence in that state:
+ * `queueBrake` stands aside for an empty fleet, and the two surfaces that do speak there —
+ * `ogun project sync` and the Runs page — say the one true sentence themselves, off
+ * `registeredRunners`. A branch here would be a third copy of it, reachable by nothing.
+ *
+ * The prefix is matched as a string here. The constant and its `isProjectImageLabel`
+ * predicate belong to the change that introduced the label (#112) and land in
+ * `@ogun/core`'s image module; this reads the one thing about it that is stable — its
+ * spelling — rather than wait, because the label class that reaches a backed-up queue by
+ * *doing nothing at all* is the one this whole mechanism is for.
+ */
+export function unmetRemedy(missing: string[]): string {
+  const images = missing.filter((label) => label.startsWith('project-image:'))
+  if (images.length === 0) {
+    return (
+      `declare it with \`ogun runner init --labels ${missing.join(',')}\` ` +
+      'on a machine that has it'
+    )
+  }
+  // Both kinds at once: the image is the one that is actionable without any decision, so
+  // it leads, and the rest are named rather than dropped.
+  const rest = missing.filter((label) => !label.startsWith('project-image:'))
+  const build = `build the image with \`ogun image build .\` in the checkout on a runner`
+  return rest.length === 0
+    ? build
+    : `${build}; for ${rest.join(', ')}, \`ogun runner init --labels ${rest.join(',')}\``
+}
+
+/**
  * A machine counts as up if it has been seen inside this window. It is the runner's poll
  * interval with room for one missed beat — a runner polls every few seconds, so a minute
  * of silence is a machine that is genuinely gone rather than one mid-request.

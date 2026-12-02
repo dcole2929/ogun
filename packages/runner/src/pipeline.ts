@@ -12,8 +12,10 @@ import {
   readPolicies,
   readEnv,
   readNamedSecret,
+  readServices,
   readTestCommand,
   resolveEnv,
+  SERVICES_START_EXIT_CODE,
   LocalConfigError,
   verifySchema,
   writeSecretFile,
@@ -493,6 +495,38 @@ export async function executeJob(
     }
 
     /**
+     * How this project starts its own stack, and whether this job is one that gets it.
+     *
+     * The `whether` is `runsInProjectImage(job)` and nothing else — the same predicate that
+     * picks the image, for the reason it already gives: the stack lives in the project's
+     * image and the job that needs it is the job that runs `tests.command`. What is new is
+     * that the *how* is now a declaration Ogun executes rather than a convention Ogun asks
+     * an image to honour. See `services.ts`; the short version is that a project could
+     * silently fail to check `OGUN_PROJECT_SERVICES`, and nothing — not the run, not the
+     * timeline, not the person reading either — could tell that from a saving.
+     *
+     * Read from the pinned blob, like every other input to what runs around an agent. This
+     * one is sharper than the gates: it is a command the host causes to run inside the
+     * container, so the workspace copy would be an agent writing its own startup script
+     * *and* the line that invokes it.
+     *
+     * Refused only for a job that would have used it. An unparseable `services:` block is
+     * caught for a person at `ogun project sync`, where the whole schema is parsed; here, a
+     * reviewer that never starts a stack has no business being stopped by a typo in a block
+     * it does not read — the same narrowing `readPolicies` makes about control-plane keys.
+     */
+    const declaredServices = pinned === undefined ? {} : readServices(pinned)
+    if (declaredServices === undefined && runsInProjectImage(job)) {
+      return await refuse(
+        `the \`services:\` block in ${PROJECT_CONFIG_PATH} at ${workspace.sha.slice(0, 12)} ` +
+          'could not be read, so the way this project starts its own stack cannot be ' +
+          'established. This job runs the suite, which needs that stack, and a suite that ' +
+          'cannot connect fails as though the patch were broken.',
+      )
+    }
+    const servicesStart = runsInProjectImage(job) ? declaredServices?.start : undefined
+
+    /**
      * Whether the project already had an image at the commit this workspace was pinned to.
      *
      * Only a bootstrap run asks, and only so the gate can say which of two runs this was:
@@ -593,6 +627,17 @@ export async function executeJob(
        * agent *and* the verification pass that runs the suite in it.
        */
       ...(runsInProjectImage(job) ? {} : { services: false }),
+      /**
+       * The project's declared startup, present only for a job that is supposed to have
+       * the stack — which is what makes this the half of the decision Ogun keeps. A
+       * reviewer's container is never told the command exists, so there is nothing for its
+       * image to skip and nothing it could fail to skip.
+       *
+       * Decided once for the sandbox rather than per exec, like `services` above and for
+       * the same reason: one sandbox serves the agent *and* the verification pass that runs
+       * the suite, and the suite is the half that cannot do without a database.
+       */
+      ...(servicesStart === undefined ? {} : { servicesStart }),
       image: process.env.OGUN_IMAGE_OVERRIDE ?? imageFor(job),
       // The project's answer, from the blob at the pinned base — not a constant, and not
       // anything the agent about to run in here could have written. `sandboxDowngrade`
@@ -786,6 +831,35 @@ export async function executeJob(
             },
           ]
         : []),
+      /**
+       * The same family again: a worktree sandbox has no container, so there is no
+       * entrypoint to run the project's `services.start` and the stack does not come up.
+       *
+       * Said rather than refused, because nothing here is new. A worktree modifier has
+       * never had the project's image and so has never had its stack; its suite runs
+       * against whatever this machine happens to be running, which is the deal
+       * `allowSandboxDowngrade` agreed to. Refusing would break a configuration that works
+       * today the moment its project declares a `services:` block. But it cannot be silent:
+       * "the suite failed because there was no database" and "the suite failed" are the
+       * same sentence from outside, and this is the only place the difference is knowable.
+       */
+      ...(job.sandbox === 'worktree' && servicesStart !== undefined
+        ? [
+            {
+              type: 'runner.note' as const,
+              ts: new Date().toISOString(),
+              seq: nextSeq(parser),
+              payload: {
+                note:
+                  `this project declares \`services.start: ${servicesStart}\`, and the ` +
+                  'worktree sandbox has no container to run it in — the stack does not come ' +
+                  'up for this run, and the suite meets whatever is already running on this ' +
+                  'machine. Use `sandbox: container` for the declaration to take effect.',
+                servicesStarted: false,
+              },
+            },
+          ]
+        : []),
     ])
 
     let output: unknown
@@ -836,9 +910,25 @@ export async function executeJob(
       const { code, stderr } = await handle.done
       await flusher.flush()
       if (code !== 0) {
-        const why = reportedFailure
-          ? `${job.runtime} exited ${code}: ${reportedFailure}`
-          : `${job.runtime} exited ${code}: ${stderr.slice(-1500)}`
+        /**
+         * A stack that did not come up, said as a stack that did not come up.
+         *
+         * The container's entrypoint exits `SERVICES_START_EXIT_CODE` when the project's
+         * declared `services.start` fails, before the agent's process is reached. Without
+         * this branch the run would be reported as `claude exited 97` with whatever the
+         * failing stack happened to print — which names the right text and the wrong
+         * subject, and sends a person to look at the agent. Naming the command is the whole
+         * point of the exercise: the alternative, and what this feature exists to remove,
+         * is finding out fifteen minutes later from a suite that could not connect.
+         */
+        const why =
+          code === SERVICES_START_EXIT_CODE && servicesStart
+            ? `the project's \`services.start\` command failed before the agent ran: ` +
+              `\`${servicesStart}\`. Nothing was graded — the stack this job's suite needs ` +
+              `never came up.\n${stderr.slice(-1500)}`
+            : reportedFailure
+              ? `${job.runtime} exited ${code}: ${reportedFailure}`
+              : `${job.runtime} exited ${code}: ${stderr.slice(-1500)}`
         /**
          * The first round crashing is a failed run — nothing has been graded and there is
          * nothing to report but the crash. A *retry* crashing must not be, and the
@@ -1712,6 +1802,13 @@ function describeExtraction(change: PatchExtraction): string {
  * so a repository whose directory is not named after the project built one image and ran
  * another. `projectImage` is now the only place the format string exists; exported so a
  * test can hold the builder and the runner to the same answer.
+ *
+ * Whether the image is *present* is no longer discovered here. A job that needs it now
+ * requires `project-image:<slug>` and is only offered to a machine advertising it
+ * (`projectImageLabel`), because finding out inside the sandbox cost a `runs` row, an
+ * attempt and a recorded failure for a machine that was never ready — once per poll,
+ * forever. The sandbox's own check remains as the backstop for the gap the label cannot
+ * close: an image pruned in the seconds between the claim and the container.
  */
 /**
  * A `bootstrap: project-image` worker is the one modifier that gets the base image, and

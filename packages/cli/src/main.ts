@@ -5,7 +5,7 @@ import { doctor } from './commands/doctor.ts'
 import { projectAdd, projectList, projectSync } from './commands/project.ts'
 import { connect, connectList, disconnect } from './commands/connect.ts'
 import { secretList, secretRm, secretSet } from './commands/secret.ts'
-import { coverage, runsList, trigger } from './commands/runs.ts'
+import { coverage, rerun, runsList, trigger } from './commands/runs.ts'
 import { sourcesList } from './commands/sources.ts'
 import {
   checkCitations,
@@ -265,6 +265,16 @@ try {
 
     case 'trigger':
       await trigger([sub, ...rest].filter(Boolean) as string[], serverUrl)
+      break
+
+    /**
+     * A verb at the top level beside `trigger`, because it is the other way work gets
+     * queued and the two are read as a pair. Not `ogun runs rerun <id>`: `runs` is a
+     * listing noun and hanging a verb off it would be the dead-weight namespace `ogun
+     * project secret` was taken apart for.
+     */
+    case 'rerun':
+      await rerun([sub, ...rest].filter(Boolean) as string[], serverUrl)
       break
 
     case 'runs':

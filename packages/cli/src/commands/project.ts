@@ -9,6 +9,7 @@ import {
   discoverSkills,
   expandCycle,
   inertPolicies,
+  isProjectImageLabel,
   loadProjectConfig,
   localConfigPath,
   updateLocalConfig,
@@ -244,9 +245,26 @@ export async function projectSync(args: string[], serverUrl: string): Promise<vo
     console.log(
       dim(
         '  `ogun runner doctor` on the machine that has them; labels Ogun cannot detect\n' +
-          '  are declared with `ogun runner init --labels <name>`.',
+          '  are declared with `ogun runner init --labels <name>`.\n' +
+          '  Those jobs wait rather than fail — but once several batches are waiting on one\n' +
+          '  label, Ogun stops enqueueing more and says so in `ogun coverage`.',
       ),
     )
+    /**
+     * `project-image:<slug>` has a different fix from every other label and is the one
+     * most people will meet, so it gets its own line rather than being left to the
+     * generic advice above — which would send somebody to `--labels`, where declaring it
+     * by hand is precisely the wrong answer: the label means "the image is on this disk",
+     * and asserting it without building one puts the failure back inside the run.
+     */
+    if (result.unmetRequirements.some(({ missing }) => missing.some(isProjectImageLabel))) {
+      console.log(
+        dim(
+          '  A `project-image:` label means no machine has built that project\'s image —\n' +
+            '  `ogun image build .` in its checkout on the runner, not `--labels`.',
+        ),
+      )
+    }
   }
 
   /**

@@ -169,6 +169,19 @@ export type RunSummary = {
    * and the page renders a dash rather than throwing.
    */
   ticket?: RunTicket | null
+  /**
+   * Whether this run's job may be run again, and the sentence to show when it may not.
+   *
+   * Decided by the server — see `rerunVerdict`. The page has nearly enough to work it out
+   * and deliberately does not: the rule is about *any* run of the job, so a row deriving
+   * it from itself would offer a re-run on the failed first attempt of a job whose second
+   * attempt opened a pull request. One answer, from one function, for the list, the run
+   * page and the route that honours the press.
+   *
+   * Optional: a control plane that predates the field sends nothing, and the control is
+   * then simply absent rather than offered and refused.
+   */
+  rerun?: { available: boolean; reason: string | null }
   run: {
     id: string
     outcome: string | null
@@ -415,8 +428,34 @@ const json = async <T,>(path: string, init?: RequestInit): Promise<T> => {
   // token-protected control plane serves a page that cannot talk to itself.
   const res = await fetch(path, { credentials: 'same-origin', ...init })
   if (res.status === 401) throw new Unauthorized('this control plane requires a token')
-  if (!res.ok) throw new Error(`${path}: ${res.status} ${await res.text().catch(() => '')}`)
+  if (!res.ok) throw new Error(await refusal(path, res))
   return res.json() as Promise<T>
+}
+
+/**
+ * What to put in front of a person when the control plane refuses.
+ *
+ * Every route here answers a refusal with `{ error: <sentence> }`, and those sentences are
+ * written to be read: the re-run rules name the pull request a second run would duplicate
+ * and what to do instead. This used to throw the path, the status and the raw body, so a
+ * page rendered `/api/runs/…/rerun: 409 {"error":"this work was published as …"}` — the
+ * sentence arriving wearing its own transport, with the quotes and the backslashes still
+ * on it. Two pages already carry a regex to dig it back out, which is the signal that the
+ * digging belongs here instead.
+ *
+ * The old form survives for everything *not* shaped like that — an HTML error page from a
+ * proxy in front of this, an empty body, a crash before the handler — where the status and
+ * the path are the only clue there is.
+ */
+const refusal = async (path: string, res: Response): Promise<string> => {
+  const body = await res.text().catch(() => '')
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown }
+    if (typeof parsed.error === 'string' && parsed.error !== '') return parsed.error
+  } catch {
+    // Not JSON at all. Nothing to prefer, so fall through.
+  }
+  return `${path}: ${res.status} ${body}`
 }
 
 /** Exchange the admin token for an httpOnly session cookie. */
@@ -558,6 +597,33 @@ export const isGithubConditions = (c: SourceConditions): c is GithubConditions =
   'repos' in c
 
 /**
+ * What the editor sends back for one source.
+ *
+ * `kind` travels with it, which it did not when there was only a Linear editor. The route
+ * replaces the whole source node rather than setting keys one at a time (see its own
+ * note), so it has to write a `kind:` line — and the only honest value for it is the kind
+ * of the source the form just read. Guessing it from the conditions on the server would be
+ * a second answer to a question the client already knows, in the half that cannot see the
+ * form.
+ *
+ * An intersection with a union rather than one flat shape, so the pairing is the
+ * compiler's problem: `{ kind: 'github', conditions: { team, status … } }` does not
+ * typecheck here and therefore cannot reach a route that would have refused it.
+ */
+export type SourceEdit = {
+  cycle: string
+  pollMinutes: number
+  maxPerPoll: number
+  maxPages: number
+  enabled: boolean
+  /** Compare-and-swap token, so two tabs cannot silently clobber each other. */
+  expectedHash?: string
+} & (
+  | { kind: 'linear'; conditions: LinearConditions }
+  | { kind: 'github'; conditions: GithubConditions }
+)
+
+/**
  * What the workspace calls its own teams, statuses and labels.
  *
  * `reachable` is the field to read first. The lists are always present and always the
@@ -664,19 +730,7 @@ export const api = {
       `/api/projects/${slug}/sources`,
     ),
   /** Write a source back to `.ogun/config.yaml`. Returns every source, freshly read. */
-  saveSource: (
-    slug: string,
-    name: string,
-    body: {
-      cycle: string
-      pollMinutes: number
-      maxPerPoll: number
-      maxPages: number
-      enabled: boolean
-      conditions: SourceConditions
-      expectedHash?: string
-    },
-  ) =>
+  saveSource: (slug: string, name: string, body: SourceEdit) =>
     json<{ sources: SourceReport[]; config: { path: string; hash: string } }>(
       `/api/projects/${slug}/sources/${name}`,
       {
@@ -854,6 +908,21 @@ export const api = {
       { method: 'DELETE' },
     ),
   run: (id: string) => json<RunDetail>(`/api/runs/${id}`),
+  /**
+   * Run this run's job again. Every refusal is a 409 whose body carries the server's own
+   * sentence, which `json` puts into the thrown error — so the page shows the reason the
+   * rule gave rather than a second wording of it.
+   */
+  rerunRun: (id: string) =>
+    json<{
+      jobId: string
+      cycleRunId: string
+      nodeKey: string
+      reopened: string[]
+      /** Whether anything can claim it — see the server's `foreman/reach.ts`. */
+      reach?: 'claimable' | 'offline' | 'unmatched'
+      missing?: string[]
+    }>(`/api/runs/${id}/rerun`, { method: 'POST' }),
   findings: (params: { project?: string; status?: string }) => {
     const q = new URLSearchParams()
     if (params.project) q.set('project', params.project)
