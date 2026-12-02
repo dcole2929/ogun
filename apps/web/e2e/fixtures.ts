@@ -90,7 +90,11 @@ export const SKILLS = {
 }
 
 /** Everything the shell and the pages under test ask for, by path. */
-/** One source, as `/api/projects/:slug/sources` returns it. */
+/**
+ * The four shapes a source listing has to render, as `/api/projects/:slug/sources`
+ * returns them: a healthy linear source, a healthy github source, one that is failing with
+ * everything a failure carries, and one whose stored config this build cannot read.
+ */
 export const SOURCES = {
   sources: [
     {
@@ -164,6 +168,138 @@ export const SOURCES = {
       },
       polls: [],
     },
+    /**
+     * A failing source carrying what a failing source actually carries.
+     *
+     * The detail here is the shape that was reported: a raw SQL statement with its bound
+     * parameters, 900-odd characters of it, on one line. The remedy under it is the real
+     * `local` sentence from `source-health.ts`. Both are in the fixture rather than
+     * shortened to something comfortable, because the row's job is to survive them — a
+     * fixture whose detail fits is a fixture that proves nothing about a page whose
+     * problem was a wall of text.
+     */
+    {
+      id: 's3',
+      project: 'ogun',
+      name: 'linear-escalations',
+      kind: 'linear',
+      cycle: 'ticket',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 3,
+      maxPages: 4,
+      team: ['EXC'],
+      conditions: {
+        team: ['EXC'],
+        status: ['Todo', 'In Progress'],
+        label: { all_of: ['ogun'], any_of: [], none_of: ['needs-design'] },
+        notBlocked: true,
+      },
+      health: {
+        state: 'failing',
+        kind: 'local',
+        detail:
+          'local: could not record the poll — insert into "source_polls" ("id", "source_id", ' +
+          '"started_at", "ended_at", "outcome", "kind", "seen", "admitted", "emitted", ' +
+          '"trimmed", "truncated", "detail") values ($1, $2, $3, $4, $5, $6, $7, $8, $9, ' +
+          '$10, $11, $12) -- params: [\'8f14e45f-ceea-467a-9f9c-1b2d3e4f5a6b\', ' +
+          '\'3c6e0b8a-9c15-4d1e-8f2a-7b6c5d4e3f21\', \'2026-10-16T12:00:00.000Z\', ' +
+          '\'2026-10-16T12:00:04.118Z\', \'ok\', null, 41, 0, 0, 0, false, ' +
+          '\'nothing matched\'] : permission denied for relation source_polls (SQLSTATE 42501) ' +
+          'while connected as role ogun_runner on database ogun at 127.0.0.1:5433, after ' +
+          '2 retries over 4.1s; the preceding statement in this transaction was ' +
+          'update "sources" set "last_polled_at" = $1 where "sources"."id" = $2 -- params: ' +
+          '[\'2026-10-16T12:00:00.000Z\', \'3c6e0b8a-9c15-4d1e-8f2a-7b6c5d4e3f21\']',
+        remedy:
+          'Linear answered and this machine could not write the result down, so waiting ' +
+          'will not help — the store is what needs fixing. `ogun runner doctor` checks the ' +
+          'permissions and readability of ~/.ogun/config.json.',
+        lastPolledAt: '2026-10-16T12:00:00.000Z',
+        lastOkAt: '2026-10-14T09:12:00.000Z',
+        lastAdmittedAt: '2026-10-11T08:00:00.000Z',
+        lastEmittedAt: '2026-10-11T08:01:00.000Z',
+        firstPollAt: '2026-09-01T12:00:00.000Z',
+        pollsRecorded: 488,
+      },
+      polls: [
+        {
+          startedAt: '2026-10-16T12:00:00.000Z',
+          endedAt: '2026-10-16T12:00:04.000Z',
+          outcome: 'failed',
+          kind: 'local',
+          seen: 41,
+          admitted: 0,
+          emitted: 0,
+          trimmed: 0,
+          truncated: false,
+          detail: 'permission denied for relation source_polls',
+        },
+        {
+          startedAt: '2026-10-16T11:55:00.000Z',
+          endedAt: '2026-10-16T11:55:03.000Z',
+          outcome: 'failed',
+          kind: 'local',
+          seen: 41,
+          admitted: 0,
+          emitted: 0,
+          trimmed: 0,
+          truncated: false,
+          detail: 'permission denied for relation source_polls',
+        },
+        {
+          startedAt: '2026-10-14T09:12:00.000Z',
+          endedAt: '2026-10-14T09:12:02.000Z',
+          outcome: 'ok',
+          kind: null,
+          seen: 38,
+          admitted: 4,
+          emitted: 3,
+          trimmed: 1,
+          truncated: false,
+          detail: null,
+        },
+      ],
+    },
+    /**
+     * A source whose stored config this build cannot parse — `conditions: null`.
+     *
+     * The state with no poll row behind it: the poller skips such a source before the
+     * claim, silently, so `overdue` is the only evidence it leaves. It is here for the one
+     * thing it proves about the page — this is the kind of source with no editor, because
+     * a form has nothing to seed its fields from.
+     */
+    {
+      id: 's4',
+      project: 'ogun',
+      name: 'legacy-tickets',
+      kind: 'linear',
+      cycle: 'ticket',
+      enabled: true,
+      pollMinutes: 5,
+      maxPerPoll: 3,
+      maxPages: 4,
+      team: [],
+      conditions: null,
+      health: {
+        state: 'overdue',
+        kind: null,
+        detail:
+          'its cadence is every 5m and nothing has looked since 2026-10-02T08:00:00.000Z ' +
+          '— and its stored config is not a shape this build can read, which is what the ' +
+          'poller skips without writing a row',
+        remedy:
+          'Re-publish it: `ogun project sync` reports a source config this build refuses. ' +
+          'A skipped source writes nothing to the ledger, so this state is the only ' +
+          'evidence it leaves.',
+        lastPolledAt: '2026-10-02T08:00:00.000Z',
+        lastOkAt: null,
+        lastAdmittedAt: null,
+        lastEmittedAt: null,
+        firstPollAt: null,
+        pollsRecorded: 0,
+      },
+      polls: [],
+    },
   ],
   emissions: [],
   ticket: null,
@@ -218,6 +354,9 @@ export const CYCLES = {
   cycles: [
     { id: 'c1', name: 'ticket', standalone: false },
     { id: 'c2', name: 'nightly-review', standalone: false },
+    // The cycle the github source points at. Without it the editor opens on "revise — not
+    // in this project", which is a warning about the fixture rather than about the source.
+    { id: 'c5', name: 'revise', standalone: false },
     { id: 'c3', name: 'scope-a-ticket', standalone: true },
     { id: 'c4', name: 'plan-a-ticket', standalone: true },
   ],
