@@ -757,18 +757,21 @@ describe('the sources page with two kinds of source', () => {
   })
   after(() => h.stop())
 
+  /** The card, by the name in it — there are four of them now. */
+  const card = (page: Page, name: string) =>
+    page.locator('.card').filter({ hasText: name }).first()
+
   test('both sources render, each described in its own terms', async () => {
     const { page } = h
-    const linear = page.locator('.card').filter({ hasText: 'linear-todo' }).first()
-    const github = page.locator('.card').filter({ hasText: 'pr-feedback' }).first()
+    const linear = card(page, 'linear-todo')
+    const github = card(page, 'pr-feedback')
 
     assert.equal(await linear.count(), 1, 'the linear source is on the page')
     assert.equal(await github.count(), 1, 'and so is the github one')
 
     // A ticket source talks about teams and statuses.
     assert.match((await linear.textContent()) ?? '', /team/)
-    // A pull-request source talks about repositories, its label, and the branch prefix —
-    // which is the condition that keeps Ogun off everybody else's branches.
+    // A pull-request source talks about repositories, its label, and who opened it.
     const text = (await github.textContent()) ?? ''
     assert.match(text, /acme\/api/)
     assert.match(text, /ogun-revise/)
@@ -776,23 +779,180 @@ describe('the sources page with two kinds of source', () => {
   })
 
   /**
-   * The editor edits a Linear source — a team, a status list, three label lists, and it
-   * asks Linear what those are. Offering it for a source it cannot describe would be a
-   * button that opens a form full of empty pickers.
+   * The conditions are a grid of terms and answers, not a sentence.
+   *
+   * What makes a source fire was `team EXC, HEI · status Todo · any of admin, agent-ready
+   * · none of needs-design · not blocked` — one string, read left to right, with the
+   * operators buried between the values. The property worth asserting is structural: each
+   * condition is a term with its own answer beside it, so the page can be scanned.
    */
-  test('only the source the editor can edit offers an edit button', async () => {
+  test('what a source fires on is a labelled grid rather than one run-on line', async () => {
     const { page } = h
-    const linear = page.locator('.card').filter({ hasText: 'linear-todo' }).first()
-    const github = page.locator('.card').filter({ hasText: 'pr-feedback' }).first()
+    const terms = await card(page, 'linear-todo').locator('.conditions dt').allTextContents()
+    assert.deepEqual(
+      terms,
+      ['team', 'status', 'labels — any of', 'labels — none of', 'blockers'],
+      'one term per condition, and the label lists named as the editor names them',
+    )
 
-    assert.equal(await linear.getByRole('button', { name: 'Edit' }).count(), 1)
-    assert.equal(await github.getByRole('button', { name: 'Edit' }).count(), 0)
-    assert.match((await github.textContent()) ?? '', /edit in \.ogun\/config\.yaml/)
+    // The answer belongs to the term beside it, which is the whole point of the grid.
+    const answers = await card(page, 'linear-todo').locator('.conditions dd').allTextContents()
+    assert.equal(answers[0], 'EXC, HEI')
+    assert.equal(answers[1], 'Todo')
+    // A list that is not asked is absent rather than shown empty.
+    assert.ok(!terms.includes('labels — all of'))
+  })
+
+  /**
+   * `branches under ogun/` explained nothing: it named the mechanism and left the reader
+   * to deduce the consequence. The consequence is the condition — only pull requests Ogun
+   * itself opened — and the prefix is the footnote under it.
+   */
+  test('a github source says it only acts on what Ogun itself opened', async () => {
+    const { page } = h
+    const github = card(page, 'pr-feedback')
+    const terms = await github.locator('.conditions dt').allTextContents()
+    assert.deepEqual(terms, ['repository', 'label', 'opened by', 'drafts'])
+
+    const text = (await github.textContent()) ?? ''
+    assert.match(text, /Ogun itself/, 'the fact, in words')
+    assert.match(text, /only ever branches under/, 'and the mechanism as the detail')
+    assert.ok(!/branches under ogun\/$/.test(text.trim()), 'not the headline it used to be')
+  })
+
+  /**
+   * The wall of text. A failing source's `detail` is 900 characters of SQL in the fixture
+   * and its `remedy` a further paragraph; both were printed straight into the row, which
+   * pushed the four other sources off the screen.
+   */
+  test('a failing source states the gist in the row and keeps the rest behind a disclosure', async () => {
+    const { page } = h
+    const failing = card(page, 'linear-escalations')
+    const why = failing.locator('.source-why')
+
+    const line = (await why.locator('span').first().textContent()) ?? ''
+    assert.ok(line.length < 120, `the row's line is one line, got ${line.length} characters`)
+    assert.match(line, /^local: could not record the poll/, 'and it is the start of the real one')
+    assert.ok(line.endsWith('…'), 'cut, rather than a shortened paraphrase')
+
+    // The row is not holding the rest of it.
+    const row = (await failing.textContent()) ?? ''
+    assert.ok(!row.includes('SQLSTATE 42501'), 'the full detail is not in the row')
+    assert.ok(!row.includes('ogun runner doctor'), 'and neither is the remedy')
+    assert.equal(await failing.locator('.source-panel').count(), 0, 'closed to begin with')
+
+    // And the row stays about as tall as a working one, which is what was actually wrong.
+    const failingBox = (await failing.boundingBox())!
+    const healthyBox = (await card(page, 'pr-feedback').boundingBox())!
+    assert.ok(
+      failingBox.height < healthyBox.height * 2,
+      `a failing card is ${failingBox.height} against a healthy ${healthyBox.height}`,
+    )
+  })
+
+  test('the disclosure carries the whole failure, the remedy, and the recent polls', async () => {
+    const { page } = h
+    const failing = card(page, 'linear-escalations')
+    await failing.locator('.source-why button').click()
+
+    const panel = failing.locator('.source-panel')
+    await panel.waitFor()
+    const text = (await panel.textContent()) ?? ''
+    assert.match(text, /SQLSTATE 42501/, 'the detail in full')
+    assert.match(text, /ogun runner doctor/, 'the remedy, which says what to do')
+    assert.match(text, /488 polls recorded/, 'and since when')
+    // The history under it answers the follow-up question: not "is it broken" but "since
+    // when" — two failed polls above the last one that worked.
+    assert.equal(await panel.locator('tbody tr').count(), 3)
+
+    await failing.locator('.source-why button').click()
+    await panel.waitFor({ state: 'detached' })
+  })
+
+  /**
+   * A healthy source has nothing behind a disclosure, so it has no disclosure. A control
+   * that opens onto an empty panel is one you learn not to press.
+   */
+  test('a source with nothing to explain offers nothing to open', async () => {
+    const { page } = h
+    assert.equal(await card(page, 'linear-todo').locator('.source-why').count(), 0)
+  })
+
+  /**
+   * Both kinds are editable now. The one kind that is not is the source whose stored
+   * config this build cannot parse: a form would have nothing to seed its fields from, so
+   * saving it would write whatever the empty form held over the config being recovered.
+   */
+  test('both kinds of source offer an editor, and an unreadable one does not', async () => {
+    const { page } = h
+    assert.equal(await card(page, 'linear-todo').getByRole('button', { name: 'Edit' }).count(), 1)
+    assert.equal(await card(page, 'pr-feedback').getByRole('button', { name: 'Edit' }).count(), 1)
+
+    const broken = card(page, 'legacy-tickets')
+    assert.equal(await broken.getByRole('button', { name: 'Edit' }).count(), 0)
+    assert.match((await broken.textContent()) ?? '', /edit in \.ogun\/config\.yaml/)
+  })
+
+  /**
+   * The github editor, which did not exist: the card said "edit in .ogun/config.yaml" and
+   * the route would have refused the body anyway, because its conditions schema was
+   * Linear's. Asserted as a round trip — the fields come up holding what the source has,
+   * and what is saved is the github shape with its kind on it.
+   */
+  test('a github source can be edited in the browser, and saves the github shape', async () => {
+    const { page } = h
+    const patches: Array<{ url: string; body: string }> = []
+    await page.route('**/api/projects/*/sources/*', async (route) => {
+      patches.push({ url: route.request().url(), body: route.request().postData() ?? '' })
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sources: [], config: { path: '.ogun/config.yaml', hash: 'h' } }),
+      })
+    })
+
+    await card(page, 'pr-feedback').getByRole('button', { name: 'Edit' }).click()
+    const form = page.locator('.card:has(.form)').first()
+    await form.waitFor()
+
+    // Seeded from the source rather than from an empty form, which is the half that would
+    // otherwise overwrite a perfectly good config with blanks.
+    const field = (label: string) => form.locator('label').filter({ hasText: label })
+    assert.deepEqual(await form.locator('.field:has-text("Repositories") .chip strong').allTextContents(), [
+      'acme/api',
+    ])
+    assert.equal(await field('Label').locator('input').inputValue(), 'ogun-revise')
+    assert.equal(await field('Branch prefix').locator('input').inputValue(), 'ogun/')
+
+    // None of Linear's vocabulary is in a github editor.
+    assert.equal(await form.locator('.field:has-text("Statuses")').count(), 0)
+    // And the prefix field says what it is for rather than what it is.
+    assert.match((await field('Branch prefix').textContent()) ?? '', /Ogun itself opened/)
+
+    await field('Label').locator('input').fill('needs-ogun')
+    await form.getByRole('button', { name: 'Save' }).click()
+    await page.waitForFunction(() => true)
+    await settle(page)
+
+    assert.equal(patches.length, 1, `expected one PATCH, got ${patches.length}`)
+    assert.match(patches[0]?.url ?? '', /\/sources\/pr-feedback$/)
+    const body = JSON.parse(patches[0]?.body ?? '{}')
+    assert.equal(body.kind, 'github', 'the kind travels with the conditions it describes')
+    assert.deepEqual(body.conditions, {
+      repos: ['acme/api'],
+      label: 'needs-ogun',
+      branchPrefix: 'ogun/',
+      includeDrafts: true,
+    })
+    assert.equal(body.cycle, 'revise', 'and the common fields it did not touch')
+    assert.equal(body.maxPerPoll, 1)
   })
 
   /** And the search box reads a github source's own fields rather than throwing on them. */
   test('searching matches a github source on its repository', async () => {
     const { page } = h
+    await page.goto(`${h.url}/sources`)
+    await settle(page)
     await page.locator('input[placeholder*="name"]').first().fill('acme')
     await settle(page)
     assert.ok(

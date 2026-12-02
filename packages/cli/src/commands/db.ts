@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
-import { bold, cyan, dim, fail, green, red } from '../output.ts'
+import { bold, cyan, dim, fail, green, red, yellow } from '../output.ts'
 
 const repoRoot = resolve(fileURLToPath(new URL('../../../..', import.meta.url)))
 
@@ -69,16 +69,54 @@ export async function dbDown(args: string[]): Promise<void> {
   console.log(green(wipe ? 'postgres stopped and its data deleted' : 'postgres stopped'))
 }
 
+/**
+ * `ogun db migrate` — and it now says what it did.
+ *
+ * It printed `schema is up to date` on every successful run, including the one that
+ * applied a migration. That is not a cosmetic difference: the afternoon it cost, the
+ * database was missing the `change_request` column, every source poll was failing on a
+ * raw `Failed query: select … change_request …` with fifteen UUID parameters attached, and
+ * this command said there was nothing to do — so the schema was eliminated as a suspect
+ * on the strength of a sentence that was printed regardless. The column existed
+ * afterwards.
+ *
+ * The names rather than a count, because the count answers "did something happen" and the
+ * name answers "was it the thing I am looking at" — which is the question somebody
+ * staring at a failing query actually has.
+ */
 export async function dbMigrate(): Promise<void> {
   if (!(await isReady())) {
     fail(`cannot reach ${databaseUrl()} — run \`ogun db up\` first`)
   }
-  const { migrate } = await import('drizzle-orm/postgres-js/migrator')
-  const { createDb } = await import('@ogun/core/db')
-  const { db, close } = createDb(databaseUrl())
-  await migrate(db, { migrationsFolder: resolve(repoRoot, 'packages/core/drizzle') })
-  await close()
-  console.log(green('schema is up to date'))
+  const { applyMigrations } = await import('@ogun/core/migrations')
+  const run = await applyMigrations(databaseUrl())
+
+  if (run.applied.length === 0) {
+    console.log(green(`schema is up to date`) + dim(` — ${run.already} migration(s), none pending`))
+  } else {
+    console.log(green(`applied ${run.applied.length} migration(s)`))
+    for (const name of run.applied) console.log(`  ${cyan(name)}`)
+  }
+
+  /**
+   * A database holding migrations this checkout does not contain, which no migration can
+   * fix — it is a checkout rolled back under a database that moved on. Said here because
+   * the next thing that happens is a query against a column the code does not know about,
+   * reported as a bug in the code.
+   */
+  if (run.ahead > 0) {
+    console.log(
+      yellow(
+        `  this database has ${run.ahead} migration(s) this checkout does not — it is ahead` +
+          '\n  of the code, which no migration reconciles; check out the branch it came from',
+      ),
+    )
+  }
+  // Nothing should be pending after a successful migrate, so saying so loudly beats
+  // printing a success the next query contradicts.
+  if (run.pending.length > 0) {
+    fail(`still pending after migrating: ${run.pending.join(', ')}`)
+  }
 }
 
 export async function dbStatus(): Promise<void> {
@@ -91,17 +129,36 @@ export async function dbStatus(): Promise<void> {
   }
 
   const { createDb } = await import('@ogun/core/db')
-  const { sql, close } = createDb(url)
+  const { migrationState } = await import('@ogun/core/migrations')
+  const { db, sql, close } = createDb(url)
   try {
-    const applied = await sql`
+    const tables = await sql`
       select count(*)::int as n from information_schema.tables
       where table_schema = 'public'`
-    const pending = await sql`
-      select count(*)::int as n from information_schema.tables
-      where table_schema = 'drizzle' and table_name = '__drizzle_migrations'`
-    console.log(`  ${bold(String(applied[0]?.n ?? 0))} tables`)
-    if ((pending[0]?.n ?? 0) === 0) {
+    console.log(`  ${bold(String(tables[0]?.n ?? 0))} tables`)
+
+    /**
+     * The schema's own version, which is the question this command was asked and did not
+     * answer: it reported whether the migrations *table* existed, so a database nineteen
+     * migrations behind looked identical to a current one. That is the state every source
+     * poll fails in, with a raw SQL error naming a column, and this is the line that would
+     * have named it as a schema problem in one word.
+     */
+    const state = await migrationState(db)
+    if (state.pending.length > 0) {
+      console.log(
+        yellow(`  ${state.pending.length} migration(s) pending — ${cyan('ogun db migrate')}`),
+      )
+      for (const name of state.pending) console.log(yellow(`    ${name}`))
+    } else if (state.applied === 0) {
       console.log(dim(`  no migrations recorded — ${cyan('ogun db migrate')}`))
+    } else {
+      console.log(dim(`  ${state.applied} migration(s) applied, none pending`))
+    }
+    if (state.ahead > 0) {
+      console.log(
+        yellow(`  ${state.ahead} applied migration(s) are not in this checkout — it is behind`),
+      )
     }
   } finally {
     await close()

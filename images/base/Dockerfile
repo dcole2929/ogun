@@ -97,6 +97,13 @@ ENV CLAUDE_CONFIG_DIR=/home/dev/.claude \
     # unable to reach its model API. Project images inherit this from `FROM ogun/base`
     # and so pick it up on their next rebuild (§4.6).
     OGUN_EGRESS_FORWARDER=1 \
+    # Declares that this image's entrypoint runs a `services.start` the runner hands it.
+    # The runner refuses to send one to an image without this marker, because the failure
+    # is otherwise silent and arrives somewhere else entirely: the command is dropped, the
+    # project's stack never comes up, and the suite fails on a connection error that reads
+    # as a bug in the patch it was gating. Project images inherit it from `FROM ogun/base`
+    # and pick it up on their next rebuild (`services.ts`).
+    OGUN_SERVICES_RUNNER=1 \
     # Findings land here; the runner reads them back through the bind-mount.
     OGUN_OUTPUT_PATH=/workspace/.ogun-out/findings.json
 

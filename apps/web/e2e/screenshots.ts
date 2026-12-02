@@ -86,6 +86,26 @@ type Shot = {
   clip?: { x: number; y: number; width: number; height: number }
 }
 
+/**
+ * Open one source's editor, by name.
+ *
+ * `page.click('text=Edit')` used to do this, because exactly one card had the button —
+ * every other source was a github one, which had no editor. Both kinds are editable now,
+ * so a bare text selector matches several and playwright refuses it in strict mode. The
+ * name is also what the shot is actually about.
+ */
+const edit = async (page: Awaited<ReturnType<typeof open>>['page'], source: string) => {
+  await page
+    .locator('.card')
+    .filter({ hasText: source })
+    .first()
+    .getByRole('button', { name: 'Edit' })
+    .click()
+  await page.waitForSelector('.form')
+}
+
+const editLinear = (page: Awaited<ReturnType<typeof open>>['page']) => edit(page, 'linear-todo')
+
 const SHOTS: Shot[] = [
   {
     name: 'workers',
@@ -116,11 +136,35 @@ const SHOTS: Shot[] = [
     },
   },
   {
+    /**
+     * The listing: four sources, each saying what makes it fire as a grid of terms, and a
+     * failing one whose 900-character detail is a single line with a disclosure after it.
+     *
+     * `fullPage` because there are four cards now and the one this change is most about —
+     * the failing source — is the third of them.
+     */
     name: 'sources',
     path: '/sources',
+    fullPage: true,
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.waitForSelector('.card')
+      await page.waitForSelector('.conditions')
+    },
+  },
+  {
+    /** The same failing source with its disclosure open: the detail, the remedy, the polls. */
+    name: 'source-failure-open',
+    path: '/sources',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page
+        .locator('.card')
+        .filter({ hasText: 'linear-escalations' })
+        .first()
+        .locator('.source-why button')
+        .click()
+      await page.waitForSelector('.source-panel')
     },
   },
   {
@@ -128,8 +172,20 @@ const SHOTS: Shot[] = [
     path: '/sources',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
-      await page.waitForSelector('.form')
+      await editLinear(page)
+    },
+  },
+  {
+    /**
+     * The editor a github source did not have. Repositories, one label, and the branch
+     * prefix with the sentence that says what it is for rather than what it is.
+     */
+    name: 'source-editing-github',
+    path: '/sources',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await edit(page, 'pr-feedback')
     },
   },
   {
@@ -143,8 +199,7 @@ const SHOTS: Shot[] = [
     path: '/sources',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
-      await page.waitForSelector('.form')
+      await editLinear(page)
       // The statuses picker, which is the one narrowed by the teams above it.
       await page.click('.field:has(> .field-label:text-is("Statuses")) input')
       await page.waitForSelector('.picker-list')
@@ -160,7 +215,7 @@ const SHOTS: Shot[] = [
     linearOptions: 'unreachable',
     act: async (page) => {
       await page.selectOption('.scope select', 'ogun')
-      await page.click('text=Edit')
+      await editLinear(page)
       await page.waitForSelector('.note')
     },
   },
@@ -266,6 +321,23 @@ const SHOTS: Shot[] = [
     path: '/runs/run-published',
     now: '2026-10-16T15:00:00.000Z',
     routes: { '/api/runs/run-published': RUN_PUBLISHED },
+  },
+  {
+    /**
+     * The other reader of a source's conditions, expanded.
+     *
+     * Coverage renders them as one line inside a sentence, from the same pairs the cards
+     * lay out as a grid — so this shot is where the two are checked against each other.
+     * The poll history under it is the same component the Sources disclosure opens.
+     */
+    name: 'coverage-source',
+    path: '/coverage',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page.locator('tr:has-text("linear-escalations")').first().click()
+      await page.waitForSelector('table table')
+    },
   },
   {
     name: 'skills-scoped',

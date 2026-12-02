@@ -592,6 +592,33 @@ export const isGithubConditions = (c: SourceConditions): c is GithubConditions =
   'repos' in c
 
 /**
+ * What the editor sends back for one source.
+ *
+ * `kind` travels with it, which it did not when there was only a Linear editor. The route
+ * replaces the whole source node rather than setting keys one at a time (see its own
+ * note), so it has to write a `kind:` line — and the only honest value for it is the kind
+ * of the source the form just read. Guessing it from the conditions on the server would be
+ * a second answer to a question the client already knows, in the half that cannot see the
+ * form.
+ *
+ * An intersection with a union rather than one flat shape, so the pairing is the
+ * compiler's problem: `{ kind: 'github', conditions: { team, status … } }` does not
+ * typecheck here and therefore cannot reach a route that would have refused it.
+ */
+export type SourceEdit = {
+  cycle: string
+  pollMinutes: number
+  maxPerPoll: number
+  maxPages: number
+  enabled: boolean
+  /** Compare-and-swap token, so two tabs cannot silently clobber each other. */
+  expectedHash?: string
+} & (
+  | { kind: 'linear'; conditions: LinearConditions }
+  | { kind: 'github'; conditions: GithubConditions }
+)
+
+/**
  * What the workspace calls its own teams, statuses and labels.
  *
  * `reachable` is the field to read first. The lists are always present and always the
@@ -698,19 +725,7 @@ export const api = {
       `/api/projects/${slug}/sources`,
     ),
   /** Write a source back to `.ogun/config.yaml`. Returns every source, freshly read. */
-  saveSource: (
-    slug: string,
-    name: string,
-    body: {
-      cycle: string
-      pollMinutes: number
-      maxPerPoll: number
-      maxPages: number
-      enabled: boolean
-      conditions: SourceConditions
-      expectedHash?: string
-    },
-  ) =>
+  saveSource: (slug: string, name: string, body: SourceEdit) =>
     json<{ sources: SourceReport[]; config: { path: string; hash: string } }>(
       `/api/projects/${slug}/sources/${name}`,
       {

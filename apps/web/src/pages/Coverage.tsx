@@ -4,7 +4,7 @@ import { Link } from 'react-router'
 import { api, type SourceEmission, type SourceReport } from '../api.ts'
 import { Empty, exact, Page, Pill, when } from '../ui.tsx'
 import { useProjectScope } from '../scope.tsx'
-import { ConditionSummary } from './Sources.tsx'
+import { ConditionSummary, gistOf, PollHistory } from './Sources.tsx'
 
 /**
  * The coverage ledger (principle 6).
@@ -361,8 +361,13 @@ function Sources({
                       source switched on this morning that is the expected state, not news. */}
                   {s.health.lastEmittedAt ? when(s.health.lastEmittedAt) : '—'}
                 </td>
+                {/* The gist, by the same rule the Sources page cuts it: a 900-character
+                    SQL error in a table cell is twenty lines tall and pushes every other
+                    source off the screen. The row opens onto the whole of it. */}
                 <td className="muted" style={{ maxWidth: 380, fontSize: 12 }}>
-                  {s.health.detail ?? SOURCE_MEANING[s.health.state] ?? ''}
+                  {s.health.detail
+                    ? gistOf(s.health.detail)
+                    : (SOURCE_MEANING[s.health.state] ?? '')}
                 </td>
               </tr>
               {open === s.id && (
@@ -433,47 +438,17 @@ function SourceDetail({ source }: { source: SourceReport }) {
         </p>
       )}
 
-      {source.polls.length === 0 ? (
-        <p className="muted" style={{ margin: 0 }}>no polls recorded</p>
-      ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>When</th>
-              <th>Outcome</th>
-              <th>Seen</th>
-              <th>Admitted</th>
-              <th>Emitted</th>
-              <th>Why</th>
-            </tr>
-          </thead>
-          <tbody>
-            {source.polls.map((p, i) => (
-              <tr key={i}>
-                <td className="muted" title={exact(p.startedAt)}>{when(p.startedAt)}</td>
-                <td>
-                  <Pill value={p.outcome} />
-                  {p.kind && (
-                    <span className="muted" style={{ fontSize: 11, marginLeft: 6 }}>
-                      {p.kind}
-                    </span>
-                  )}
-                </td>
-                <td className="muted">{p.seen}</td>
-                <td className="muted">{p.admitted}</td>
-                <td className="muted">
-                  {p.emitted}
-                  {/* Trimmed is work queued behind `maxPerPoll`, not work lost — the next
-                      poll takes it. Shown because "emitted 3" beside a backlog of 40 is a
-                      different situation from "emitted 3" beside nothing. */}
-                  {p.trimmed > 0 && <span> (+{p.trimmed} held)</span>}
-                </td>
-                <td className="muted" style={{ maxWidth: 420 }}>{p.detail ?? ''}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      {/* The whole failure, which the row above only carries the first line of. Rendered
+          here rather than in the cell for the reason it is a disclosure at all: this one
+          is 900 characters of SQL and its parameters. */}
+      {source.health.detail && source.health.detail !== gistOf(source.health.detail) && (
+        <p className="source-detail">{source.health.detail}</p>
       )}
+
+      {/* The same table the Sources page opens under a failing row, from the same
+          component: two renderings of one poll history are two things that can disagree
+          about when a source last worked. */}
+      <PollHistory polls={source.polls} />
     </div>
   )
 }

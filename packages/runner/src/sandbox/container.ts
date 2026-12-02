@@ -2,7 +2,12 @@ import { existsSync } from 'node:fs'
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { resolveEgressAllow, type ConnectedApp, type EgressPolicy } from '@ogun/core'
+import {
+  resolveEgressAllow,
+  SERVICES_START_ENV,
+  type ConnectedApp,
+  type EgressPolicy,
+} from '@ogun/core'
 import {
   CA_CONTAINER_PATH,
   connectionStubs,
@@ -123,6 +128,21 @@ export type ContainerOptions = SandboxSpec & {
 export const GUEST_WORKSPACE = '/workspace'
 
 /**
+ * The `ENV` marker that says an image's entrypoint knows how to run a declared
+ * `services.start`.
+ *
+ * The same device `OGUN_EGRESS_FORWARDER` is, for the same failure: an image built before
+ * this existed would be handed the command and ignore it, and the symptom arrives much
+ * later and points somewhere else — a suite that cannot reach a database, blamed on the
+ * patch it was gating. Checked rather than assumed, because a project image is a snapshot
+ * pinned when the project was added and nothing forces a rebuild.
+ *
+ * Project images inherit it from `FROM ogun/base`, so the refusal below is telling you to
+ * rebuild, which is the actual fix.
+ */
+const SERVICES_IMAGE_MARKER = 'OGUN_SERVICES_RUNNER'
+
+/**
  * Where the placeholder credential files are staged before being mounted.
  *
  * Under `tmpdir()` rather than the job's scratch directory for the same reason the old
@@ -221,6 +241,28 @@ export function createContainerSandbox(opts: ContainerOptions): Sandbox {
       if (!(await imageExists(image))) {
         throw new Error(
           `image ${image} is not present — build it with \`ogun image build\` before running`,
+        )
+      }
+      /**
+       * Refuse an image that would silently drop the project's declared startup.
+       *
+       * Before the egress checks and before anything is staged, because this is the
+       * cheapest refusal available and the one whose consequence is least visible: every
+       * other misconfiguration here fails loudly inside the container, and this one fails
+       * by a stack quietly not existing. A run that proceeded would spend a modifier's
+       * whole round producing a patch, then fail its suite on a connection error.
+       */
+      if (
+        opts.servicesStart !== undefined &&
+        !(await imageDeclares(image, SERVICES_IMAGE_MARKER))
+      ) {
+        throw new Error(
+          `image ${image} was built before \`services:\` and would ignore the start command ` +
+            `this project declares (\`${opts.servicesStart}\`) — so its stack would never ` +
+            'come up and the suite would fail on whatever it could not connect to. Rebuild ' +
+            'it with `ogun image build` (and `ogun image build .` for a project image), or ' +
+            'remove the `services:` block from .ogun/config.yaml and keep starting the ' +
+            'stack from the image\'s own entrypoint',
         )
       }
       if (opts.egress === 'open') {
@@ -760,8 +802,41 @@ export function buildRunArgs(opts: ContainerOptions, image: string): string[] {
    * this existed, which checks nothing, keeps starting its stack either way. The signal
    * can only ever take services away from a job that said it does not need them, which
    * is what makes it safe to ship ahead of any image that reads it.
+   *
+   * Still sent, now that `services.start` exists, and deliberately not made conditional on
+   * it. The two are independent: a project mid-migration has both an entrypoint that
+   * checks this variable and a `services:` block, and switching this off for it would
+   * start the stack on exactly the containers that asked to go without one. A project
+   * finishes the migration by deleting the check from its entrypoint, at which point this
+   * variable reaches an image that ignores it — which costs nothing and is the same thing
+   * it does for every project that never had one.
    */
   if (opts.services === false) args.push('--env', 'OGUN_PROJECT_SERVICES=0')
+
+  /**
+   * The project's declared startup, for the jobs Ogun decided need it (`services.ts`).
+   *
+   * One variable carrying a command rather than a flag asking an image to run one it
+   * already has. The container's entrypoint runs this and nothing else: a job that was not
+   * given it starts no stack, whatever the image would have done on its own, so "did this
+   * job skip the stack" is answerable from this argument list rather than from a shell
+   * script in somebody's repository.
+   *
+   * Pushed here, with Ogun's own variables and after the project's `env:` block, because
+   * `docker run` takes the last `--env` for a name. A project able to set this itself would
+   * be answering *whether* its services start, which is the half of the question the host
+   * keeps.
+   *
+   * Sent to the verification container too — `verificationOptions` keeps it, and that is
+   * not an oversight. The suite is the thing that needs the stack most, it runs in its own
+   * `docker run`, and a container that started nothing is a container where
+   * `tests.command` cannot connect. The cost is that the stack comes up twice per job,
+   * once for the agent and once for the gate, which is exactly what a project entrypoint
+   * doing this itself costs today.
+   */
+  if (opts.servicesStart !== undefined) {
+    args.push('--env', `${SERVICES_START_ENV}=${opts.servicesStart}`)
+  }
 
   args.push(image)
   return args

@@ -138,6 +138,31 @@ test('a job whose budget is already spent fails the gate without starting a suit
 })
 
 /**
+ * A suite that never ran because the project's stack did not come up, told apart from a
+ * suite that ran and was red (`services.ts`).
+ *
+ * `ran: false` is the half that matters, and it is not bookkeeping. A red suite is evidence
+ * against the diff: it buys a retry round, and the round has something to fix. A stack that
+ * failed to start is evidence about the machine, and a second round would spend the rest of
+ * the budget reproducing it — so the two have to be distinguishable here, where
+ * `retryDecision` reads them. The sentence matters for the same reason in the other
+ * direction: told "your suite is failing", a person reads a diff that is very likely fine.
+ */
+test('a stack that did not start is an unproved patch, not a red suite', async () => {
+  const { sandbox } = sandboxThat({
+    code: 97,
+    stderr: "ogun-entrypoint: the project's `services.start` command failed: .ogun/stack.sh up",
+  })
+  const verdict = await modifierGate(sandbox)
+
+  const gate = verdict.gates.find((g) => g.name === 'tests')
+  assert.equal(gate?.passed, false, 'nothing was proved, so nothing passes')
+  assert.match(gate?.detail ?? '', /services\.start/)
+  assert.match(gate?.detail ?? '', /never run/)
+  assert.deepEqual(verdict.tests, { ran: false, passed: false })
+})
+
+/**
  * The runner refuses such a job before the agent starts and admission refuses it before
  * dispatch, so this is the third line of the same answer. It is here because it is the
  * last one: if the other two are ever bypassed, a missing command must still not read as

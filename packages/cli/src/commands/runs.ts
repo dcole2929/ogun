@@ -1,3 +1,4 @@
+import { isProjectImageLabel } from '@ogun/core'
 import { bold, cyan, dim, fail, outcomeColor, table, yellow } from '../output.ts'
 import { authHeaders } from '../auth.ts'
 
@@ -84,6 +85,12 @@ export async function trigger(args: string[], serverUrl: string): Promise<void> 
           `no runner advertises ${(j.missing ?? []).join(', ')}, so nothing will claim this`,
         )}`,
       )
+      // The one label with a different fix, named rather than left to the reader: a
+      // `project-image:` label is an image nobody has built, and the answer is a build on
+      // the runner rather than anything about labels.
+      if ((j.missing ?? []).some(isProjectImageLabel)) {
+        console.log(dim('  `ogun image build .` in that project\'s checkout on the runner'))
+      }
     } else if (j.reach === 'offline') {
       // Different, and not a warning: the machine exists and is asleep. It runs when the
       // machine comes back, which is what an unattended fleet is supposed to do.

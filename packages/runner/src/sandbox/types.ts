@@ -16,10 +16,31 @@ export type SandboxSpec = {
    * Two different authors, two different lifetimes, one map would be the place they got
    * confused.
    *
-   * Undefined means yes — see `claimedJobSchema.services` for why absence has to read
-   * that way round.
+   * Undefined means yes, and has to: this becomes `OGUN_PROJECT_SERVICES=0` and nothing
+   * else, read by a hand-written project entrypoint as `${OGUN_PROJECT_SERVICES:-1}`, so
+   * an absent variable and an older runner say the same thing — start as usual. See
+   * `buildRunArgs`.
+   *
+   * The deprecated half of this pair. It asks an image to honour a convention, which
+   * `servicesStart` below replaces with a declaration Ogun runs itself; it stays because
+   * images in the field read it today and a project with no `services:` block has to keep
+   * behaving exactly as it does now.
    */
   services?: boolean
+  /**
+   * The project's own `services.start`, for a job that is supposed to have the stack —
+   * and absent for every job that is not.
+   *
+   * That absence is the feature. `services` above can only ever *withhold* a stack from an
+   * image that checks a variable; this one is the command itself, so a container that was
+   * not given it has nothing to start and no check to get wrong. Ogun decides whether, the
+   * project declares how (`services.ts`).
+   *
+   * Set by the pipeline from the blob at the pinned base, never from the workspace: this is
+   * a command the host causes to run inside the container, and the tree the agent writes to
+   * is not allowed to choose it.
+   */
+  servicesStart?: string
   env?: Record<string, string>
 }
 

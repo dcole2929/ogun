@@ -91,6 +91,19 @@ export async function startCycleRun(
   const skillPrompts = await resolveSkillPrompts(db, cycle.projectId)
 
   /**
+   * The slug, because a modifier's requirements name this project's image
+   * (`projectImageLabel`) and the slug is the only key both ends can see — the control
+   * plane stores it, the runner advertises it, and neither has a filesystem opinion in
+   * common (see `projectImage`).
+   *
+   * A throw rather than a fallback. Every other read here is keyed on the same
+   * `projectId`, so a cycle whose project has gone is a graph that cannot be run at all;
+   * defaulting the slug would quietly stamp a requirement no machine could ever match.
+   */
+  const project = await db.query.projects.findFirst({ where: eq(projects.id, cycle.projectId) })
+  if (!project) throw new Error(`cycle ${cycle.id} belongs to no project`)
+
+  /**
    * Established once, here, and only when the graph actually contains a modifier.
    *
    * Once because it is a property of the project rather than of a node, and here because
@@ -185,12 +198,23 @@ export async function startCycleRun(
            * reason `prompt` and `workerName` are: the claim query is a single statement
            * against `jobs`, and a run's requirements must be the ones it was created
            * with rather than whatever `ogun project sync` wrote since.
+           *
+           * `permissions` and `bootstrap:` are here because a modifier that runs in the
+           * project's image requires a machine that has built it, and those two are what
+           * decide whether this worker is one (`needsProjectImage`). Both come from the
+           * same places admission reads them from, so the queue and the refusal cannot
+           * disagree about what kind of worker this is.
            */
-          requires: workerRequirements({
-            runtime: worker.runtime as WorkerConfig['runtime'],
-            sandbox: worker.sandbox as WorkerConfig['sandbox'],
-            ...requiresOf(worker.config),
-          }),
+          requires: workerRequirements(
+            {
+              runtime: worker.runtime as WorkerConfig['runtime'],
+              sandbox: worker.sandbox as WorkerConfig['sandbox'],
+              permissions: worker.permissions as WorkerConfig['permissions'],
+              ...bootstrapOf(worker.config),
+              ...requiresOf(worker.config),
+            },
+            project.slug,
+          ),
           state,
         })
         .returning()
