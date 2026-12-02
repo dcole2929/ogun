@@ -112,6 +112,13 @@ directory name — that is the name the runner looks the image up by, so buildin
 git worktree or a clone kept under a different name would otherwise produce an image no
 job ever asks for. `--name <slug>` overrides it, the same way `ogun project add` does.
 
+Until it is built, that project's modifier jobs are not offered to this machine at all:
+the runner advertises `project-image:<slug>` for each project image it holds, and such a
+job requires it (§4.5, §4.6). So the work waits and is reported as waiting — by
+`ogun project sync`, by `ogun runner doctor` beside the checkout, by the Runs page, and by
+the response to a manual trigger — rather than being claimed and failed from inside the
+sandbox.
+
 Touches: Docker.
 
 ---
