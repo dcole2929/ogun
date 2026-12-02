@@ -11,6 +11,8 @@ import {
   LinearOAuthError,
   LINEAR_ACTOR,
   LINEAR_SCOPES,
+  LINEAR_WRITE_SCOPES,
+  scopesToRequest,
   isSecretName,
   linkApplication,
   linkGithubApplication,
@@ -30,6 +32,30 @@ import type { Env } from '../context.ts'
 import { secretWriteTransport } from '../auth.ts'
 
 const { projects } = schema
+
+/**
+ * `write` off a request body as a boolean, or `undefined` for a value that is neither true
+ * nor false nor absent.
+ *
+ * `=== true` rather than truthiness, and refused rather than coerced, because this value
+ * decides what a workspace admin is about to approve on a consent screen. A body saying
+ * `"write": "no"` must not be read as a request for write scopes on the strength of a
+ * non-empty string being truthy — the wrong answer here is a permission granted by a typo,
+ * and it is granted for thirty days.
+ *
+ * It answers "was it asked for" rather than "which scopes", because the two routes that need
+ * it resolve the scopes differently: the browserless connect hands the decision to
+ * `connectWithAppToken`, which resolves it against the project's stored grant, while the
+ * consent flow has to fix a set now because it goes into an authorization URL built here. A
+ * helper that returned scopes would have to pick one of those for the caller that did not
+ * want it.
+ */
+const writeAsked = (write: unknown): boolean | undefined =>
+  write === undefined || write === false ? false : write === true ? true : undefined
+
+const SCOPE_FLAG_ERROR =
+  '"write" selects the scopes the authorization asks for and must be true or false. ' +
+  'Nothing was stored.'
 
 /**
  * Connecting a project to Linear as an application (ADR-0014, amended).
@@ -186,6 +212,25 @@ type PendingAuthorization = {
   redirectUri: string
   clientId: string
   clientSecret: string
+  /**
+   * The scopes the authorization URL asked for, carried so the exchange can record them if
+   * Linear's token response does not.
+   *
+   * It is here for the same reason `redirectUri` is: both are values the authorization used
+   * that the exchange has to agree with, and neither can be recomputed afterwards from the
+   * store. `finishConnection` falls back to the requested set when `tokens.scopes` is empty,
+   * and without this the consent flow had nothing to fall back *to* — so a `--write`
+   * authorization against a workspace whose response omits `scope` recorded a grant as
+   * `['read']`.
+   *
+   * That mattered in the direction that costs something. The grant really can write, and
+   * `linearConnection` decides whether a *sandbox* may hold a token by reading those
+   * recorded scopes: a write-capable token filed as read-only is one the gateway would
+   * splice into a container, which is the exact outcome that refusal exists to prevent. The
+   * sandbox gate is an allowlist now and refuses an empty scope set outright, so this is the
+   * second of two independent fixes for one hole rather than the only one.
+   */
+  scopes: readonly string[]
   createdAt: number
 }
 
@@ -324,8 +369,17 @@ oauthRoutes.post('/linear/connect/:project', async (c) => {
     // The parser quotes a window of its source, and the source is a client secret.
     return c.json({ error: 'the request body was not valid JSON. Nothing was stored.' }, 400)
   }
-  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown }
+  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown; write?: unknown }
   const supplied = fields.clientId !== undefined || fields.clientSecret !== undefined
+
+  /**
+   * `write` is accepted here and not only on the consent flow, so that the two mechanisms
+   * reach the same scopes over HTTP. There is no control in the Settings page for it yet, so
+   * the UI simply does not send it and this project connects read-only exactly as before —
+   * which is the direction it is safe to default in.
+   */
+  const wantsWrite = writeAsked(fields.write)
+  if (wantsWrite === undefined) return c.json({ error: SCOPE_FLAG_ERROR }, 400)
 
   let credentials: { clientId: string; clientSecret: string; redirectUri: string }
   if (supplied) {
@@ -375,7 +429,20 @@ oauthRoutes.post('/linear/connect/:project', async (c) => {
 
   let connection: LinearConnection
   try {
-    connection = await connectWithAppToken(project, 'linear', credentials)
+    /**
+     * `scopes` only when `write` was asked for, and `{}` otherwise rather than the read set.
+     *
+     * Passing `LINEAR_SCOPES` explicitly would read as "no opinion" and mean the opposite:
+     * it would override `scopesToRequest`'s carry-forward and quietly narrow a project that
+     * had been connected with writes, which is the failure that function exists to stop.
+     * Absent is how a caller says it has no opinion.
+     */
+    connection = await connectWithAppToken(
+      project,
+      'linear',
+      credentials,
+      wantsWrite ? { scopes: LINEAR_WRITE_SCOPES } : {},
+    )
   } catch (err) {
     if (!(err instanceof LinearOAuthError)) throw err
     /**
@@ -578,8 +645,23 @@ oauthRoutes.post('/linear/start/:project', async (c) => {
     // The parser quotes a window of its source, and the source is a client secret.
     return c.json({ error: 'the request body was not valid JSON. Nothing was stored.' }, 400)
   }
-  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown }
+  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown; write?: unknown }
   const supplied = fields.clientId !== undefined || fields.clientSecret !== undefined
+
+  const wantsWrite = writeAsked(fields.write)
+  if (wantsWrite === undefined) return c.json({ error: SCOPE_FLAG_ERROR }, 400)
+  /**
+   * The scopes this authorization will ask for, fixed now because they go into the URL.
+   *
+   * `write` widens; absent carries the project's existing scopes forward, which is the same
+   * rule `connectWithAppToken` applies and for the same reason — a re-consent run to renew a
+   * lapsed token must not quietly hand back a narrower grant than the one it replaced. The
+   * browserless path can defer this to core; this one cannot, because an authorization URL is
+   * built here and spent in a browser.
+   */
+  const asked = wantsWrite
+    ? LINEAR_WRITE_SCOPES
+    : ((await scopesToRequest(project, 'linear', undefined)) ?? LINEAR_SCOPES)
 
   let credentials: { clientId: string; clientSecret: string; redirectUri: string }
   if (supplied) {
@@ -681,15 +763,25 @@ oauthRoutes.post('/linear/start/:project', async (c) => {
     redirectUri: credentials.redirectUri,
     clientId: credentials.clientId,
     clientSecret: credentials.clientSecret,
+    // The same set the URL below asks for, so the exchange cannot disagree with the consent
+    // screen the operator is about to read.
+    scopes: asked,
   })
   return c.json({
     authorizeUrl: authorizationUrl({
       clientId: credentials.clientId,
       redirectUri: credentials.redirectUri,
       state,
+      scopes: asked,
     }),
     redirectUri: credentials.redirectUri,
-    scopes: [...LINEAR_SCOPES],
+    /**
+     * What was asked for, which the CLI prints above the URL it is about to open. Nothing
+     * here is a claim about what was *granted* — that is read off the token response in
+     * `finishConnection` and reported by `connected` on the exchange, because a workspace
+     * admin can approve less than this.
+     */
+    scopes: [...asked],
     actor: LINEAR_ACTOR,
     expiresInMs: STATE_TTL_MS,
   })
@@ -986,6 +1078,8 @@ async function completeAuthorization(input: {
   redirectUri: string
   clientId: string
   clientSecret: string
+  /** What the authorization asked for, off the pending entry. See its doc comment. */
+  scopes: readonly string[]
 }): Promise<Completion> {
   let tokens
   try {
@@ -1023,6 +1117,12 @@ async function completeAuthorization(input: {
       method: 'authorization_code',
     },
     tokens,
+    /**
+     * What the authorization asked for, so that a token response carrying no `scope` records
+     * the requested set rather than defaulting to `read`. See `PendingAuthorization.scopes`
+     * for which direction that failed in.
+     */
+    { scopes: input.scopes },
   )
   offered.delete(input.project)
   lastFailure.delete(input.project)

@@ -549,9 +549,9 @@ default when `ogun project` is given no subcommand.
 ### `ogun connect | connect list | disconnect`
 
 ```
-ogun connect <integration> --app [--as <name>] [--project <slug>] [field=value …]
-ogun connect <integration> --app --link <name> [--project <slug>]
-ogun connect <integration> --consent [field=value …]
+ogun connect <integration> --app [--as <name>] [--write] [--project <slug>] [field=value …]
+ogun connect <integration> --app --link <name> [--write] [--project <slug>]
+ogun connect <integration> --consent [--write] [field=value …]
 ogun connect <integration> --api-key [<key>] [--replace] [--project <slug>]
 ogun connect list [--project <slug>]
 ogun disconnect <integration> [--project <slug>] [--keep-application]
@@ -575,9 +575,9 @@ integration becomes a new argument rather than a whole new command tree.
   by signing a fresh one, and Ogun gets a login of its own (`<app>[bot]`) rather than being
   indistinguishable from whoever issued a token.
 - **`--api-key [<key>]`** — one personal key, and no application. Everything Ogun does, it
-  does **as you**, and once write-back lands every comment it posts appears under your name on
-  a board other people make decisions from. The fallback for an account where you cannot
-  register an application at all.
+  **reads** as you — and Ogun will not *write* with one at all. Linear attributes every write
+  to the key's owner by name, so write-back refuses a personal key and needs `--app --write`;
+  a key remains the fallback for an account where you cannot register an application at all.
 
 It was called `--oauth`, and the rename matters rather than being tidier. That flag justified
 itself on the grounds that *"an application registered in the provider always means a client
@@ -596,6 +596,47 @@ a workspace admin to approve it, and it is the one shape that needs the control 
 — its CSRF nonce lives in that process and its callback is delivered to it. `--api-key
 --consent` is refused: an api key has nobody to approve anything. So is `github --consent`: an
 App authenticating as itself has nobody to ask.
+
+#### `--write`, and what it turns off
+
+`ogun connect linear --write` asks Linear for the scopes a run needs to write back to the
+ticket it came from: `read,comments:create,issues:create`. Without it a connection is
+read-only, which is what every connection was before write-back existed and what every
+connection still is unless somebody asks.
+
+**It is three scopes and deliberately not `write`.** Linear's own advice is *"if your
+application only needs to create comments, use a more targeted scope"*, and the whole of what
+Ogun writes is a comment, a status and a child issue. The surprise is the second scope:
+**moving a card's status is `issues:create`**, because Linear's description of that scope is
+"creating *and updating* issues" and there is no `issues:update` or `issues:write` anywhere in
+their set. A reader guessing from the names would conclude a status move needs the broad
+`write` scope and would ask a workspace admin for everything that person can do in order to
+change one column.
+
+**It turns off the sandbox's Linear connection for that project.** A worker that declares
+`connections: [linear]` has the project's real token spliced into its requests by the gateway,
+and the gateway deliberately does not tell a query from a mutation — so a write-capable grant
+there would let an agent reading an attacker-authored ticket body comment on any ticket in the
+workspace and move any card. Ogun writes host-side instead, after the container exits, to the
+run's own ticket only. The runner injects a grant **only when it can prove it is read-only**
+and says so on every job that asked for one — an allowlist rather than a check for the write
+scopes this build happens to know about, because Linear's set also contains `timeSchedule:write`
+and `admin` and a grant whose scopes were never recorded says nothing about what it can do. A
+token's scopes cannot be narrowed once it is minted, so a project that needs both would need
+two grants, which does not exist yet.
+
+**A reconnect never narrows a grant.** `ogun connect linear` with no flags carries the
+project's existing scopes forward — a renewal already did, and a reconnect that did not would
+take write-back away from a project whose client secret was rotated, with the first evidence
+being a refused write at 3am. Narrowing is `ogun disconnect linear && ogun connect linear`,
+which is two commands on purpose. `--write` on a `--api-key` connect is refused: a personal key
+has no scopes to ask for, and Ogun will not write with one anyway, because Linear attributes
+every write to its owner by name.
+
+What was *granted* is what `connect` prints and what `connect list` shows in the **VIA**
+column as `app token + writes` — never what was requested. A workspace admin can approve less
+than was asked for, and a command that reported its own request would promise a capability the
+grant does not have.
 
 #### the fields are `key=value`, and there are no per-provider flags
 

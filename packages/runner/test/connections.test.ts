@@ -184,12 +184,19 @@ test('the store is re-read past the ttl, so a renewal reaches a running job', as
 })
 
 /**
- * A control plane rewriting `config.json` writes into a fresh file and renames it, so a
- * read that lands mid-rename sees nothing at all. Dropping the credential on that would
- * turn an ordinary renewal into a job that lost its connection, reported as "linear is
- * unreachable" — which is exactly the misnaming this whole path is careful about.
+ * A read that told us *nothing* keeps the last good credential. `unreadable` is the only
+ * one: an `EACCES` or an `EIO` is a fact about this moment, and dropping a working
+ * credential over an I/O blip would end a job's connection for a reason nothing records —
+ * reported as "linear is unreachable", which is the misnaming this whole path is careful
+ * about.
+ *
+ * **This used to be asserted of `absent`, on the grounds that a control plane rewriting
+ * `config.json` leaves a window with no file.** It does not: `writeConfigFile` writes a
+ * temporary and `rename`s it, and `rename(2)` is atomic, so a concurrent read sees the old
+ * bytes or the new ones and never nothing. What `absent` actually means is a grant that is
+ * gone — `ogun disconnect linear` while a job is running — which is the case below.
  */
-test('a transient absent read keeps the last good credential rather than dropping it', async () => {
+test('a read that told us nothing keeps the last good credential', async () => {
   let now = 1_000_000
   let answer: ProjectSecret = granted
   const reasons: string[] = []
@@ -200,13 +207,41 @@ test('a transient absent read keeps the last good credential rather than droppin
     onUnavailable: (_app, reason) => reasons.push(reason),
   })
 
-  answer = { state: 'absent' }
+  answer = { state: 'unreadable', reason: 'EIO' }
   now += 6_000
   reader.read()
   await new Promise((resolve) => setImmediate(resolve))
 
   assert.equal(reader.read().linear?.accessToken, 'lin_oauth_real_token')
   assert.equal(reasons.length, 1)
+})
+
+/**
+ * A disconnect mid-job stops the credential at the next read rather than at the end of the
+ * run.
+ *
+ * `disconnectProject` revokes the token at Linear first, so what was retained before this
+ * was usually already dead — and "usually" is not the property a credential boundary is
+ * supposed to have. The revoke is documented as best-effort precisely because Linear may be
+ * unreachable, which is the case where the retained token still worked.
+ */
+test('a grant that was disconnected stops being injected', async () => {
+  let now = 1_000_000
+  let answer: ProjectSecret = granted
+  const reader = await connectionReader('ogun', ['linear'], {
+    ttlMs: 5_000,
+    now: () => now,
+    read: async () => answer,
+    onUnavailable: () => undefined,
+  })
+  assert.equal(reader.read().linear?.accessToken, 'lin_oauth_real_token')
+
+  answer = { state: 'absent' }
+  now += 6_000
+  reader.read()
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(reader.read().linear, undefined)
 })
 
 /**
@@ -225,6 +260,100 @@ test('an expired grant drops the credential it replaced', async () => {
   })
 
   answer = { state: 'granted', grant: grant({ expiresAt: now }), apiKeyIgnored: false }
+  now += 6_000
+  reader.read()
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(reader.read().linear, undefined)
+})
+
+// ── a write-capable grant is the boundary, not a wider permission ──────────
+
+/**
+ * The containment property write-back is built on, asserted at the one place it is enforced.
+ *
+ * A session granted `linear` can issue arbitrary GraphQL against the whole workspace — the
+ * gateway's own header says so, and `connectionRequestRefusal` explicitly declines to tell a
+ * query from a mutation. So the only thing standing between a prompt-injected agent and
+ * every ticket in the workspace is whether the token it is handed can write. Ogun writes
+ * host-side instead (`src/ticket.ts`), and this is what makes that the *only* way it writes.
+ */
+test('a grant that can write is not injectable into a sandbox', () => {
+  for (const scopes of [
+    ['read', 'comments:create'],
+    ['read', 'issues:create'],
+    ['read', 'comments:create', 'issues:create'],
+    // Never requested by anything here, and a hand-edit or a consent screen where somebody
+    // ticked the broad box really does produce it. It covers everything, so it is refused.
+    ['read', 'write'],
+    /**
+     * The three ways a denylist of known write scopes would have let a grant through, and
+     * the reason the gate is an allowlist instead. Every one of these is a grant that can
+     * write and that `linearWritesAllowed` reports nothing for.
+     */
+    // A write scope Linear has and this build's table does not.
+    ['read', 'timeSchedule:write'],
+    ['read', 'admin'],
+    // Case. `config.json` gets hand-edited (§4.5) and a person types `Write`.
+    ['read', 'Write'],
+    // One element holding two scopes, which `parseGrant` keeps without re-splitting.
+    ['read write'],
+    // Nothing recorded at all: the token response carried no `scope`, so what this token
+    // can do is unknown — and unknown is refused at a boundary.
+    [],
+  ]) {
+    const lookup = linearConnection(
+      { state: 'granted', grant: grant({ scopes }), apiKeyIgnored: false },
+      NOW,
+    )
+    assert.equal(lookup.ok, false, `${scopes.join(',')} was injected`)
+    const reason = lookup.ok === false ? lookup.reason : ''
+    // The refusal says where the writes do happen, because "not injectable" on its own
+    // reads as a feature that is missing rather than as one that is somewhere else.
+    assert.match(reason, /host-side/)
+    // And no part of the token is in it.
+    assert.equal(reason.includes('lin_oauth_real_token'), false)
+  }
+})
+
+/**
+ * `read` alone is still injectable, which is the other half of the claim: this refuses a
+ * capability rather than the connection.
+ */
+test('a read-only grant is unaffected by the write refusal', () => {
+  const lookup = linearConnection(
+    { state: 'granted', grant: grant({ scopes: ['read'] }), apiKeyIgnored: false },
+    NOW,
+  )
+  assert.equal(lookup.ok, true)
+})
+
+/**
+ * A grant that *becomes* write-capable mid-job stops flowing immediately.
+ *
+ * `connectionReader` keeps the last good credential across an inconclusive read, which is
+ * right for a control plane's write-and-rename. It must not be right for this: an operator
+ * running `ogun connect linear --write` while a thirty-minute job is in flight would
+ * otherwise leave that job carrying an injectable token for the rest of its run — and the
+ * boundary this refusal draws would hold everywhere except the window somebody actually
+ * changed something in.
+ */
+test('a grant that gains write scopes drops the credential it replaced', async () => {
+  let now = 1_000_000
+  let answer: ProjectSecret = granted
+  const reader = await connectionReader('ogun', ['linear'], {
+    ttlMs: 5_000,
+    now: () => now,
+    read: async () => answer,
+    onUnavailable: () => undefined,
+  })
+  assert.equal(reader.read().linear?.accessToken, 'lin_oauth_real_token')
+
+  answer = {
+    state: 'granted',
+    grant: grant({ scopes: ['read', 'comments:create'] }),
+    apiKeyIgnored: false,
+  }
   now += 6_000
   reader.read()
   await new Promise((resolve) => setImmediate(resolve))

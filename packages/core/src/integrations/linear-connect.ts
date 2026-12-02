@@ -20,10 +20,12 @@ import {
   visibleTeams,
   LINEAR_ACTOR,
   LINEAR_SCOPES,
+  linearWritesAllowed,
   type Fetch,
   type LinearGrantType,
   type LinearIdentity,
   type LinearTeam,
+  type LinearWrite,
 } from './linear-oauth.ts'
 
 /**
@@ -111,6 +113,16 @@ export type LinearConnection = {
   scopes: string[]
   /** What Linear says it is, never what was asked for. */
   actor: string
+  /**
+   * What this grant can write back to a ticket, derived from the scopes Linear *granted*.
+   *
+   * On the connection rather than left to the caller to work out, because both surfaces
+   * print it and the question an operator is really asking when they run `--write` is "did
+   * it work" — which is not "did the command exit zero". A workspace admin can approve a
+   * narrower install than was requested, and the only honest answer comes from the
+   * response. Empty is the ordinary case: a connect that did not ask for writes.
+   */
+  writes: LinearWrite[]
   workspace?: string
   /**
    * The teams this token can actually read, asked once and never stored.
@@ -153,6 +165,23 @@ export type ConnectDeps = {
    * with the account it describes.
    */
   as?: string
+  /**
+   * The scopes to ask Linear for, overriding `LINEAR_SCOPES` — `--write`.
+   *
+   * On `ConnectDeps` beside `as` rather than as a positional argument because it is the
+   * same kind of thing: an override an operator supplies at one of two surfaces, absent
+   * almost everywhere, and wrong to make every caller pass.
+   *
+   * **Absent does not mean `read`** — it means "whatever this project already has, else
+   * `read`", which `scopesToRequest` resolves. That distinction is the whole of why this is
+   * optional rather than defaulted: a caller that passed the read set to mean "I have no
+   * opinion" would narrow a grant every time somebody reconnected for an unrelated reason.
+   *
+   * It is what is *requested*. What a grant can do is `Grant.scopes`, which is what Linear
+   * granted — see `linearWritesAllowed`, which every surface asks instead of believing
+   * this.
+   */
+  scopes?: readonly string[]
 }
 
 /**
@@ -187,9 +216,18 @@ export async function connectWithAppToken(
   credentials: { clientId: string; clientSecret: string; redirectUri: string },
   deps: ConnectDeps = {},
 ): Promise<LinearConnection> {
+  /**
+   * Resolved here rather than taken straight off `deps`, because this function is the door
+   * every browserless connect goes through — a first connect, a reconnect, a `--link`, and
+   * the Settings page's reuse. One resolution means a reconnect cannot narrow a grant from
+   * any of them. See `scopesToRequest`.
+   */
+  const scopes = await scopesToRequest(projectSlug, provider, deps.scopes, deps.path)
+
   const tokens = await appTokenGrant({
     clientId: credentials.clientId,
     clientSecret: credentials.clientSecret,
+    ...(scopes ? { scopes } : {}),
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.tokenUrl ? { tokenUrl: deps.tokenUrl } : {}),
   })
@@ -199,7 +237,9 @@ export async function connectWithAppToken(
     provider,
     { ...credentials, method: 'client_credentials' },
     tokens,
-    deps,
+    // The resolved set, so `finishConnection`'s fallback for a workspace that reports no
+    // scopes records what was actually asked for rather than the default.
+    { ...deps, ...(scopes ? { scopes } : {}) },
   )
 }
 
@@ -260,8 +300,62 @@ export async function linkApplication(
       clientSecret: app.clientSecret.expose(),
       redirectUri: app.redirectUri,
     },
+    // Scopes are not decided here. `connectWithAppToken` carries this project's existing
+    // ones forward when the caller named none, which is one implementation for all four
+    // doors rather than a copy in each.
     { ...deps, as: name },
   )
+}
+
+/**
+ * The scopes a connect should ask Linear for: what the caller asked for, else what this
+ * project already has.
+ *
+ * ### The silent narrowing this exists to stop
+ *
+ * A renewal preserves scopes — `usableGrant` re-mints with `grant.scopes`. A *reconnect* did
+ * not: it had no grant to read them from and fell through to `LINEAR_SCOPES`. So a project
+ * connected with `--write` and then reconnected for any unrelated reason — a rotated client
+ * secret, an operator proving the connection still works, the Settings page's reuse button —
+ * came back read-only, and the first evidence would be a write-back refused at 3am against a
+ * grant that was fine yesterday. Nothing in either command's output mentioned a scope.
+ *
+ * It is the same failure `reuseLinked` refuses one layer out, in the same direction: a
+ * reconnect that looks like a renewal and is quietly a reduction in reach. There it is a
+ * refusal, because switching a consent grant to client credentials is a choice only a person
+ * can make. Here it is carried forward, because there is no choice to make — the caller said
+ * nothing about scopes, so the answer that surprises nobody is the one they already had.
+ * Narrowing stays available and stays deliberate: `ogun disconnect` and connect again.
+ *
+ * ### An empty set is never what is asked for
+ *
+ * `Grant.scopes` is "as granted, not as requested" and is documented as empty "where the
+ * provider reports none" — which happens when a token response carries no `scope` field at
+ * all. (Not, as this comment first said, because of Linear's pre-Dec-2023 applications:
+ * `scopesFrom` accepts both the space-delimited string and the array those return, so
+ * neither yields an empty set.) So an empty array is an absence of evidence rather than a
+ * grant of nothing, and `scope` is a parameter Linear requires — asking for nothing would
+ * send a literal empty one.
+ *
+ * It is therefore refused in **both** directions: an empty stored set is not carried
+ * forward, and an empty `asked` is not honoured either. `asked` is a caller's array, and
+ * `[]` is truthy — so `if (asked)` would have let one through to `appTokenGrant`'s
+ * `(input.scopes ?? LINEAR_SCOPES)`, where the `??` cannot catch it. No caller can produce
+ * one today; the length check is what keeps that true of the next one.
+ *
+ * Exported because the consent flow needs the same answer and cannot get it from here: its
+ * scopes are fixed in the authorization URL, which is built in the control plane.
+ */
+export async function scopesToRequest(
+  projectSlug: string,
+  provider: SecretName,
+  asked: readonly string[] | undefined,
+  path?: string,
+): Promise<readonly string[] | undefined> {
+  if (asked?.length) return asked
+  const current = await readGrant(projectSlug, provider, path ?? localConfigPath())
+  if (current.state !== 'present' || current.grant.scopes.length === 0) return undefined
+  return current.grant.scopes
 }
 
 /**
@@ -287,6 +381,29 @@ export async function finishConnection(
 ): Promise<LinearConnection> {
   const path = deps.path ?? localConfigPath()
   const at = deps.now?.() ?? Date.now()
+  /**
+   * The scopes as the grant will hold them, which is also what decides `writes`.
+   *
+   * `tokens.scopes` when Linear reported any, and the requested set when it reported none —
+   * the same fallback `storeGrant` is given below and the same one `scopes` on the returned
+   * connection has always used, lifted into one value so the two cannot disagree. They
+   * could before: the connection reported `LINEAR_SCOPES` as the fallback while the grant
+   * stored `tokens.scopes`, so a pre-2023 application connected with `--write` would have
+   * been reported as read-only by the command that widened it.
+   *
+   * The consent flow reaches here from the server's exchange route, which passes the set the
+   * authorization asked for off its `PendingAuthorization`. That field exists *because* of
+   * this fallback: without it, a `--consent --write` against a workspace whose token
+   * response omits `scope` recorded the grant as `read`.
+   *
+   * It was worth a field rather than a note, and the reason is which way it failed. Not
+   * closed — **open.** The grant really could write, and `linearConnection` decides whether
+   * a sandbox may hold a token by reading these recorded scopes, so a write-capable token
+   * filed as read-only is one the gateway would splice into a container reading
+   * attacker-authored text. Write-back refusing itself is the harmless half of being wrong
+   * here; the boundary was the other half.
+   */
+  const granted = tokens.scopes.length > 0 ? tokens.scopes : [...(deps.scopes ?? LINEAR_SCOPES)]
 
   /**
    * Identity, and then teams, and neither is allowed to fail the connection.
@@ -343,7 +460,7 @@ export async function finishConnection(
       grantType: tokens.grantType,
       expiresAt: tokens.expiresAt,
       obtainedAt: at,
-      scopes: tokens.scopes,
+      scopes: granted,
       /**
        * What Linear says it is, not what was asked for. Under the authorization-code flow
        * `actor` is a request parameter the response does not echo; under
@@ -368,8 +485,9 @@ export async function finishConnection(
     clientId: application.clientId,
     grantType: tokens.grantType,
     expiresAt: tokens.expiresAt,
-    scopes: tokens.scopes.length > 0 ? tokens.scopes : [...LINEAR_SCOPES],
+    scopes: granted,
     actor: identity.actorIsApp ? LINEAR_ACTOR : 'user',
+    writes: linearWritesAllowed(granted),
     ...(identity.workspace ? { workspace: identity.workspace.name } : {}),
     teams,
     teamsProbed: teams.length > 0,

@@ -611,10 +611,11 @@ const topics: Record<string, Topic> = {
           ],
           [
             '--api-key <key>',
-            'one personal key, and no application. Everything Ogun does, it does AS YOU ' +
-              '— and once write-back lands, every comment it posts appears under your ' +
-              'name on a board other people read. The fallback for an account where you ' +
-              'cannot register an application at all',
+            'one personal key, and no application. Everything Ogun READS, it reads AS ' +
+              'YOU, and it will not write with one at all — Linear attributes every ' +
+              'write to the key owner by name, so write-back refuses a key and needs ' +
+              '`--app --write`. The fallback for an account where you cannot register ' +
+              'an application at all',
           ],
         ],
       },
@@ -657,6 +658,27 @@ const topics: Record<string, Topic> = {
               'running. You do not also pass --app; --consent already means it. It is ' +
               'refused beside --api-key, which has nobody to approve anything, and beside ' +
               'github, where an App authenticating as itself has nobody to ask',
+          ],
+        ],
+      },
+      {
+        heading: 'what the grant may do (linear only)',
+        rows: [
+          [
+            '--write',
+            'ask for the scopes a run needs to write back to the ticket it came from: ' +
+              'read, comments:create, issues:create. Without it a connection is READ-ONLY, ' +
+              'which is what every connection is unless you ask. Three targeted scopes and ' +
+              'deliberately not `write` — and note the second one: MOVING A STATUS IS ' +
+              'issues:create, because Linear describes that scope as "creating AND ' +
+              'updating issues" and has no issues:update at all. IT TURNS OFF THE ' +
+              "SANDBOX'S LINEAR CONNECTION for this project: a worker with " +
+              '`connections: [linear]` gets the real token spliced into its requests, so a ' +
+              'write-capable one would let an agent reading an attacker-authored ticket ' +
+              'body comment on any ticket in the workspace. Ogun writes host-side after ' +
+              "the container exits, to the run's own ticket only. A reconnect with no " +
+              'flags KEEPS whatever scopes the project already had, so nothing narrows a ' +
+              'grant by accident; narrowing is `disconnect` then `connect`',
           ],
         ],
       },

@@ -72,8 +72,170 @@ const GRAPHQL_URL = 'https://api.linear.app/graphql'
  * Linear notes that `read` "will always be present" whether or not it is asked for. It is
  * still sent explicitly: `scope` is a required parameter, and a request that relies on a
  * default is a request that changes meaning when the default does.
+ *
+ * **[amended]** Write-back has landed and this constant did not change. It is still what a
+ * connect asks for unless somebody asks for more — see `LINEAR_WRITE_SCOPES` for the wider
+ * set and for why widening is a thing an operator opts into rather than a thing that
+ * happens to them.
  */
 export const LINEAR_SCOPES = ['read'] as const
+
+/**
+ * The three writes a run can make to the ticket it came from, as the vocabulary the whole
+ * system uses for them.
+ *
+ * A closed set rather than a string, for the reason `CONNECTED_APPS` is one: each of these
+ * needs a different Linear scope and a different mutation, and a fourth one somebody adds
+ * should be a compile error in the places that map writes to scopes and to GraphQL rather
+ * than a value that falls through a lookup and reaches nothing.
+ */
+export const LINEAR_WRITES = ['comment', 'status', 'sub-issue'] as const
+export type LinearWrite = (typeof LINEAR_WRITES)[number]
+
+/**
+ * Which scope each write needs, read off Linear's own authorize-parameter table rather
+ * than guessed from the names — and the table says something counter-intuitive enough that
+ * getting it from the names is how this would be wrong.
+ *
+ * Linear's descriptions, verbatim:
+ *
+ *  - `comments:create` — *"Allows creating new issue comments and uploading files and
+ *    images. Does not allow editing comments."*
+ *  - `issues:create` — *"Allows creating **and updating** issues, creating their
+ *    attachments, subscribing and unsubscribing from issues, and uploading files and
+ *    images."*
+ *
+ * So **moving a card's status is `issues:create`**, despite the name, because there is no
+ * `issues:update` or `issues:write` scope anywhere in Linear's set: the granular scope for
+ * *updating* an issue is the one named after creating one. A reader who assumed otherwise
+ * would conclude that a status move needs the broad `write` scope and would ask a workspace
+ * admin for everything that person can do in order to change one column.
+ *
+ * `write` is therefore **not** requested, and that is Linear's own advice rather than a
+ * preference here: *"Write access for the user's account. If your application only needs to
+ * create comments, use a more targeted scope."* The whole of what Ogun writes back is a
+ * comment, a status and a child issue, and the two targeted scopes cover all three.
+ *
+ * Checked against `https://linear.app/developers/oauth-2-0-authentication`. There is no
+ * `issues:update`, no `issues:write`, and `timeSchedule:write` is singular where a guess
+ * would pluralise it — three reasons this table is read off the documentation and written
+ * down once.
+ */
+export const LINEAR_SCOPE_FOR_WRITE: Readonly<Record<LinearWrite, string>> = {
+  comment: 'comments:create',
+  status: 'issues:create',
+  'sub-issue': 'issues:create',
+}
+
+/**
+ * What `ogun connect linear --write` asks for.
+ *
+ * `read` first and explicitly, for the reason `LINEAR_SCOPES` sends it: Linear says it
+ * "will always be present", and a request that leans on that is a request whose meaning
+ * changes when the default does. Then exactly the two scopes the table above names, and
+ * nothing else — this array is derived from `LINEAR_SCOPE_FOR_WRITE` rather than written
+ * out beside it, so a fourth write cannot be added without the set that is requested
+ * growing to cover it.
+ */
+export const LINEAR_WRITE_SCOPES: readonly string[] = [
+  ...LINEAR_SCOPES,
+  ...new Set(LINEAR_WRITES.map((write) => LINEAR_SCOPE_FOR_WRITE[write])),
+]
+
+/**
+ * Which writes a set of granted scopes permits — asked of the grant, never of the request.
+ *
+ * `Grant.scopes` is documented as *"as granted, not as requested"*, and that is the whole
+ * reason this takes an array instead of a boolean off a flag. An operator can ask for
+ * `issues:create` and have a workspace admin approve a narrower install; Linear reports
+ * what it actually granted, and a surface that believed the request would tell somebody
+ * they can move a card and then fail at the mutation.
+ *
+ * `write` is honoured as covering everything even though Ogun never asks for it, because a
+ * grant minted before this existed, or by hand, or through a consent screen where somebody
+ * ticked the broad box, really does carry it — and refusing to use a credential that works
+ * would send an operator to reconnect something that is fine.
+ */
+export function linearWritesAllowed(scopes: readonly string[]): LinearWrite[] {
+  const held = scopeTokens(scopes)
+  if (held.has('write')) return [...LINEAR_WRITES]
+  return LINEAR_WRITES.filter((write) => held.has(LINEAR_SCOPE_FOR_WRITE[write]))
+}
+
+/**
+ * The scopes a grant holds, as one normalised set — because the array in the store is not
+ * always one scope per element.
+ *
+ * `parseGrant` keeps whatever strings are in `config.json` without re-splitting them, and
+ * §4.5 says that file gets hand-edited. So `["read write"]` is a grant that really can
+ * write and whose array has one element, and a lookup by element would find neither scope
+ * in it. `scopesFrom` splits on `[\s,]+` when it reads a *token response*; this is the same
+ * normalisation applied to what was stored, so the two cannot disagree about a grant.
+ *
+ * Lower-cased for the same reason: a hand-edited `"Write"` is the scope Linear granted,
+ * spelled by a person.
+ */
+function scopeTokens(scopes: readonly string[]): Set<string> {
+  return new Set(
+    scopes
+      .flatMap((s) => s.split(/[\s,]+/))
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s !== ''),
+  )
+}
+
+/**
+ * Whether a grant is one that can only read — and therefore the only kind a sandbox may be
+ * handed (`linearConnection` in the runner).
+ *
+ * ### An allowlist, which is the opposite polarity to `linearWritesAllowed`
+ *
+ * The two look like the same question and are not, and getting them the same way round is
+ * the bug this function exists to prevent. `linearWritesAllowed` asks *what may I do*, so
+ * an unrecognised scope has to mean "not that", or Ogun would attempt a mutation it was
+ * never granted. This asks *may a prompt-injected agent be handed this token*, so an
+ * unrecognised scope has to mean "refuse": Linear's set also contains `timeSchedule:write`
+ * and `admin`, and a table of three write scopes is a table that is one Linear release out
+ * of date. It is the same argument `quoted` makes for fencing agent prose instead of
+ * escaping a list of markdown features somebody else owns.
+ *
+ * ### An empty set is refused, and that is deliberate
+ *
+ * A grant records `[]` when the token response carried no `scope` field at all, so an empty
+ * array is *we do not know what this token can do*. Principle 6 says a surface must admit
+ * what it cannot judge rather than report a guess — and that is a rule about availability,
+ * where refusing on "I could not check" denies work for a credential that is probably fine.
+ * The polarity flips for a boundary: here, admitting what cannot be judged means handing an
+ * unknown capability to an agent reading attacker-authored text. The cost is a project whose
+ * workspace omits `scope` losing its sandbox connection, with a refusal that says so.
+ */
+export function linearGrantIsReadOnly(scopes: readonly string[]): boolean {
+  const held = scopeTokens(scopes)
+  return held.size > 0 && [...held].every((scope) => scope === 'read')
+}
+
+/**
+ * One sentence naming the reconnect, for an operator holding a read-only grant.
+ *
+ * It exists because of where it gets read: §4.13's write-back runs unattended, and the
+ * alternative to this sentence is a `403` in a log at 3am against a mutation whose name
+ * says nothing about which command fixes it. The scope is granted at authorization time, so
+ * there is no retry, no backoff and no renewal that recovers it — only a person running one
+ * command — and the only moment that is cheap to say is the moment the write is refused.
+ */
+export function linearScopeRefusal(input: {
+  write: LinearWrite
+  scopes: readonly string[]
+  projectSlug: string
+}): string {
+  return (
+    `this project's linear grant cannot ${input.write === 'sub-issue' ? 'create a sub-issue' : input.write === 'status' ? 'set a status' : 'comment'}: ` +
+    `it was granted ${input.scopes.length === 0 ? 'no scopes' : input.scopes.join(' ')}, and ` +
+    `that needs \`${LINEAR_SCOPE_FOR_WRITE[input.write]}\`. A scope is fixed at ` +
+    'authorization time, so nothing here can widen it — reconnect with ' +
+    `\`ogun connect linear --write --project ${input.projectSlug}\``
+  )
+}
 
 /**
  * `actor=app`, fixed, and this is the decision the whole ADR turns on.

@@ -1,4 +1,10 @@
-import { credentialHealth, readProjectSecret, type ProjectSecret } from '@ogun/core'
+import {
+  credentialHealth,
+  linearGrantIsReadOnly,
+  linearWritesAllowed,
+  readProjectSecret,
+  type ProjectSecret,
+} from '@ogun/core'
 import type {
   ConnectedApp,
   ConnectionCredential,
@@ -59,7 +65,36 @@ const SECRET_NAME_FOR: Readonly<Record<ConnectedApp, 'linear'>> = { linear: 'lin
  */
 export type ConnectionLookup =
   | { ok: true; credential: ConnectionCredential }
-  | { ok: false; reason: string }
+  | {
+      ok: false
+      reason: string
+      /**
+       * Whether the credential this session last held must stop being injected.
+       *
+       * `connectionReader` keeps the last good credential across a lookup that told it
+       * *nothing*, and drops it for one that told it something. Only `unreadable` is the
+       * first kind: an `EACCES` or an `EIO` is a fact about this moment, and dropping a
+       * working credential over an I/O blip would end a job's connection for a reason
+       * nothing records.
+       *
+       * **Every other refusal is conclusive, and the reason that used to be given for two of
+       * them was wrong.** The old comment said a missing file is what a control plane's
+       * rewrite looks like mid-flight — but `writeConfigFile` writes a temporary and
+       * `rename`s it, and `rename(2)` is atomic: a concurrent read sees the old bytes or the
+       * new ones, never no file. So `absent` is not a rename race, it is a grant that is
+       * genuinely gone — `ogun disconnect linear` while a job is running — and keeping the
+       * token for the rest of a half-hour job is exactly what a disconnect is for.
+       * `disconnectProject` does revoke at Linear first, so the retained token was usually
+       * already dead; "usually" is not the property this is supposed to have.
+       *
+       * It is a field rather than the `reason.includes('expired')` string match it replaces.
+       * That rule was true of the one refusal needing it and left a security decision inside
+       * a sentence somebody would eventually reword — and the refusal that made the
+       * difference load-bearing is the write-capable one, which is a boundary rather than a
+       * freshness problem.
+       */
+      drop: boolean
+    }
 
 /**
  * Which lookup an application uses, as a switch rather than as one function that happens
@@ -157,10 +192,84 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
       if (health.state === 'expired') {
         return {
           ok: false,
+          drop: true,
           reason:
             'the linear oauth access token expired and has not been renewed — the control ' +
             'plane renews on demand before a poll (ADR-0014), so either nothing has polled ' +
             'since it lapsed or the refresh is failing. `ogun linear status` says which',
+        }
+      }
+      /**
+       * A grant that can write is refused, and this is the decision that makes write-back
+       * containable at all.
+       *
+       * The gateway's own header states what a session granted `linear` can do: "issue
+       * arbitrary GraphQL against the whole workspace the grant covers, with the granted
+       * scopes". While every grant was `read`, that was a disclosure cost ADR-0013 weighed
+       * and accepted. The moment a grant carries `comments:create` and `issues:create`, the
+       * same sentence describes an agent that can comment on any ticket in the workspace,
+       * move any card and file issues at will — and the agent in question is one pointed
+       * **on purpose** at attacker-authored text, since a ticket body is exactly that and
+       * `adversarial-review`'s whole job description is prompt injection.
+       *
+       * So the capability is placed on one side of the boundary and only one.
+       * `packages/runner/src/ticket.ts` performs the writes host-side, after the container
+       * has exited, addressed to a `TicketTarget` resolved from the claimed job's own
+       * `ticket` — and every containment property that file has would be decorative if the
+       * sandbox could make the call itself. An attacker would simply make the call.
+       *
+       * ### What this costs, stated plainly
+       *
+       * A project that connects with `--write` loses the sandbox's *read* connection too,
+       * because a token's scopes cannot be narrowed after it is minted — Linear grants them
+       * at authorization time and there is no API for presenting a subset. `connections:` is
+       * off by default for every worker, so in practice this takes nothing from almost
+       * everybody; for the project that uses both, it is a real loss and the refusal says so.
+       *
+       * ### It asks `linearGrantIsReadOnly`, not "does it hold a write scope"
+       *
+       * An allowlist, and the polarity is the decision. A check for the three scopes Ogun
+       * knows about would inject every grant holding a *fourth* — `timeSchedule:write` and
+       * `admin` are both in Linear's set and neither is in that table — and would inject a
+       * grant whose scopes this build cannot parse at all. That is the denylist `quoted`
+       * rejects for markdown one file over, for the same reason: a list of what to refuse is
+       * a list one release out of date, and being wrong means the boundary is open.
+       *
+       * ### Considered and rejected
+       *
+       * - **Inject it and document the risk.** Rejected. It is the fallback-that-fails-quietly
+       *   shape ADR-0010 refuses by name: everything looks fine, and the one property the
+       *   feature was built around is gone with nothing reporting it.
+       * - **Have the gateway tell a query from a mutation.** Rejected, and not here —
+       *   `connectionRequestRefusal` already rejects it, because parsing attacker-controlled
+       *   GraphQL in the one code path that must not throw is one alias or one `@include`
+       *   away from being wrong while claiming a guarantee.
+       * - **A second, read-only grant per project, minted from the same application.** The
+       *   right answer, and it is a second `SecretName`, a second entry in every surface that
+       *   lists a connection, and a consent flow that has to be run twice for the projects
+       *   that use it. It is named here so that the refusal reads as the narrower step it is
+       *   rather than as the end of the design.
+       */
+      if (!linearGrantIsReadOnly(secret.grant.scopes)) {
+        const writes = linearWritesAllowed(secret.grant.scopes)
+        return {
+          ok: false,
+          // Conclusive: the store says what this grant is, and a job already running must
+          // stop carrying it rather than finish on a token it is no longer allowed.
+          drop: true,
+          reason:
+            (writes.length > 0
+              ? `this project's linear grant can write (${writes.join(', ')}), and a `
+              : `this project's linear grant holds scopes this build cannot judge ` +
+                `(${secret.grant.scopes.join(' ') || 'none recorded'}), and only a grant ` +
+                'proved read-only is injectable — a ') +
+            'write-capable token is not injectable into a sandbox: the connection carries ' +
+            'arbitrary GraphQL against the whole workspace, so an agent reading an ' +
+            'attacker-authored ticket body could comment on any ticket and move any card. ' +
+            "Ogun writes back host-side after the container exits, to the run's own ticket " +
+            "only (`runner/src/ticket.ts`). A token's scopes cannot be narrowed after it is " +
+            'minted, so a project that needs both a sandbox connection and write-back needs ' +
+            'two grants, which does not exist yet',
         }
       }
       return {
@@ -177,6 +286,7 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
     case 'present':
       return {
         ok: false,
+        drop: true,
         reason:
           'this project authenticates to linear with a personal api key, and a personal key ' +
           'is not injectable into a sandbox: it is everything its owner can do in that ' +
@@ -186,6 +296,7 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
     case 'unconnected':
       return {
         ok: false,
+        drop: true,
         reason:
           `an oauth application (client ${secret.clientId}) is registered for this project ` +
           'and the authorization was never completed, so there is no token to inject',
@@ -193,6 +304,7 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
     case 'absent':
       return {
         ok: false,
+        drop: true,
         reason:
           'no linear connection is stored for this project on this machine. A connection is ' +
           'read from `~/.ogun/config.json` (ADR-0012), which lives on the machine that runs ' +
@@ -202,6 +314,7 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
     case 'empty':
       return {
         ok: false,
+        drop: true,
         reason:
           'this project has a linear entry holding nothing — something wrote a blank over ' +
           'what was set, which is a different problem from never having set one',
@@ -209,11 +322,13 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
     case 'malformed':
       return {
         ok: false,
+        drop: true,
         reason: `this project's linear entry is not a shape this build can read: ${secret.reason}`,
       }
     case 'unreadable':
       return {
         ok: false,
+        drop: false,
         reason:
           `the local config store could not be read, so nothing on this machine can say ` +
           `whether a linear connection exists: ${secret.reason}`,
@@ -230,7 +345,14 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
        * somebody writing the sentence for what a sandbox should do with it.
        */
       const exhaustive: never = secret
-      return { ok: false, reason: `unhandled credential state: ${JSON.stringify(exhaustive)}` }
+      return {
+        ok: false,
+        // A state nothing here understands is not a licence to keep injecting what was last
+        // held. "I could not judge this" is the one case where carrying on is the decision
+        // nobody made.
+        drop: true,
+        reason: `unhandled credential state: ${JSON.stringify(exhaustive)}`,
+      }
     }
   }
 }
@@ -324,13 +446,12 @@ export async function connectionReader(
         report(app, lookup.reason)
       }
       /**
-       * The last good credential is kept, *unless* it is the one that just failed to
-       * verify. Only an expired grant can do that — every other refusal means the store
-       * says something different from what it said before, which a rename race can
-       * produce — and an expired token must stop being injected the moment we know it is
-       * expired, or the gateway spends the rest of the job answering 401s from Linear.
+       * The last good credential is kept only for a read that told us nothing — an
+       * unreadable store — and dropped for every read that told us something. `drop` is the
+       * lookup's own answer to which it was, because only the lookup knows; see the field
+       * for why a missing file is the second kind rather than the first.
        */
-      if (lookup.reason.includes('expired')) forget(credentials, app)
+      if (lookup.drop) forget(credentials, app)
     }
     refreshing = false
   }
