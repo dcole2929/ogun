@@ -113,6 +113,14 @@ export function reviewVerdict(raw: string | null): ReviewOutcome {
         name: REVIEW_LENS,
         method: 'agent',
         passed: false,
+        /**
+         * `ran: false` on the gate as well as in `review`, because this is the one failure
+         * in this file that no reader downstream should mistake for a verdict. The
+         * runner's own consumer (`retryDecision`) reads `review.ran`; the control plane
+         * only ever sees the gate, and it is the control plane that writes the word a
+         * person reads off the run row. See `gateResultSchema`.
+         */
+        ran: false,
         detail:
           'the review of this diff produced no verdict this gate can read. That is not an ' +
           'approval: a patch whose worker asked to be reviewed is not published on a ' +
@@ -132,6 +140,8 @@ export function reviewVerdict(raw: string | null): ReviewOutcome {
         name: REVIEW_LENS,
         method: 'agent',
         passed: false,
+        /** A reviewer that read the diff and refused it. A verdict, and never re-rolled. */
+        ran: true,
         /**
          * Verbatim, and the whole of it. This detail is what `retryPrompt` hands back to
          * the agent, so a summary here is a round spent guessing at what was meant — the
@@ -153,6 +163,7 @@ export function reviewVerdict(raw: string | null): ReviewOutcome {
       name: REVIEW_LENS,
       method: 'agent',
       passed: true,
+      ran: true,
       /**
        * A pass that says what was read, because the interesting case passes. `verify`'s
        * caller notes any gate with a detail onto the run timeline, so "the reviewer saw
@@ -275,8 +286,24 @@ export function reviewPrompt(input: {
   ].join('\n')
 }
 
+/** What the lens needs to be an agent. Named so that both halves below can take it. */
+export type ReviewLensInput = {
+  sandbox: Sandbox
+  spec: RuntimeSpec
+  /** Concrete model for the `reviewer` role on this runtime, or none to let it choose. */
+  model?: string
+  guestRoot: string
+  baseSha: string
+  round: number
+  /** `startedAt + timeoutMs`. The gate has no clock of its own (see `testsCheck`). */
+  deadline: number
+  /** Forwarded to the run timeline by the caller, which owns the sequence numbers. */
+  onEvent?: (events: RunEvent[]) => void
+}
+
 /**
- * Run the reviewer inside the sandbox the modifier ran in, and grade what it wrote.
+ * Run the reviewer inside the sandbox the modifier ran in, grade what it wrote, and ask
+ * it exactly once more if it wrote nothing.
  *
  * **The same container, a different session.** The container is what has the workspace,
  * the history and the tooling; standing a second one up would mean a second clone of a
@@ -292,20 +319,168 @@ export function reviewPrompt(input: {
  * ordering: the patch was extracted before the gate began, so nothing written here can
  * reach it, and `sweepGateArtifacts` removes untracked leavings before a retry — a
  * reviewer that modified *tracked* content ends the loop, exactly as a suite that does.
+ *
+ * **The second attempt is for a reviewer that did not answer, and nothing else.** The
+ * three paragraphs below it are the argument; the one-line summary is that a refusal is a
+ * verdict and verdicts are never re-rolled.
  */
-export async function runReviewLens(input: {
-  sandbox: Sandbox
-  spec: RuntimeSpec
-  /** Concrete model for the `reviewer` role on this runtime, or none to let it choose. */
-  model?: string
-  guestRoot: string
-  baseSha: string
-  round: number
-  /** `startedAt + timeoutMs`. The gate has no clock of its own (see `testsCheck`). */
-  deadline: number
-  /** Forwarded to the run timeline by the caller, which owns the sequence numbers. */
-  onEvent?: (events: RunEvent[]) => void
-}): Promise<ReviewOutcome> {
+export async function runReviewLens(input: ReviewLensInput): Promise<ReviewOutcome> {
+  const first = await attemptReview(input, 1)
+
+  /**
+   * ### The line that decides whether a reviewer may be asked twice
+   *
+   * It reads `first.review.ran` and **not** `first.gate.passed`, and that is the whole of
+   * the safety property here. `ran` is "a verdict exists"; `passed` is "the verdict was
+   * yes". Branching on the second would re-run every reviewer that refused a patch until
+   * one of them approved it — a gate that grades until it likes the answer, which is worse
+   * than no gate at all: it would produce exactly the artefact §4.10 exists to stop, with
+   * a review attached saying it was checked. A refusal is a *verdict*, it is the most
+   * actionable thing this gate can produce, and `retryDecision` already hands it back to
+   * the agent that wrote the patch verbatim. That is the repair for a refused review, and
+   * it is a round for the author rather than a second roll of the dice for the reviewer.
+   *
+   * What is retried is the empty set of verdicts: no file, an unreadable one, prose
+   * instead of JSON. The run that forced this was thirty-five turns of genuine review
+   * followed by `API Error: Connection lost mid-response` — the reviewer had the findings
+   * document composed and lost the connection before the tool call that writes it. There
+   * is no judgement in that outcome to re-roll, because there is no judgement in it at
+   * all, and a transport failure is the one class of failure a second attempt actually
+   * repairs. Before this, that run reached the ledger as `changes-requested` over a patch
+   * whose suite was green.
+   *
+   * Rejected: retrying on `gate.passed === false` with a severity floor ("only re-run when
+   * the refusal was a single `high`"), which is the same re-roll wearing a threshold, and
+   * retrying inside `reviewVerdict`, which is pure and has to stay that way — it is the
+   * half of this module that is testable without a container.
+   */
+  if (first.review.ran) return first
+
+  /**
+   * No measurement means the attempt never started: `attemptReview` returns without a
+   * duration only when the deadline was already spent when it was called. There is
+   * nothing to repeat and nothing to repeat it in, and the refusal it already wrote names
+   * the clock rather than the patch.
+   */
+  const spentMs = first.review.durationMs
+  if (spentMs === undefined) return first
+
+  /**
+   * ### Whether there is time for a second attempt
+   *
+   * The estimate is what the attempt that just failed cost, which is the same
+   * measurement-not-constant argument `retryDecision` makes about its reserve: a fixed
+   * floor here would be a second number able to disagree with `job.timeoutMs`, too small
+   * on a repository whose diffs take a reviewer ten minutes and absurd on one whose diffs
+   * are four files.
+   *
+   * Note which way that estimate errs, because it is not symmetric and the asymmetry is
+   * the point. An attempt that died early measures a small number, so this is permissive
+   * exactly where the failure is a dropped connection — which is the only failure this
+   * retry exists for. An attempt that ran long and then wrote nothing measures a large
+   * one and is refused, which is right too: that is a reviewer that spent the budget
+   * rather than one that lost its connection, and the remaining minutes belong to nothing.
+   * A strict `>` rather than `>=`, so a budget exactly equal to one attempt is not spent
+   * on a second that has no room to finish.
+   *
+   * On a loaded runner this is the branch that fires, and it fires without spending a
+   * model call. The refusal says so on the way past — "the second attempt was not started"
+   * is a fact about this run that nothing else records, and an operator who reads only
+   * "no verdict" twice would reasonably conclude the retry does not work.
+   */
+  const remainingMs = input.deadline - Date.now()
+  if (remainingMs <= spentMs) {
+    return {
+      gate: {
+        ...first.gate,
+        detail:
+          `${first.gate.detail ?? ''}. A second attempt was not started: the first spent ` +
+          `${Math.round(spentMs / 1000)}s and only ${Math.round(remainingMs / 1000)}s of ` +
+          "the job's timeout remain, which is not enough for a review that could finish",
+      },
+      review: first.review,
+    }
+  }
+
+  /**
+   * On the timeline before the second attempt rather than after it, so that a reader
+   * following the run in order sees why a second reviewer starts talking about the same
+   * diff. Without it the transcript has two reviews in it and no sentence joining them.
+   */
+  input.onEvent?.([
+    {
+      type: 'runner.note',
+      ts: new Date().toISOString(),
+      /**
+       * Zero, and overwritten. The caller owns the sequence — `executeJob` re-numbers
+       * every event this lens emits from the run's own parser so the review interleaves
+       * with the round it judged — and a number invented here would be a second authority
+       * on ordering.
+       */
+      seq: 0,
+      payload: {
+        note:
+          'the review of this diff produced no verdict, which is a reviewer that did not ' +
+          'answer rather than one that refused the patch — reviewing it once more with ' +
+          `${Math.round(remainingMs / 1000)}s of the job's timeout left`,
+        lens: REVIEW_LENS,
+        attempt: 2,
+      },
+    },
+  ])
+
+  const second = await attemptReview(input, 2)
+  /**
+   * What this gate cost, both attempts together, because that is the question the number
+   * answers: `retryDecision` holds it back so the *next* round's gate can afford to review
+   * again, and the next round's gate can lose a connection too. Reporting only the second
+   * attempt would under-reserve by exactly the failure this function was written for.
+   */
+  const durationMs = spentMs + (second.review.durationMs ?? 0)
+
+  /**
+   * A second silence is reported as a silence, and it terminates — there is no third
+   * attempt, and there is no loop for one to live in. That is deliberately a property of
+   * the shape of this function rather than of a counter: `attemptReview` is called twice,
+   * in sequence, by name. A `while` with an attempt limit would read the same today and
+   * would put termination in the hands of whoever next edits the condition, on the one
+   * code path whose failure mode is spending a job's whole budget on a reviewer that is
+   * not answering.
+   *
+   * The detail says it was tried twice only when the second attempt also produced nothing.
+   * When it produced a verdict, that verdict stands alone: a refusal's detail is handed
+   * back to the agent that wrote the patch verbatim by `retryPrompt`, and harness prose
+   * about a connection the agent cannot see is a round spent reading about somebody
+   * else's outage.
+   */
+  if (second.review.ran) return { gate: second.gate, review: { ...second.review, durationMs } }
+  return {
+    gate: {
+      ...second.gate,
+      detail:
+        `${second.gate.detail ?? ''}. This was the second attempt — the first produced no ` +
+        'verdict either, so the reviewer is not answering and the patch itself is unjudged',
+    },
+    review: { ...second.review, durationMs },
+  }
+}
+
+/**
+ * One invocation of the reviewer, graded.
+ *
+ * Split out of `runReviewLens` so that "ask the reviewer" and "decide whether to ask
+ * again" are two functions rather than one with a flag in it — the second is the one with
+ * an argument in it, and it is easier to read with the exec loop out of the way.
+ *
+ * `attempt` reaches only the file the runtime writes its last message to, never the
+ * verdict path. The verdict path is per *round* (see `reviewOutputPath`) and both attempts
+ * share it, which is safe for a reason worth stating: the only thing a failed attempt can
+ * leave at that path is a document this gate could not read, and reading it again produces
+ * the same refusal. The last-message file is separated because that is where the evidence
+ * is — `API Error: Connection lost mid-response` was in it — and a second attempt
+ * overwriting it would destroy the only record of why there was a second attempt.
+ */
+async function attemptReview(input: ReviewLensInput, attempt: number): Promise<ReviewOutcome> {
   const budgetMs = input.deadline - Date.now()
   if (budgetMs <= 0) {
     return {
@@ -313,6 +488,7 @@ export async function runReviewLens(input: {
         name: REVIEW_LENS,
         method: 'agent',
         passed: false,
+        ran: false,
         detail:
           "the job's timeout was already spent when the review began, so the diff was " +
           'never read. The patch is unreviewed rather than bad',
@@ -331,10 +507,16 @@ export async function runReviewLens(input: {
     }),
     ...(input.model ? { model: input.model } : {}),
     workspace: input.guestRoot,
-    outputFile: `${input.guestRoot}/.ogun-out/review-${input.round}-last-message.txt`,
+    outputFile: `${input.guestRoot}/.ogun-out/review-${input.round}-${attempt}-last-message.txt`,
     permissions: 'reviewer',
   })
 
+  /**
+   * A parser of its own per attempt, for the reason the lens keeps one of its own at all:
+   * parser state carries `sessionId`, and two attempts sharing it would leave the second
+   * attempt's session behind for a retry to resume into — handing the author of the patch
+   * a transcript written by a reviewer that lost its connection.
+   */
   const parser = newParserState()
   const handle = input.sandbox.exec(argv, { timeoutMs: budgetMs })
   for await (const line of handle.lines) {

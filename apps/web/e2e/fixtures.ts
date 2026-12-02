@@ -469,16 +469,30 @@ export const RUNS = {
       PUBLISHED_REFUSAL,
     ),
     /**
-     * The three the taxonomy exists to keep apart, all on one page: a worker that read the
-     * work and said no, a gate that refused the output, and a crash. They are four words
-     * for "it didn't work" to anybody who has not read `outcomes.ts`, which is what the
-     * status key is for — so the fixture has to contain them for the key to be testable.
+     * The four the taxonomy exists to keep apart, all on one page: a worker that read the
+     * work and said no, a gate that refused the output, a gate that never answered, and a
+     * crash. They are five words for "it didn't work" to anybody who has not read
+     * `outcomes.ts`, which is what the status key is for — so the fixture has to contain
+     * them for the key to be testable.
      */
     run('run-declined', {
       outcome: 'declined',
       detail: 'the ticket names no acceptance criteria, so there is nothing to build against',
     }),
     run('run-rejected', { outcome: 'changes-requested' }),
+    /**
+     * The pair that has to be told apart at a glance, photographed side by side: the row
+     * above is a verdict on a patch, and this one is a reviewer that lost its connection
+     * over a patch whose suite was green. One sends a person to read a diff; the other
+     * sends them to press the button on the end of the row.
+     */
+    run('run-unproved', {
+      outcome: 'unproved',
+      detail:
+        'review: the review of this diff produced no verdict this gate can read. That is ' +
+        'not an approval: a patch whose worker asked to be reviewed is not published on a ' +
+        'reviewer that did not answer',
+    }),
     run('run-error', { outcome: 'error', detail: 'the container exited 137' }),
     run('run-approved', {}, {}, {}, null),
   ],
@@ -565,6 +579,40 @@ export const RUN_FAILED = {
     nodeKey: 'implement',
     state: 'failed',
     cycleRunId: 'cr-7',
+    prompt: 'build the plan at .ogun-in/upstream.json',
+  },
+  produced: { findings: [], suppressed: [], promoted: [], changes: [] },
+  events: [],
+  artifacts: [],
+}
+
+/**
+ * A modifier whose patch was never judged: the suite was green, the reviewer read the
+ * diff for thirty-five turns, and then the connection dropped before it wrote anything.
+ *
+ * Fixtured next to `RUN_FAILED` because the two are what the run page has to tell apart.
+ * One is a cause somebody has to go and fix before the button is worth pressing; this one
+ * is an outage that is probably already over, so the button *is* the repair — and the
+ * page must not say "the gate rejected this run's output" over a patch nothing read.
+ */
+export const RUN_UNPROVED = {
+  ...run('run-unproved-detail', {
+    outcome: 'unproved',
+    detail:
+      'review: the review of this diff produced no verdict this gate can read. That is ' +
+      'not an approval: a patch whose worker asked to be reviewed is not published on a ' +
+      'reviewer that did not answer. This was the second attempt — the first produced no ' +
+      'verdict either, so the reviewer is not answering and the patch itself is unjudged',
+    durationMs: 1_284_000,
+    endedAt: '2026-10-16T12:21:24.000Z',
+    rounds: 1,
+  }),
+  worker: { id: 'w-3', name: 'implement' },
+  job: {
+    id: 'job-run-unproved',
+    nodeKey: 'implement',
+    state: 'failed',
+    cycleRunId: 'cr-11',
     prompt: 'build the plan at .ogun-in/upstream.json',
   },
   produced: { findings: [], suppressed: [], promoted: [], changes: [] },

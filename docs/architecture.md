@@ -2071,7 +2071,18 @@ are the same row (principle 6). The rejection itself, and the decision to retry 
 with its reason, are `runner.note` events in the order they happened.
 
 **Outcome taxonomy** — never conflated:
-`approved | changes-requested | skipped (admission refused) | dispatched | declined | error`
+`approved | changes-requested | unproved | skipped (admission refused) | dispatched | declined | error`
+
+`unproved` [built] is `changes-requested` with the cause attached: the gate failed and
+nothing it failed on reached a verdict. The run that forced it was thirty-five turns of
+real review followed by `API Error: Connection lost mid-response` and no verdict file, over
+a patch whose suite was green — recorded as `changes-requested`, which told its operator
+their patch needed work. Both block identically; the difference is that one sends a person
+to read a diff and the other sends them to look at the gate, or simply to run the job
+again. Derived from `GateResult.ran`, which a lens sets on itself, so the control plane
+reads no lens names (`finalizeRun`). It does **not** feed the per-worker failure breaker: a
+reviewer outage is fleet-wide and not a fact about any worker, and latching three of them
+off would hide the cause behind a disabled worker whose latch is not the problem.
 
 `declined` is the worker's *answer*, not the harness's: it ran, the gate passed, and it said
 the work should not go ahead (§4.13). It is separate from the four beside it for the reason

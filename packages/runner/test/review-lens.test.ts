@@ -274,6 +274,219 @@ test('the review runs as a reviewer, and its turns are attributed to the lens', 
   assert.equal(seen.length, 1)
 })
 
+// --- the second attempt -------------------------------------------------------------
+
+/**
+ * A runtime that answers with `verdicts[n]` on its n-th invocation and takes `delayMs`
+ * doing it.
+ *
+ * The delay is not decoration: `runReviewLens` decides whether a second attempt fits by
+ * comparing what remains of the deadline against what the first attempt *cost*, so a
+ * reviewer that returns instantly can never exercise the branch that refuses one. Real
+ * time rather than a clock seam, because the function reads `Date.now()` and a seam
+ * threaded through it for the tests would be a second definition of "now" inside the one
+ * module whose budget arithmetic has to agree with the sandbox's.
+ */
+const flakyRuntime = (verdicts: Array<string | null>, delayMs = 0) => {
+  const calls: Array<{ argv: string[]; opts?: ExecOptions }> = []
+  let reads = 0
+  const spec: RuntimeSpec = {
+    provider: 'claude',
+    start: (ctx) => ['--prompt', ctx.prompt, '--out', ctx.outputFile ?? '', '--as', ctx.permissions],
+    resume: () => ['resume'],
+    resultFile: false,
+    stdin: 'close',
+    parseLine: (line) => [{ type: 'agent.message', ts: 'now', seq: 0, payload: { text: line } }],
+  }
+  const sandbox = stubSandbox({
+    exec: (argv: string[], opts?: ExecOptions) => {
+      if (opts?.raw === true) return greenSuite()
+      calls.push({ argv, ...(opts ? { opts } : {}) })
+      return {
+        lines: (async function* () {
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+          yield 'looking at the diff'
+        })(),
+        done: Promise.resolve({ code: 0, stderr: '', timedOut: false }),
+      }
+    },
+    // The verdict path is per round and shared by both attempts, so what the gate reads
+    // is whatever the latest attempt left there — which is what this counts.
+    readFile: async (rel: string) =>
+      rel === reviewOutputPath(1) ? (verdicts[Math.min(reads++, verdicts.length - 1)] ?? null) : null,
+  })
+  return { spec, sandbox, calls }
+}
+
+const reviewed = (over: Record<string, unknown>) =>
+  gateWith({ round: 1, ...over })
+
+/**
+ * A reviewer that lost its connection is asked once more, and the second answer is the
+ * one that counts.
+ *
+ * This is the run that forced the whole mechanism: thirty-five turns of genuine review,
+ * then `API Error: Connection lost mid-response`, then no verdict file — and a patch whose
+ * suite was green recorded as `changes-requested`, which told its operator their work
+ * needed changes. A dropped connection is the one class of gate failure a second attempt
+ * actually repairs, and the budget for one was already being held back and never spent.
+ */
+test('a reviewer that produced nothing is asked once more', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([null, doc([])])
+  const seen: Array<{ type: string; payload: Record<string, unknown> }> = []
+  const { gates, review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+    onLensEvent: (events: Array<{ type: string; payload: Record<string, unknown> }>) =>
+      seen.push(...events),
+  })
+
+  assert.equal(calls.length, 2, 'the reviewer was asked twice')
+  const lens = gates.find((g) => g.name === REVIEW_LENS)
+  assert.equal(lens?.passed, true, 'the second attempt reviewed the diff and cleared it')
+  assert.equal(lens?.ran, true)
+  assert.equal(review?.ran, true)
+  // Said on the timeline before the second attempt starts, or a reader finds two reviewers
+  // discussing one diff with no sentence joining them.
+  const note = seen.find((e) => e.type === 'runner.note')
+  assert.match(String(note?.payload.note ?? ''), /did not\s*\n?\s*answer rather than one that refused/)
+  assert.equal(note?.payload.attempt, 2)
+  // Each attempt writes its last message somewhere the other cannot overwrite: the first
+  // attempt's tail is where `API Error: Connection lost mid-response` was, and it is the
+  // only record of why there was a second attempt at all.
+  const outFiles = calls.map((c) => c.argv[c.argv.indexOf('--out') + 1])
+  assert.notEqual(outFiles[0], outFiles[1])
+})
+
+/**
+ * **A reviewer that refused the patch is never asked again.** The one thing in this file
+ * that must not happen.
+ *
+ * A refusal is a verdict. Re-running the reviewer until one of them approves is a gate
+ * that grades until it likes the answer, which is worse than having no gate: it publishes
+ * the patch §4.10 exists to stop with a review attached saying it was checked. The repair
+ * for a refused review is a round for the *author*, with the refusal handed back verbatim
+ * — which `retryDecision` already arranges. So the retry branches on `review.ran` and
+ * never on `gate.passed`, and this test is the reason that line is written the way it is.
+ */
+test('a reviewer that refused the patch is not asked again', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([doc([finding()]), doc([])])
+  const { gates, review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+  })
+
+  assert.equal(calls.length, 1, 'a verdict was reached; a second roll of the dice is not a retry')
+  const lens = gates.find((g) => g.name === REVIEW_LENS)
+  assert.equal(lens?.passed, false, 'and the refusal stands')
+  assert.equal(lens?.ran, true)
+  assert.equal(review?.ran, true)
+  // The reviewer's own words, not a harness sentence about attempts: this detail is what
+  // the next round hands to the agent that wrote the patch.
+  assert.match(lens?.detail ?? '', /refused it on 1 ground/)
+  assert.doesNotMatch(lens?.detail ?? '', /second attempt/)
+})
+
+/** Nor is one that cleared it — the same rule, from the other side. */
+test('a reviewer that cleared the patch is not asked again', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([doc([]), doc([finding()])])
+  const { review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(review?.ran, true)
+})
+
+/**
+ * Two silences end it. There is no third attempt and no loop for one to live in.
+ *
+ * Termination is a property of the shape of the code — two calls, in sequence, by name —
+ * rather than of a counter somebody can edit, because this is the one path whose failure
+ * mode is spending a job's entire budget on a reviewer that is not answering. The detail
+ * says it was tried twice, because an operator who reads "no verdict" and cannot tell
+ * whether the retry fired would reasonably conclude it does not work.
+ */
+test('a second silence terminates rather than looping', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([null, null])
+  const { gates, review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+  })
+
+  assert.equal(calls.length, 2, 'twice, and never a third time')
+  const lens = gates.find((g) => g.name === REVIEW_LENS)
+  assert.equal(lens?.passed, false)
+  assert.equal(lens?.ran, false)
+  assert.equal(review?.ran, false)
+  assert.match(lens?.detail ?? '', /no verdict this gate can read/)
+  assert.match(lens?.detail ?? '', /second attempt — the first produced no verdict either/)
+})
+
+/**
+ * No retry when there is no time for one, and this is the branch that actually fires on a
+ * loaded runner.
+ *
+ * The estimate of what a second attempt costs is what the first one cost, on
+ * `retryDecision`'s own grounds: a constant here would be a second number able to disagree
+ * with `job.timeoutMs`. Note the direction it errs in — an attempt that died early
+ * measures a small number and is retried, which is exactly the dropped-connection case
+ * this exists for, while one that burned the clock and wrote nothing measures a large one
+ * and is refused, which is right because the remaining seconds belong to nothing. The
+ * refusal says a second attempt was not started, so the record distinguishes "the retry
+ * did not fire" from "the retry fired and failed".
+ */
+test('a budget that cannot pay for a second attempt does not start one', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([null, doc([])], 60)
+  const { gates, review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+    // Enough for the first attempt and nothing like enough for a second.
+    deadline: Date.now() + 80,
+  })
+
+  assert.equal(calls.length, 1)
+  const lens = gates.find((g) => g.name === REVIEW_LENS)
+  assert.equal(lens?.passed, false)
+  assert.equal(lens?.ran, false)
+  assert.equal(review?.ran, false)
+  assert.match(lens?.detail ?? '', /A second attempt was not started/)
+})
+
+/** And the same measurement, with room to spare, does start one. */
+test('a budget with room to spare does start a second attempt', async () => {
+  const { spec, sandbox, calls } = flakyRuntime([null, doc([])], 60)
+  const { review } = await reviewed({
+    sandbox,
+    agentLens: { spec, guestRoot: '/workspace', baseSha: 'abc123' },
+    deadline: Date.now() + 30_000,
+  })
+  assert.equal(calls.length, 2)
+  assert.equal(review?.ran, true)
+  /**
+   * What the *gate* cost, both attempts together, because that is the question the number
+   * answers: `retryDecision` holds it back so the next round's gate can afford to review
+   * again, and the next round's gate can lose a connection too.
+   */
+  assert.ok((review?.durationMs ?? 0) >= 120, `both attempts, not one: ${review?.durationMs}`)
+})
+
+/**
+ * A review the runner could never run is `ran: false` on the gate as well as in the
+ * runner's own bookkeeping, and that is what carries the distinction across the wire.
+ *
+ * `runReportSchema` sends a flat list of gates. Without this field the control plane sees
+ * `passed: false` and has to guess, which is how a reviewer that never answered came to be
+ * recorded as a patch that needed work — so the half of the fix that lives in
+ * `finalizeRun` depends entirely on this being set here.
+ */
+test('a gate that reached no verdict says so on the gate itself', async () => {
+  const { gates } = await gateWith({})
+  const lens = gates.find((g) => g.name === REVIEW_LENS)
+  assert.equal(lens?.passed, false)
+  assert.equal(lens?.ran, false)
+})
+
 // --- what a refused review does to the run ------------------------------------------
 
 const decide = (over: Record<string, unknown> = {}) =>

@@ -277,6 +277,13 @@ async function reviewCheck(
         name: REVIEW_LENS,
         method: 'agent',
         passed: true,
+        /**
+         * `false`, and it carries nothing: a passing gate is never read for this field,
+         * because `finalizeRun` derives an outcome from the gates that *failed*. Set
+         * anyway, so that "a review happened" means one thing everywhere in this file
+         * rather than one thing on the failures and nothing on the passes.
+         */
+        ran: false,
         detail: 'this run produced no patch, so there was no diff to review',
       },
       review: { ran: false },
@@ -288,6 +295,13 @@ async function reviewCheck(
         name: REVIEW_LENS,
         method: 'agent',
         passed: false,
+        /**
+         * Inconclusive, so this run is `unproved` rather than `changes-requested` — and
+         * that is the right word for it even though nothing about this failure is
+         * transient. The repair is a runner that can invoke a runtime; what the ledger
+         * must not say is that somebody's patch needs work, because nothing looked at it.
+         */
+        ran: false,
         detail:
           'this worker asked for its diff to be reviewed and this runner cannot run an ' +
           'agent lens, so the patch is unreviewed. It is refused rather than skipped: a ' +

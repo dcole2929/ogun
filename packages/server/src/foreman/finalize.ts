@@ -87,7 +87,27 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
    */
   const { policies } = await projectPolicies(db, job.projectId)
 
-  const gateFailed = report.gates.some((g) => !g.passed)
+  const failedGates = report.gates.filter((g) => !g.passed)
+  const gateFailed = failedGates.length > 0
+
+  /**
+   * Did the gate reach a verdict on this work at all, or did it only fail to answer?
+   *
+   * `every` rather than `some`, and the quantifier is the whole of it. One lens saying "I
+   * could not run" alongside a red suite is a run whose patch is broken *and* unreviewed,
+   * and the broken patch is the fact a person has to act on — so this claims inconclusive
+   * only when *nothing* that failed reached a verdict. The gate short-circuits on the
+   * first failure today, so the list is one long in practice; writing it this way means
+   * the derivation does not quietly depend on that and cannot be made wrong by a gate that
+   * stops short-circuiting.
+   *
+   * Read off the gates rather than from a field of its own, and never from a lens name.
+   * `change.testsRun` is documented as the reason: "reading a lens by name here would make
+   * the control plane responsible for knowing which gate happens to be the test one, and a
+   * renamed lens would silently start writing nulls". A gate that says `ran: false` about
+   * itself needs this function to know nothing about which lens it is.
+   */
+  const inconclusive = gateFailed && failedGates.every((g) => g.ran === false)
 
   /**
    * The outcome is derived here, not taken on trust. A runner that reports `approved`
@@ -109,13 +129,24 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
    * the one output that stops the rest of a pipeline is the one output nothing checked.
    * The derived `changes-requested` also blocks the dependents, so the safe direction and
    * the honest one agree here.
+   *
+   * **Which refusal it derives to is the one choice this expression makes about blame.**
+   * `changes-requested` is a verdict on the work and sends a person to read a diff;
+   * `unproved` says the gate never reached one and sends them to look at the gate. The run
+   * that forced the split had thirty-five turns of real review in it, then a dropped
+   * connection, then no verdict file — and the ledger told its operator their patch needed
+   * work over a suite that was green. Both still block, so this is not a weakening: it is
+   * the same refusal with the cause attached, and the cause is what decides whether
+   * anybody should be reading code this morning.
    */
   const outcome: RunOutcome =
     gateFailed &&
     (report.outcome === 'approved' ||
       report.outcome === 'dispatched' ||
       report.outcome === 'declined')
-      ? 'changes-requested'
+      ? inconclusive
+        ? 'unproved'
+        : 'changes-requested'
       : report.outcome
 
   /**
@@ -164,6 +195,16 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
    * than negating the failures: it is what a gate failure derives to, and findings from a
    * run whose own output failed the gate have not earned the inbox.
    *
+   * `unproved` stays excluded too, and it is the one of the six where that is a judgement
+   * rather than a reading. Nothing found this run's output wanting — the gate never
+   * reached a verdict on it — so a case could be made for letting what it noticed through.
+   * It is not made here, and the reason is that this list also decides what is *staged*:
+   * letting an unjudged run publish would be the inbox's first entries from a run nothing
+   * checked, and keeping the behaviour it had as `changes-requested` is the smaller claim.
+   * What survives either way is the run's own note, which is not gated on the outcome, and
+   * the patch, which is on disk — so the night is re-runnable rather than recorded and
+   * forgotten.
+   *
    * `declined` is listed for the same reason `dispatched` had to be added: the verdict
    * decides what happens to the *cycle*, not what the node was allowed to have noticed.
    * A scope evaluator is told to file none — its subject is a ticket, and a finding filed
@@ -203,6 +244,15 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
    * What it buys is the behaviour the verdict is *for*: a dependent edged `block` sees a
    * dependency that did not succeed and is skipped rather than queued, so the plan and
    * implement nodes of a ticket pipeline never start on a ticket that was declined.
+   *
+   * `unproved` lands on `failed` with everything else, which is deliberate and is the
+   * reason the breaker below needs an arm of its own. As *scheduling*, an unjudged run is
+   * a node that did not succeed: nothing may be published from it and nothing downstream
+   * may proceed as though something had been. `failed` is also what makes it re-runnable —
+   * `rerunVerdict` offers the button on any terminal job whose work was never published,
+   * and running it again is the actual repair for a reviewer that dropped a connection.
+   * What `failed` must not drag along with it is the conclusion that this worker is
+   * malfunctioning, and that conclusion is drawn from `jobState` in exactly one place.
    */
   const jobState: JobState =
     outcome === 'approved' || outcome === 'dispatched'
@@ -211,6 +261,17 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
         ? 'skipped'
         : 'failed'
 
+  /**
+   * An `unproved` run is still `gate-failed` here, and that is a scope line rather than a
+   * claim that the two are the same thing. `gate-failed` reads "produced output the verify
+   * gate rejected", which is not what happened — but the coverage ledger is a second
+   * vocabulary with a second page's remedy table keyed on it, and the sentence that says
+   * which it was already travels in `coverage.reason`, written from the gate's own detail
+   * just below. The ledger's question is "which surface did nobody look at last night",
+   * and both values answer it the same way: this one produced nothing anybody can use.
+   * When a reader needs the distinction *on that page*, it is one value in
+   * `COVERAGE_OUTCOMES` and one arm here.
+   */
   const coverageOutcome: CoverageOutcome = gateFailed
     ? 'gate-failed'
     : outcome === 'error'
@@ -639,6 +700,44 @@ export async function finalizeRun(db: Db, report: RunReport): Promise<FinalizeRe
     const threshold = policies.failureBreakerThreshold
     if (job.workerId === null) {
       // nothing to latch
+    } else if (outcome === 'unproved') {
+      /**
+       * **A gate that did not answer is not a worker that failed, and this arm is where
+       * that is decided.** The run landed on `jobs.state = 'failed'`, which would
+       * otherwise increment the count below — so the question has to be asked here or it
+       * gets answered by accident.
+       *
+       * The case for counting it is real and worth stating, because it is about money. A
+       * worker whose gate never reaches a verdict produces nothing publishable, night
+       * after night, at the price of a modifier round plus a review round each time. The
+       * breaker exists to stop exactly that bleed, and it is deliberately coarse — it
+       * counts runs that did not succeed rather than trying to apportion blame, on the
+       * grounds that a control plane at 3am is bad at apportioning blame.
+       *
+       * It loses to two things. The first is what the breaker *means*: it is live state
+       * about one worker, its remedy is a person clearing a latch on the Workers page, and
+       * it says "this one is malfunctioning". A reviewer outage is not a fact about a
+       * worker at all — it is a fact about a model provider, and it is fleet-wide, so a
+       * bad hour latches off every worker whose `verify.expectations` names a review and
+       * leaves somebody clearing N latches the next morning for an outage that ended
+       * overnight. That is the `withheld` argument from `COVERAGE_OUTCOMES` almost word for
+       * word: a value that "sends a reader to the Workers page to clear a latch that in
+       * this case is not set".
+       *
+       * The second is that latching would *hide* the fault. A permanently broken review
+       * seam — a runner that cannot invoke a runtime, a model name that does not resolve —
+       * is diagnosed from the run rows that keep saying the gate never answered. Switch the
+       * worker off after three of them and the rows stop arriving, the symptom disappears,
+       * and what is left is a disabled worker whose latch is not the problem. Breakers are
+       * good at stopping a bleed and bad at reporting a cause; this failure needs the cause
+       * reported.
+       *
+       * So the count is left exactly where it stands: not incremented, because this run
+       * learned nothing about the worker, and not reset either, because that would let a
+       * genuinely failing worker launder two real failures with one outage. That is the
+       * same place an admission refusal leaves it, and for the same reason — `skipped`
+       * takes neither arm because nothing that happened was about the worker.
+       */
     } else if (jobState === 'failed') {
       await tx
         .insert(breakers)

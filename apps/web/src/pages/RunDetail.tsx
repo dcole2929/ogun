@@ -207,13 +207,42 @@ function Produced({ detail }: { detail: RunDetail }) {
           the prompt and the pull request it was revising are the ones it was created with,
           and nothing is emitted a second time.
         */}
-        {detail.rerun?.available && (outcome === 'error' || outcome === 'changes-requested') && (
+        {detail.rerun?.available &&
+          (outcome === 'error' ||
+            outcome === 'changes-requested' ||
+            /**
+             * `unproved` most of all. For the other two, "fixed the cause?" is a question
+             * somebody has to answer first; here the cause is frequently a dropped
+             * connection that is already over, and running the job again is the whole of
+             * the repair.
+             */
+            outcome === 'unproved') && (
           <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
             Fixed the cause? <strong>Run again</strong> above queues this same job — same
             cycle run, same prompt, same ticket. Nothing is emitted a second time, and the
             attempt that failed keeps its own record.
           </p>
         )}
+        {/* Not styled as an error, on the same grounds a decline is not: the class a
+            reader skims for is "go and look at this code", and this is the one refusal
+            where that is the wrong thing to do. The gate's own sentence is underneath,
+            because which lens failed to answer is the whole of what to act on. */}
+        {outcome === 'unproved' && (
+          <p className="note" style={{ marginTop: 0, fontSize: 13 }}>
+            <strong>Nothing judged this.</strong> The work was produced and the gate could
+            not reach a verdict on it — the review of the diff never answered. That is not
+            a complaint about the patch: nothing was found wrong with it, and nothing
+            proved it right. Nothing was published, and this does not count against the
+            worker.
+            {detail.run.detail && (
+              <>
+                {' '}
+                <span className="mono">{detail.run.detail}</span>
+              </>
+            )}
+          </p>
+        )}
+
         {outcome === 'changes-requested' && (
           <p className="error" style={{ marginTop: 0, fontSize: 13 }}>
             The verify gate rejected this run's output, so nothing was persisted —
