@@ -395,6 +395,35 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
    about the pickers under it and has to stay with them. */
 .form > .note { grid-column: 1 / -1; margin: 0; }
 .form small.error { color: var(--red); }
+
+/* The verify gate panel — see WorkerForm's VerifyGateField. Boxed rather than left as
+   another pair of fields in the grid, because it is one subject: the lenses a worker
+   cannot remove sit in the same frame as the ones it chose, and a reader has to be able
+   to see at a glance that the first group is not editable. */
+.form > .gate {
+  grid-column: 1 / -1;
+  display: flex; flex-direction: column; gap: 8px; font-size: 12px;
+  padding: 11px 12px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--bg);
+  /* Spelled out rather than left to the default. Measured: without this line the computed
+     value here is `center`, which shrink-wrapped the heading and the button row and centred
+     them in a panel whose every other line is left-aligned. */
+  align-items: stretch;
+  /* A grid item's automatic minimum size is its MIN-content height, and for a column
+     flexbox full of prose that is the height every sentence would reach if the box were
+     one word wide — measured at 800px against 411px of actual content, which rendered as
+     an empty half-screen inside the border. `min-height: 0` opts out of the automatic
+     minimum, which is the documented way out and the only one of five that worked. */
+  min-height: 0;
+}
+.gate-lenses { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.gate-lenses > li { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+/* The sentence saying why a lens exists takes the rest of the row and wraps under it, so
+   a long one does not push the name and its pill out of alignment. */
+.gate-lenses > li > small { flex: 1 1 24ch; min-width: 18ch; }
+/* A lens that is switched off, struck through rather than removed: "what did this worker
+   opt out of" is the question this surface answers, and an omission answers nothing. */
+.gate-skipped { text-decoration: line-through; opacity: 0.6; }
 input[type='text'],
 /* Password fields are the token gate and the project-secret field. They were unstyled
    because this list named only `text` and untyped inputs, so both rendered as the

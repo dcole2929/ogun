@@ -8,7 +8,10 @@ import {
   RUNTIMES,
   cycleDefinitionSchema,
   cycleMembers,
+  describeVerifyGate,
+  gatePolicy,
   SANDBOX_KINDS,
+  verifySchema,
   workerSchema,
   type Policies,
   type WorkerConfig,
@@ -49,6 +52,20 @@ const workerFields = z.object({
   onMissed: z.enum(['skip', 'runOnce']).default('skip'),
   timeoutMs: z.number().int().positive().optional(),
   enabled: z.boolean().default(true),
+  /**
+   * The verify gate, which the UI edits now rather than only displaying.
+   *
+   * `null` is how it is removed, and it has to be spellable: every other field here
+   * clears with an empty string, and `verify: {}` is not the same statement as no
+   * `verify:` at all — the first writes an empty block into somebody's config.yaml and
+   * the second leaves the key absent, which is what a worker on the defaults should look
+   * like in a diff.
+   *
+   * `verifySchema` is the same parser the runner uses, so a block this route accepts is
+   * one `resolveLenses` can read. Nothing is validated here that the schema does not
+   * validate again when the file is re-indexed.
+   */
+  verify: z.union([verifySchema, z.null()]).optional(),
 })
 
 const createSchema = workerFields.extend({
@@ -82,6 +99,8 @@ const updateSchema = z.object({
   onMissed: z.enum(['skip', 'runOnce']).optional(),
   timeoutMs: z.number().int().positive().optional(),
   enabled: z.boolean().optional(),
+  /** `null` removes the block; omitting it says nothing about it. See `workerFields`. */
+  verify: z.union([verifySchema, z.null()]).optional(),
   expectedHash: z.string().optional(),
 })
 
@@ -229,13 +248,54 @@ workersRoutes.get('/', async (c) => {
       nextRun: r.schedule?.cron ? nextRunOf(r.schedule.cron, r.schedule.tz ?? 'UTC') : null,
       /** Null unless a named cycle runs this worker, in which case it owns the schedule. */
       drivenBy: drivenBy.get(`${r.worker.projectId}:${r.worker.name}`) ?? null,
+      /**
+       * What actually grades this worker's output, mandatory lenses included.
+       *
+       * Composed here rather than in the browser because the rules are core's — which
+       * lenses a modifier cannot remove, and why — and `apps/web` does not depend on
+       * core. It is a description, not a decision: `resolveLenses` in the runner is still
+       * the only thing that chooses what runs, and nothing on this path can change it.
+       *
+       * Off `worker.config` rather than off the columns, because `verify:` has no column
+       * and should not get one: it is the project's declaration, it lives in the file, and
+       * the row is a cache of the file.
+       */
+      gate: describeVerifyGate({
+        permissions: r.worker.permissions as 'observer' | 'reviewer' | 'modifier',
+        verify: verifyOf(r.worker.config),
+        bootstrap: (r.worker.config as { bootstrap?: string } | null)?.bootstrap,
+      }),
     })),
     editable,
     hashes,
     allowSandboxDowngrade,
     policies,
+    /**
+     * The standing gate rules, once for the whole page rather than once per worker.
+     *
+     * The form needs them to describe a gate the person is still typing — a mandatory
+     * lens list that only arrived with a saved worker would leave the editor unable to say
+     * what cannot be removed until after it had been saved.
+     */
+    lensPolicy: gatePolicy(),
   })
 })
+
+/**
+ * A worker's `verify:` out of its stored config, or `undefined`.
+ *
+ * Parsed rather than cast, so a block written by hand into config.yaml before this build
+ * existed — `expectations` with no `lensProfile`, say — gets the schema's defaults filled
+ * in rather than rendering a gate with undefined fields. A block too broken to parse
+ * describes no gate instead of throwing a 500 over a listing; the file's own re-index is
+ * where that is reported.
+ */
+const verifyOf = (config: unknown) => {
+  const raw = (config as { verify?: unknown } | null)?.verify
+  if (raw === undefined || raw === null) return undefined
+  const parsed = verifySchema.safeParse(raw)
+  return parsed.success ? parsed.data : undefined
+}
 
 /**
  * What a cron expression will actually do, answered by the same parser the foreman uses.
@@ -425,6 +485,14 @@ const describe = (file: { path: string; text: string; hash: string }) => ({
  *
  * `egress:` would have been the next one, and it is the one where the silent loss is a
  * container quietly returning to a wider allowlist than the file says (§4.6).
+ *
+ * **`verify` is on this list now**, and the bug above is the reason it needs a sentence.
+ * It is managed because the gate became editable — a person can see which lenses a worker
+ * gets, drop a default, and name who reviews the diff. Being managed is precisely what
+ * made it droppable before, so the two halves that keep it safe are: a PATCH body that
+ * does not mention `verify` leaves `undefined` in the merge and the stored block is
+ * carried through unchanged, and removing the block is a deliberate `verify: null` rather
+ * than an absence. A form that posts a partial worker still cannot erase it by omission.
  */
 const UI_MANAGED_FIELDS = [
   'skill',
@@ -437,6 +505,7 @@ const UI_MANAGED_FIELDS = [
   'onMissed',
   'timeoutMs',
   'enabled',
+  'verify',
 ] as const
 
 const toWorkerConfig = (input: z.infer<typeof workerFields> & Record<string, unknown>): WorkerConfig =>
@@ -464,6 +533,10 @@ const toWorkerConfig = (input: z.infer<typeof workerFields> & Record<string, unk
     // after a missed night was written to config.yaml as `skip` and quietly did not.
     ...(input.onMissed ? { onMissed: input.onMissed } : {}),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
+    // `null` and absent are the same outcome here and different statements upstream: the
+    // PATCH handler's merge keeps a stored block when the body said nothing, and only an
+    // explicit `null` reaches this line as a removal.
+    ...(input.verify ? { verify: input.verify } : {}),
   })
 
 /**

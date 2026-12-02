@@ -11,6 +11,7 @@ import {
   RUN_WITH_EVENTS,
   RUNS,
   RUNS_AFTER_RERUN,
+  SKILLS_FOR_FORM,
 } from './fixtures.ts'
 
 /**
@@ -369,6 +370,80 @@ const SHOTS: Shot[] = [
       await page.selectOption('.scope select', 'ogun')
       await page.locator('tr:has-text("linear-escalations")').first().click()
       await page.waitForSelector('table table')
+    },
+  },
+  {
+    /**
+     * The gate, on the cards, which was visible nowhere at all before this change.
+     *
+     * `fullPage` because the modifier is the third row and it is the one the picture is
+     * about: three lenses it cannot remove, plus the `review` lens it asked for. The
+     * observer above it shows the other half — a default struck through, because it
+     * switched one off rather than because the build lost it.
+     */
+    name: 'worker-gates',
+    path: '/workers',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page.waitForSelector('.gate-line')
+    },
+  },
+  {
+    /**
+     * The editor on a modifier, which is where both halves of this change meet: a model
+     * named as a model rather than as a role, and the gate with its mandatory lenses shown
+     * beside the editable ones.
+     *
+     * The reviewer field is the part worth looking at. It is blank, so the gate uses the
+     * `reviewer` role — and the sentence under it says which model that is and that it is
+     * deliberately not the worker's own.
+     */
+    name: 'worker-editing-gate',
+    path: '/workers',
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      // The skill index the form reads, widened for this shot alone — see SKILLS_FOR_FORM.
+      await reroute(page, '/api/skills', SKILLS_FOR_FORM)
+      await page
+        .locator('.card')
+        .filter({ hasText: 'implement' })
+        .first()
+        .getByRole('button', { name: 'Edit' })
+        .click()
+      await page.waitForSelector('.gate-lenses')
+    },
+  },
+  {
+    /**
+     * What `model: worker` actually runs on, on the page that already answers "what can
+     * this machine do".
+     *
+     * Photographed because the claim the table makes is one a reader has to check against
+     * the words beside it: these are *this host's* pins, and the variable names are the
+     * answer to the next question. A table of four model ids with no attribution would be
+     * worse than none.
+     */
+    name: 'settings-model-router',
+    path: '/settings',
+    act: async (page) => {
+      /**
+       * Scrolled to rather than photographed whole. Settings is 3400px tall, so a
+       * `fullPage` shot of it is a band of four rows in the middle of a page about
+       * credentials — which is a picture nobody can read at review width. The viewport is
+       * the frame, and this puts the subject in it.
+       */
+      await page.waitForSelector('.card table')
+      // `scrollIntoView`, not `scrollIntoViewIfNeeded`: the heading starts one pixel inside
+      // the viewport, so "if needed" is a no-op and the shot is of the page's top.
+      // `instant` because a smooth scroll is a shutter that falls mid-animation.
+      await page.evaluate(() => {
+        const heading = [...document.querySelectorAll('h2')].find(
+          (h) => h.textContent === 'Model router',
+        )
+        heading?.scrollIntoView({ block: 'start', behavior: 'instant' })
+      })
     },
   },
   {

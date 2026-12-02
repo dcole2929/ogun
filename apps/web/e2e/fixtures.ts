@@ -24,6 +24,56 @@ export const STATUS = {
 
 export const ALL_CLEAR = { runnersOnline: 2, drifted: [], breakers: [], sources: [] }
 
+/**
+ * The gate as `/api/workers` describes it. Two shapes, because the two that matter read
+ * differently: a modifier's three lenses are mandatory and carry the sentence saying why,
+ * and everything else gets the standing rubric, which it may switch off.
+ */
+const gateFor = (permissions: string) =>
+  permissions === 'modifier'
+    ? {
+        lenses: [
+          {
+            name: 'commit-message',
+            method: 'tool' as const,
+            origin: 'mandatory' as const,
+            why: "a commit message that closes somebody's issue on merge cannot be unwritten once the branch merges",
+          },
+          {
+            name: 'self-gating',
+            method: 'tool' as const,
+            origin: 'mandatory' as const,
+            why: 'whether this patch edits the file that decides how it is judged',
+          },
+          {
+            name: 'tests',
+            method: 'tool' as const,
+            origin: 'mandatory' as const,
+            why: "the project's own suite. It belongs to the project rather than to this worker",
+          },
+          { name: 'review', method: 'agent' as const, origin: 'declared' as const },
+        ],
+        ungated: false,
+      }
+    : {
+        lenses: [
+          {
+            name: 'schema',
+            method: 'tool' as const,
+            origin: 'default' as const,
+            why: 'the output document parses and carries the fields its kind of worker must emit',
+          },
+          {
+            name: 'grounded',
+            method: 'tool' as const,
+            origin: 'default' as const,
+            why: 'every file and line a finding cites exists in the tree it was read from',
+            ...(permissions === 'observer' ? { skipped: 'skipDefaultLenses' as const } : {}),
+          },
+        ],
+        ungated: false,
+      }
+
 const worker = (
   name: string,
   project: string,
@@ -31,6 +81,7 @@ const worker = (
     permissions?: string
     sandbox?: string
     skillOrigin?: string | null
+    model?: string
   } = {},
 ) => ({
   worker: {
@@ -38,7 +89,7 @@ const worker = (
     name,
     skillRef: name,
     runtime: 'claude',
-    modelRole: 'worker',
+    modelRole: over.model ?? 'worker',
     permissions: over.permissions ?? 'reviewer',
     sandbox: over.sandbox ?? 'container',
     enabled: true,
@@ -52,12 +103,53 @@ const worker = (
   nextRun: null,
   drivenBy: null,
   effectivePrompt: { text: '', source: 'skill' },
+  gate: gateFor(over.permissions ?? 'reviewer'),
 })
+
+/** The standing gate rules, as the route sends them for the editor to compose with. */
+export const LENS_POLICY = {
+  mandatory: {
+    observer: [],
+    reviewer: [],
+    modifier: [
+      {
+        name: 'commit-message',
+        why: "a commit message that closes somebody's issue on merge cannot be unwritten once the branch merges, and nothing here can strip the line without rewriting the artefact a person is reviewing (ADR-0009)",
+      },
+      {
+        name: 'self-gating',
+        why: 'whether this patch edits the file that decides how it is judged. It passes and says so on the timeline, which is the point',
+      },
+      {
+        name: 'tests',
+        why: "the project's own suite. It belongs to the project rather than to this worker, and a worker able to switch it off in its own stanza is a worker that can publish unverified code by editing four words",
+      },
+    ],
+  },
+  defaults: [
+    {
+      name: 'schema',
+      why: 'the output document parses and carries the fields its kind of worker must emit',
+    },
+    {
+      name: 'grounded',
+      why: 'every file and line a finding cites exists in the tree it was read from',
+    },
+  ],
+  bootstrapSwap: {
+    from: 'tests',
+    to: 'project-image',
+    why: "the host builds the .ogun/Dockerfile this patch proposes and runs the patch's own test command inside the image it just built",
+  },
+}
 
 export const WORKERS = {
   workers: [
     worker('adversarial-review', 'ogun'),
     worker('scope-a-ticket', 'ogun', { permissions: 'observer' }),
+    // The modifier, naming its model outright rather than as a role — which is the whole
+    // of what this change made possible, and the row whose gate has lenses it cannot drop.
+    worker('implement', 'ogun', { permissions: 'modifier', model: 'claude-opus-5' }),
     worker('local-thing', 'ogun', { sandbox: 'worktree', skillOrigin: 'project' }),
     worker('security-review', 'heirchive-api'),
     worker('plan-a-ticket', 'heirchive-api'),
@@ -66,6 +158,7 @@ export const WORKERS = {
   hashes: {},
   policies: {},
   allowSandboxDowngrade: {},
+  lensPolicy: LENS_POLICY,
 }
 
 const skill = (name: string, project: string) => ({
@@ -87,6 +180,20 @@ const skill = (name: string, project: string) => ({
 /** The same built-in indexed once per project — the row that started all of this. */
 export const SKILLS = {
   skills: [skill('scope-a-ticket', 'ogun'), skill('scope-a-ticket', 'heirchive-api')],
+}
+
+/**
+ * The skills a worker editor needs to render with its first field filled in.
+ *
+ * Deliberately not added to `SKILLS` above, which is pinned at one skill per project by
+ * the scope test and by the `skills-scoped` shot — a second row there is a test failing
+ * for a reason that has nothing to do with the change that added it. A shot that wants a
+ * bound skill reroutes to this instead. The alternative was a screenshot whose first field
+ * reads "choose a skill…", which looks like a broken page, which is the one thing a
+ * screenshot is here to catch.
+ */
+export const SKILLS_FOR_FORM = {
+  skills: [...SKILLS.skills, skill('implement', 'ogun')],
 }
 
 /** Everything the shell and the pages under test ask for, by path. */
@@ -649,6 +756,43 @@ export const SYSTEM = {
     isRunner: true,
     runnerName: 'this-machine',
   },
+  /**
+   * The router, which existed only in a runner process's memory before this change.
+   *
+   * Two of the four carry an `env` source so the "set by" column has both of its states
+   * in the picture: a pin this build ships, and a pin somebody on this machine chose. They
+   * send a reader to different places, which is the only reason the column exists.
+   */
+  modelRouter: [
+    {
+      runtime: 'claude',
+      role: 'worker',
+      model: 'claude-sonnet-5',
+      source: 'default' as const,
+      env: 'OGUN_CLAUDE_WORKER_MODEL',
+    },
+    {
+      runtime: 'claude',
+      role: 'reviewer',
+      model: 'claude-opus-5',
+      source: 'default' as const,
+      env: 'OGUN_CLAUDE_REVIEWER_MODEL',
+    },
+    {
+      runtime: 'codex',
+      role: 'worker',
+      model: 'gpt-5.6-sol',
+      source: 'env' as const,
+      env: 'OGUN_CODEX_WORKER_MODEL',
+    },
+    {
+      runtime: 'codex',
+      role: 'reviewer',
+      model: 'gpt-5.6-sol',
+      source: 'env' as const,
+      env: 'OGUN_CODEX_REVIEWER_MODEL',
+    },
+  ],
   projectSecrets: [{ project: 'heirchive-api', name: 'linear', state: 'present' as const }],
   projectSecretWrites: {
     allowed: true,

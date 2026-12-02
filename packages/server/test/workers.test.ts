@@ -211,6 +211,23 @@ describe('worker api', () => {
   const errorOf = async (res: Response): Promise<string> =>
     ((await res.json()) as { error?: string }).error ?? ''
 
+  /**
+   * One worker's block out of the whole file.
+   *
+   * Needed because this file holds several workers by the time the gate tests run, and one
+   * of them carries a `verify:` block of its own — so a whole-file `doesNotMatch` for
+   * `skipDefaultLenses:` reads that worker's keys as the one under test and fails on a
+   * file that is exactly right.
+   */
+  const stanza = (text: string, name: string): string => {
+    const lines = text.split('\n')
+    const start = lines.findIndex((l) => l.trimEnd() === `  ${name}:`)
+    if (start === -1) return ''
+    let end = start + 1
+    while (end < lines.length && /^\s{4,}\S|^\s*$/.test(lines[end] ?? '')) end++
+    return lines.slice(start, end).join('\n')
+  }
+
 
   before(async () => {
     root = await mkdtemp(join(tmpdir(), 'ogun-api-'))
@@ -328,6 +345,118 @@ describe('worker api', () => {
       ['proxy.golang.org'],
       'and the index agrees with the file',
     )
+  })
+
+  /**
+   * The gate, now editable through the UI — and the two writes that are not the same.
+   *
+   * Removing the block has to be an explicit `null`, because `verify` joined
+   * `UI_MANAGED_FIELDS` the moment the form could edit it, and a managed field is one the
+   * PATCH handler will delete from the file if the rebuilt worker does not mention it.
+   * That is exactly the silent data loss the test above guards against, so the two
+   * directions are asserted together: a body that says nothing leaves the block alone, and
+   * only a body that says `null` removes it.
+   */
+  test('the ui can write a verify block, and only a null removes it', async () => {
+    const res = await send('/api/workers', {
+      projectSlug: slug,
+      name: 'gated',
+      skill: 'review',
+      permissions: 'modifier',
+      model: 'claude-opus-5',
+      verify: {
+        expectations: [{ name: 'review', method: 'agent' }],
+        skipDefaultLenses: ['grounded'],
+        lensProfile: 'default',
+        reviewer: { model: 'claude-sonnet-5' },
+      },
+    })
+    assert.equal(res.status, 201)
+
+    const text = await readFile(configPath, 'utf8')
+    assert.match(text, /model: claude-opus-5/, 'the concrete model was not written')
+    assert.match(text, /name: review/)
+    assert.match(text, /- grounded/)
+    assert.match(text, /model: claude-sonnet-5/, 'the reviewer model was not written')
+
+    // A patch about something else leaves it alone.
+    const { worker } = await state('gated')
+    await send(`/api/workers/${worker!.id}`, { enabled: false }, 'PATCH')
+    assert.match(stanza(await readFile(configPath, 'utf8'), 'gated'), /skipDefaultLenses:/)
+
+    // And `null` takes it away, which is what "back to the defaults" means.
+    const res2 = await send(`/api/workers/${worker!.id}`, { verify: null }, 'PATCH')
+    assert.equal(res2.status, 200)
+    const cleared = await readFile(configPath, 'utf8')
+    // Scoped to this worker's own stanza: another worker in this file carries a `verify:`
+    // block of its own, and a whole-file match would read its keys as this one's.
+    assert.doesNotMatch(stanza(cleared, 'gated'), /verify:|skipDefaultLenses:/)
+    assert.match(cleared, /^ {2}gated:$/m, 'the worker itself should survive')
+  })
+
+  /**
+   * What the listing says about a gate, which is the whole of what the page can show.
+   *
+   * The mandatory entries are the assertion worth having: a modifier gets three lenses it
+   * cannot remove, they are marked as such, and they carry the sentence saying why — so a
+   * person reading `lensProfile: none` on a modifier is told it changed nothing rather
+   * than being left to believe they switched the gate off.
+   */
+  test('the listing describes each gate, mandatory lenses included', async () => {
+    const res = await h.fetch(`/api/workers?project=${slug}`)
+    const body = (await res.json()) as {
+      workers: Array<{
+        worker: { name: string }
+        gate: { lenses: Array<{ name: string; origin: string; why?: string; skipped?: string }> }
+      }>
+      lensPolicy: { mandatory: Record<string, Array<{ name: string }>>; defaults: Array<{ name: string }> }
+    }
+
+    const gated = body.workers.find((w) => w.worker.name === 'gated')
+    assert.ok(gated, 'the worker created above should be listed')
+    assert.deepEqual(
+      gated.gate.lenses.map((l) => [l.name, l.origin]),
+      [
+        ['commit-message', 'mandatory'],
+        ['self-gating', 'mandatory'],
+        ['tests', 'mandatory'],
+      ],
+      'a modifier whose verify block was just cleared is still held to its three lenses',
+    )
+    for (const lens of gated.gate.lenses) assert.ok((lens.why ?? '').length > 40)
+
+    // A reviewer's gate is the standing rubric, and it is editable rather than mandatory.
+    const nightly = body.workers.find((w) => w.worker.name === 'nightly')
+    assert.deepEqual(
+      nightly?.gate.lenses.map((l) => [l.name, l.origin]),
+      [
+        ['schema', 'default'],
+        ['grounded', 'default'],
+      ],
+    )
+
+    // The rules themselves, which the editor needs before anything has been saved.
+    assert.deepEqual(body.lensPolicy.mandatory.modifier?.map((l) => l.name), [
+      'commit-message',
+      'self-gating',
+      'tests',
+    ])
+    assert.deepEqual(body.lensPolicy.defaults.map((l) => l.name), ['schema', 'grounded'])
+  })
+
+  test('a reviewer on a different harness is refused rather than written', async () => {
+    const res = await send('/api/workers', {
+      projectSlug: slug,
+      name: 'cross-house',
+      skill: 'review',
+      permissions: 'modifier',
+      verify: { expectations: [], skipDefaultLenses: [], lensProfile: 'default', reviewer: { runtime: 'codex' } },
+    })
+    // The schema's refusal, not this route's: `workerSchema.parse` in `toWorkerConfig`
+    // throws before anything reaches the file, which is why the assertion is that the
+    // file is untouched rather than that the status is a particular number.
+    assert.ok(res.status >= 400, 'it should not be accepted')
+    assert.doesNotMatch(await readFile(configPath, 'utf8'), /cross-house/)
   })
 
   test('a stale hash from the client is refused', async () => {

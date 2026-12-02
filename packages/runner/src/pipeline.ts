@@ -604,6 +604,12 @@ export async function executeJob(
     }
 
     const model = resolveModel(job.runtime, job.model)
+    /**
+     * Who grades the patch, decided here rather than at the gate for the reason the gate's
+     * own comment gives: the runtime and the model are two of the three things
+     * `runVerifyGate` is handed rather than allowed to build.
+     */
+    const reviewer = reviewerModel(job, model)
     await cp.started(job.runId, {
       repoSha: workspace.sha,
       runtime: job.runtime,
@@ -779,6 +785,38 @@ export async function executeJob(
               ts: new Date().toISOString(),
               seq: nextSeq(parser),
               payload: { note: downgrade.notice, uncontained: true, sandbox: 'worktree' },
+            },
+          ]
+        : []),
+      /**
+       * The reviewer and the worker resolving to one model, said out loud — see
+       * `reviewerModel`.
+       *
+       * Only for a modifier, because only a modifier's patch is read by the review lens;
+       * and only when both sides pinned something, because two absent pins are not a
+       * claim about two models. It is not a warning and not a refusal: the codex router
+       * has one model for both roles by account constraint, so this is the normal state
+       * there, and the thing worth recording is that it *was* the state rather than that
+       * somebody got away with something.
+       */
+      ...(reviewer.sameAsWorker && job.permissions === 'modifier'
+        ? [
+            {
+              type: 'runner.note' as const,
+              ts: new Date().toISOString(),
+              seq: nextSeq(parser),
+              payload: {
+                note:
+                  `the reviewer and the worker both resolve to ${reviewer.model} on this ` +
+                  `runtime, so any review lens here is a second pass by the model that ` +
+                  `wrote the patch rather than a second opinion` +
+                  (reviewer.source === 'declared'
+                    ? ' — this worker asked for that in `verify.reviewer.model`'
+                    : ''),
+                reviewerModel: reviewer.model,
+                reviewerSource: reviewer.source,
+                sameAsWorker: true,
+              },
             },
           ]
         : []),
@@ -1075,17 +1113,15 @@ export async function executeJob(
          * and a test that drives the gate without them gets a lens that *refuses* rather
          * than one that quietly passes. See `reviewCheck`.
          *
-         * The `reviewer` role, not `job.model`. A patch graded by the model that wrote
-         * it is the cheap half of a second opinion and the wrong half: §4.7 puts the
-         * strong model on judgment for exactly this reason, and the whole reason a
-         * modifier can afford it is that this runs once at the end rather than for the
-         * length of the round.
+         * Whatever `reviewerModel` decided, which is never `job.model` unless a person
+         * wrote it there by hand. A patch graded by the model that wrote it is the cheap
+         * half of a second opinion and the wrong half: §4.7 puts the strong model on
+         * judgment for exactly this reason, and the whole reason a modifier can afford it
+         * is that this runs once at the end rather than for the length of the round.
          */
         agentLens: {
           spec,
-          ...(resolveModel(job.runtime, 'reviewer')
-            ? { model: resolveModel(job.runtime, 'reviewer') as string }
-            : {}),
+          ...(reviewer.model ? { model: reviewer.model } : {}),
           guestRoot,
           baseSha: workspace.sha,
         },
@@ -1703,6 +1739,47 @@ export async function projectTestCommand(
  * then it is worth less than nothing, because it was the loud thing that was supposed to
  * be enough.
  */
+/**
+ * Which model reads the diff, and whether that is the same one that wrote it.
+ *
+ * ### The rule, and why it is a function rather than an expression
+ *
+ * `verify.reviewer.model` if the worker named one; otherwise the `reviewer` role for this
+ * worker's runtime. **Never `job.model`.** That negative is the whole content of §4.7's
+ * second half, and it has to survive the arrival of a worker that names a concrete model:
+ * before this change the only way to say "run on opus" was `model: reviewer`, and the
+ * reviewer role resolved to opus too — so the first config to spell `model: claude-opus-5`
+ * out loud would have had its patch graded by its own model without a line of code
+ * changing. Writing the rule down once, with a name, is what stops the default drifting
+ * into the thing it exists to prevent.
+ *
+ * ### Coincidence is allowed and is said out loud
+ *
+ * It cannot be refused. The codex router has one model for both roles, because a ChatGPT
+ * account is offered exactly one — so "the reviewer is the worker's model" is already the
+ * unavoidable state of every codex modifier, and a refusal would be a gate nobody can
+ * pass. A person may also mean it. So the two coinciding returns `sameAsWorker`, and the
+ * caller puts a sentence on the timeline: a second opinion from the same model is worth
+ * having and worth knowing about, and the failure mode is believing you have two houses
+ * reading the patch when you have one.
+ */
+export function reviewerModel(
+  job: { runtime: string; verify?: unknown },
+  workerModel: string | undefined,
+): { model: string | undefined; source: 'declared' | 'role'; sameAsWorker: boolean } {
+  const declared = job.verify ? verifySchema.parse(job.verify).reviewer?.model : undefined
+  const model = declared
+    ? resolveModel(job.runtime, declared)
+    : resolveModel(job.runtime, 'reviewer')
+  return {
+    model,
+    source: declared ? 'declared' : 'role',
+    // Both undefined is not a coincidence worth reporting: neither side pinned anything,
+    // so there is no claim about two models to be wrong about.
+    sameAsWorker: model !== undefined && model === workerModel,
+  }
+}
+
 export function sandboxDowngrade(input: {
   sandbox: 'container' | 'worktree'
   permissions: 'observer' | 'reviewer' | 'modifier'

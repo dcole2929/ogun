@@ -343,6 +343,7 @@ function ProjectWorkers({
           projectSlug={slug}
           allowSandboxDowngrade={allowSandboxDowngrade}
           {...(hash ? { configHash: hash } : {})}
+          {...(meta?.lensPolicy ? { lensPolicy: meta.lensPolicy } : {})}
           onDone={() => setCreating(false)}
         />
       )}
@@ -374,6 +375,7 @@ function ProjectWorkers({
             existing={row.worker}
             {...(row.drivenBy ? { drivenBy: row.drivenBy.cycle } : {})}
             {...(hash ? { configHash: hash } : {})}
+            {...(meta?.lensPolicy ? { lensPolicy: meta.lensPolicy } : {})}
             onDone={() => setEditing(null)}
           />
         ) : (
@@ -475,7 +477,44 @@ function WorkerCard({
           </div>
           <div className="muted" style={{ fontSize: 13 }}>
             skill <Link to={`/skills/${row.project.slug}/${w.skillRef}`}>{w.skillRef}</Link> ·
-            model {w.modelRole}
+            model <span className="mono">{w.modelRole}</span>
+          </div>
+          {/*
+            The gate, on the card, because it was previously visible nowhere at all.
+
+            Lens names rather than a count: "3 lenses" is a number nobody can act on, and
+            which lens is missing is the whole question. A lens this worker switched off
+            stays in the line struck through, for the reason the editor keeps it — a line
+            that silently omits `grounded` reads the same whether somebody dropped it or
+            this build never had it. "no gate" is said in words because it is a real
+            configuration and an alarming-looking one, and a reader should not have to
+            infer it from an empty space.
+          */}
+          <div className="muted gate-line" style={{ fontSize: 12, marginTop: 3 }}>
+            {'gate '}
+            {row.gate.lenses.length === 0 ? (
+              <em>none — nothing grades this worker's output</em>
+            ) : (
+              row.gate.lenses.map((lens, i) => (
+                <span key={lens.name + i}>
+                  {i > 0 && ' · '}
+                  <span
+                    className={lens.skipped ? 'mono gate-skipped' : 'mono'}
+                    title={
+                      lens.skipped
+                        ? `switched off by ${lens.skipped}`
+                        : lens.origin === 'mandatory'
+                          ? `always runs — ${lens.why ?? ''}`
+                          : lens.origin === 'declared'
+                            ? `declared in verify.expectations (${lens.method})`
+                            : (lens.why ?? '')
+                    }
+                  >
+                    {lens.name}
+                  </span>
+                </span>
+              ))
+            )}
           </div>
           <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
             {row.schedule?.cron ? (

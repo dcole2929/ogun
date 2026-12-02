@@ -175,7 +175,20 @@ workers:
   implement:
     skill: make-a-change
     runtime: claude
-    model: reviewer
+    # Named outright rather than as `reviewer`, and this stanza is what the change that
+    # allowed it was for. `model: reviewer` resolved here too — the claude router points
+    # that role at opus — but it said "whatever the strong slot holds", and the question
+    # anybody asks of this worker is "is it on sonnet or opus", which the word `reviewer`
+    # cannot answer without a second file open.
+    #
+    # It also hid something. The review lens below is handed the `reviewer` role, and this
+    # worker *was* the reviewer role, so every patch this node has produced was graded by
+    # the model that wrote it — the cheap half of a second opinion and the wrong half
+    # (§4.7). That has not changed by writing it out: both still resolve to
+    # `claude-opus-5`, and a second opinion from a different house would need a reviewer on
+    # a different harness, which does not work yet (see `reviewerSchema`). What has changed
+    # is that the run now says so on its timeline instead of nobody noticing.
+    model: claude-opus-5
     permissions: modifier
     sandbox: container
     # `review`, and it is the only agent lens this build wires (ADR-0015). It reads the

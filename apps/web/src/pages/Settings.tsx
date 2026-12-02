@@ -20,7 +20,7 @@ export function SettingsPage() {
   if (error) return <p className="error">{String(error)}</p>
   if (isLoading || !data) return <Empty>loading…</Empty>
 
-  const { controlPlane, host, checkouts, projectSecrets } = data
+  const { controlPlane, host, checkouts, projectSecrets, modelRouter } = data
   const localOnly = ['127.0.0.1', 'localhost', '::1'].includes(controlPlane.bind)
 
   return (
@@ -128,6 +128,69 @@ export function SettingsPage() {
             )}
           </dd>
         </dl>
+      </div>
+
+      {/*
+        What `model: worker` actually runs on.
+
+        This table existed only in a runner process's memory: `MODEL_ROUTER` was
+        environment-only, so the answer to "which model will this worker use" could be
+        found by reading source and in no other way. It belongs beside "what this machine
+        has installed" because it is the same kind of fact — a property of the host, not of
+        a project — and because the variable names are the answer to the next question.
+
+        Read-only, deliberately. There is nowhere to write it: a pin comes from this
+        process's environment, so a writable control would mean either editing the
+        operator's shell profile from a web page or inventing a fourth place a model id can
+        live, beside the defaults, the environment, and the worker's own `model:` — which is
+        the per-worker knob, is editable on the Workers page, and is where "this worker
+        should use opus" belongs.
+      */}
+      <h2>Model router</h2>
+      <div className="card">
+        <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
+          What a worker's <span className="mono">model:</span> resolves to when it names a role
+          rather than a model. A worker may also name a concrete model, which is sent as
+          written and does not pass through this table.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Runtime</th>
+              <th>Role</th>
+              <th>Model</th>
+              <th>Set by</th>
+            </tr>
+          </thead>
+          <tbody>
+            {modelRouter.map((pin) => (
+              <tr key={`${pin.runtime}:${pin.role}`}>
+                <td>{pin.runtime}</td>
+                <td>{pin.role}</td>
+                <td className="mono">
+                  {pin.model === '' ? (
+                    <span className="muted">
+                      none — the harness picks its own account default
+                    </span>
+                  ) : (
+                    pin.model
+                  )}
+                </td>
+                <td className="mono muted" style={{ fontSize: 11 }}>
+                  {pin.source === 'env' ? pin.env : `default · ${pin.env}`}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p className="muted" style={{ fontSize: 12, marginBottom: 0 }}>
+          Set a variable to a model id to change a role, or to the empty string to send no{' '}
+          <span className="mono">--model</span> at all — which is the portable answer when a
+          pin turns out to be wrong on a new machine. <strong>This is this host's answer.</strong>{' '}
+          The variables live on whichever machine runs the runner, and a control plane cannot
+          read another machine's environment; if a runner elsewhere claims these jobs, its own
+          environment decides and the run records the model it actually used.
+        </p>
       </div>
 
       <h2>Local checkouts</h2>

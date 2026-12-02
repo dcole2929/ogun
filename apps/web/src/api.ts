@@ -19,6 +19,24 @@ export type SystemInfo = {
     runnerName: string | null
   }
   /**
+   * What `model: worker` and `model: reviewer` resolve to on the control-plane host, and
+   * the environment variable that changes each one.
+   *
+   * Read-only on this page, and the honest caveat travels with it: the variables live on
+   * whichever machine runs the *runner*, and a control plane cannot read another machine's
+   * environment. The page says whose answer this is rather than implying it is every
+   * runner's. A worker that needs a specific model names it in its own `model:` field,
+   * which is editable and is per worker rather than per machine.
+   */
+  modelRouter: Array<{
+    runtime: string
+    role: string
+    /** Empty string means "send no `-m`" — the harness picks its account default. */
+    model: string
+    source: 'default' | 'env'
+    env: string
+  }>
+  /**
    * Which projects have an API key on the control-plane machine, by name.
    *
    * Presence only, and there is no field for a value — the server's type has none either
@@ -356,6 +374,48 @@ export type SkillDetail = {
   project: { slug: string }
 }
 
+/** One lens in a worker's gate, as the server describes it. */
+export type GateLens = {
+  name: string
+  method: 'tool' | 'agent'
+  /**
+   * `mandatory` is a lens this worker cannot remove — the three a modifier is held to.
+   * `default` is the standing rubric over an output document, which it can switch off.
+   * `declared` is one it asked for in `verify.expectations`.
+   */
+  origin: 'mandatory' | 'default' | 'declared'
+  why?: string
+  /** Set on a default this worker switched off, and names how. */
+  skipped?: 'skipDefaultLenses' | 'lensProfile'
+  model?: string
+}
+
+/** What the server says about the gate rules themselves, independent of any worker. */
+export type LensPolicy = {
+  mandatory: Record<string, Array<{ name: string; why: string }>>
+  defaults: Array<{ name: string; why: string }>
+  bootstrapSwap: { from: string; to: string; why: string }
+}
+
+/**
+ * The verify block as it is written in config.yaml — what the form edits and the schema
+ * parses. `reviewer.runtime` is in the schema and refused when it differs from the
+ * worker's own runtime; the form offers the model and says why the runtime is not on
+ * offer.
+ */
+export type VerifyBlock = {
+  expectations: Array<{
+    name: string
+    method: 'tool' | 'agent'
+    command?: string
+    prompt?: string
+    model?: string
+  }>
+  skipDefaultLenses: string[]
+  lensProfile: 'default' | 'none'
+  reviewer?: { runtime?: string; model?: string }
+}
+
 export type WorkerRow = {
   worker: {
     id: string
@@ -398,6 +458,14 @@ export type WorkerRow = {
    * default_prompt rather than having none of its own.
    */
   effectivePrompt: { text: string; source: 'worker' | 'skill' | 'fallback' }
+  /**
+   * What grades this worker's output — the lenses that run, and the ones it opted out of.
+   *
+   * Described by the server from core's rules, never computed here. The mandatory entries
+   * are the point of showing it at all: a person reading `lensProfile: none` has every
+   * reason to think they switched the gate off, and for a modifier they did not.
+   */
+  gate: { lenses: GateLens[]; ungated: boolean }
 }
 
 /** What the config.yaml looks like after an edit, so the UI can show what it changed. */
@@ -416,6 +484,16 @@ export type WorkerInput = {
   schedule?: string
   onMissed?: string
   enabled: boolean
+  /**
+   * The verify gate. `null` removes the block; omitting the key says nothing about it and
+   * leaves whatever config.yaml has.
+   *
+   * Those two are not the same request, which is why this is not `VerifyBlock |
+   * undefined`: a form that posted `{}` for "I did not touch the gate" would write an
+   * empty `verify:` into somebody's file, and a worker on the defaults has to look like a
+   * worker with no `verify:` key in the diff a person is about to commit.
+   */
+  verify?: VerifyBlock | null
   /** Compare-and-swap token, so two tabs cannot silently clobber each other. */
   expectedHash?: string
 }
@@ -1022,6 +1100,15 @@ export const api = {
           source: 'project' | 'unsynced'
         }
       >
+      /**
+       * The standing gate rules: which lenses each permission profile cannot remove, with
+       * the sentence saying why, and the two defaults a worker may switch off.
+       *
+       * From the server because they are core's rules, and this bundle deliberately does
+       * not import core. Once for the page rather than per worker, because the editor needs
+       * them to describe a gate that has not been saved yet.
+       */
+      lensPolicy: LensPolicy
     }>(`/api/workers${project ? `?project=${project}` : ''}`),
   createWorker: (input: WorkerInput) =>
     json<{ worker: WorkerRow['worker']; config: ConfigSnapshot }>('/api/workers', {
