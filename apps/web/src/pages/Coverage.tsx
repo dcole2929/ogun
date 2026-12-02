@@ -31,6 +31,18 @@ const REMEDY: Record<string, string> = {
   cancelled: 'Trigger it again from Workers when you want it.',
   errored: 'Open the run for the failure, fix it, and trigger again.',
   'gate-failed': "Open the run — its output was rejected, and the gate says why.",
+  /**
+   * The one remedy on this page that deliberately does not name the command.
+   *
+   * Every other value here has a single fix whatever the row says, so the text can be
+   * written once. This one's depends on *which label* went unmet — an unbuilt project image
+   * is `ogun image build .` in a checkout, a `gpu` nobody declared is `ogun runner init
+   * --labels`, and no runner at all is `ogun runner init` — and the row's own `reason`,
+   * composed when the node was withheld, already carries whichever of the three it was. A
+   * generic line beside it would be a second answer, shorter and wrong two thirds of the
+   * time.
+   */
+  withheld: 'Give a machine that capability — the reason names which, and what to run there.',
 }
 
 const MEANING: Record<string, string> = {
@@ -46,6 +58,8 @@ const MEANING: Record<string, string> = {
   blocked: 'never ran: a dependency in its cycle did not succeed',
   cancelled: 'never ran: stopped deliberately',
   abandoned: 'never ran: ended without reporting, inferred from the job',
+  withheld:
+    'never ran: batches of this were already queued waiting for a capability nothing here has, so Ogun stopped adding to them',
   'not-selected': 'not part of this batch',
 }
 

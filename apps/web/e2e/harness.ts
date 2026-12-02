@@ -2,7 +2,16 @@ import { createServer, type Server } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { chromium, type Browser, type Page } from 'playwright'
-import { CYCLES, LINEAR_OPTIONS, ROUTES, RUN_DETAIL, SKILLS, SOURCES, WORKERS } from './fixtures.ts'
+import {
+  COVERAGE,
+  CYCLES,
+  LINEAR_OPTIONS,
+  ROUTES,
+  RUN_DETAIL,
+  SKILLS,
+  SOURCES,
+  WORKERS,
+} from './fixtures.ts'
 
 const DIST = new URL('../dist/', import.meta.url).pathname
 
@@ -158,6 +167,10 @@ export async function open(
     // Per-project paths, which carry the slug in the path rather than the query.
     if (/\/api\/projects\/[^/]+\/sources$/.test(url.pathname)) body = SOURCES
     if (/\/api\/projects\/[^/]+\/cycles$/.test(url.pathname)) body = CYCLES
+    // The ledger, keyed off the slug in the path. An override wins so a shot can choose
+    // which batch it is photographing.
+    if (/\/api\/projects\/[^/]+\/coverage$/.test(url.pathname))
+      body = overrides['/api/coverage'] ?? COVERAGE
     if (/\/api\/projects\/[^/]+\/linear-options$/.test(url.pathname))
       // An override wins, so a test can show the editor with its suggestions missing.
       body = overrides['/api/linear-options'] ?? LINEAR_OPTIONS

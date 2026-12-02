@@ -680,6 +680,103 @@ export const LINEAR_OAUTH = {
   failures: {},
 }
 
+/**
+ * The queue with a requirement nothing in the fleet advertises, which `RUNS` deliberately
+ * does not have: its one pending row is `claimable`, so every other shot of that page is a
+ * picture of an ordinary wait.
+ *
+ * Two facts are being photographed together and the page has to say both. The jobs keep
+ * waiting — that is the trade §4.3 makes on purpose, and the reason the rows are still
+ * there — *and* Ogun stops creating more of them once several batches are waiting on the
+ * same label. A banner that said only the first implied the schedule would go on filling
+ * this list forever; one that said only the second would read as though the work had been
+ * thrown away.
+ *
+ * `liveRunners: 2`, because zero is the other branch — "no runner has joined yet" — and
+ * the brake has no opinion in that state at all.
+ */
+export const QUEUE_UNMATCHED = {
+  runs: [],
+  pending: [
+    {
+      job: {
+        id: 'job-unclaimable',
+        nodeKey: 'implement',
+        state: 'queued',
+        createdAt: '2026-10-14T03:00:00.000Z',
+        cycleRunId: 'cr-11',
+        dependsOn: [],
+      },
+      requires: ['claude', 'docker', 'project-image:ogun'],
+      cycle: { name: 'nightly' },
+      dependencies: [],
+      worker: { id: 'w-2', name: 'implement' },
+      project: { slug: 'ogun' },
+      reach: 'unmatched',
+      missing: ['project-image:ogun'],
+    },
+  ],
+  onlineRunners: 2,
+  liveRunners: 2,
+}
+
+/**
+ * The ledger with a `withheld` row in its latest batch — the night Ogun declined to enqueue
+ * a fourth copy of a job nothing could claim.
+ *
+ * Three rows rather than one, because the claim this page makes is that the words are kept
+ * apart: `found` is a reviewer that ran and reported, `clean` is one that ran and reported
+ * nothing, and `withheld` is work that was never created and whose remedy is on a machine
+ * rather than on the Workers page. A fixture with one row photographs a pill; this
+ * photographs the distinction.
+ */
+export const COVERAGE = {
+  coverage: [
+    {
+      coverage: {
+        outcome: 'withheld',
+        ran: false,
+        selected: true,
+        findingCount: 0,
+        reason:
+          '3 batches are already queued waiting for project-image:ogun, which nothing in ' +
+          'the fleet advertises, so this one was not enqueued — build the image with ' +
+          '`ogun image build .` in the checkout on a runner',
+        runId: null,
+      },
+      cycleRun: { id: 'cr-12', startedAt: '2026-10-16T03:00:00.000Z', state: 'failed' },
+      cycle: { name: 'nightly' },
+      worker: { name: 'implement' },
+    },
+    {
+      coverage: {
+        outcome: 'found',
+        ran: true,
+        selected: true,
+        findingCount: 2,
+        reason: null,
+        runId: 'run-approved',
+      },
+      cycleRun: { id: 'cr-12', startedAt: '2026-10-16T03:00:00.000Z', state: 'failed' },
+      cycle: { name: 'nightly' },
+      worker: { name: 'adversarial-review' },
+    },
+    {
+      coverage: {
+        outcome: 'clean',
+        ran: true,
+        selected: true,
+        findingCount: 0,
+        reason: null,
+        runId: 'run-clean',
+      },
+      cycleRun: { id: 'cr-10', startedAt: '2026-10-15T03:00:00.000Z', state: 'complete' },
+      cycle: { name: 'nightly' },
+      worker: { name: 'adversarial-review' },
+    },
+  ],
+}
+
 export const ROUTES: Record<string, unknown> = {
   '/api/projects': PROJECTS,
   '/api/system/status': STATUS,
@@ -691,6 +788,9 @@ export const ROUTES: Record<string, unknown> = {
   '/api/workers': WORKERS,
   '/api/findings': { findings: [] },
   '/api/runs': { runs: [], pending: [], onlineRunners: 1, liveRunners: 1 },
+  // A list route, not a run: see the `(?!notes$)` exclusion in the harness. Empty by
+  // default, so the coverage page's note lookup resolves rather than 404s.
+  '/api/runs/notes': { notes: [] },
   '/api/runners': { runners: [], addresses: [], tokenRequired: false, reachabilityWarning: null },
 }
 
