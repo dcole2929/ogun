@@ -727,6 +727,18 @@ better. Consequences, in order of when they bite:
   `.ogun/Dockerfile` installs them; the entrypoint starts them before the agent runs.
   This is what per-project images are for, and it keeps the job a single unit with
   nothing to orchestrate.
+- **The project declares how to start them, and Ogun decides whether to.** [built] A
+  `services:` block in `.ogun/config.yaml` names one command — `start: .ogun/stack.sh up`
+  — read from the blob at the pinned base, and run by the base image's entrypoint inside
+  the sandbox before the agent's first turn.
+  The runner sends it only for a job where `runsInProjectImage` is true (a modifier that
+  is not bootstrapping), so a reviewer's container is never told the command exists.
+  That inverts what came before, which was `OGUN_PROJECT_SERVICES=0` and a *convention*
+  that the project's own entrypoint check it: a project that never wrote the check got
+  the stack anyway, and nothing could tell that from a saving. A failed start command
+  exits a reserved code and fails the job with the command named, rather than surfacing
+  later as a suite that could not connect. A project with no `services:` block behaves
+  exactly as it did, env var and all.
 - **A project whose suite genuinely requires orchestrating multiple containers is out
   of scope for autonomous runs** until there's a better answer. Record that as a
   limitation rather than reaching for the socket.

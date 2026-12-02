@@ -4,6 +4,7 @@ import { cycleConfigSchema } from './cycle.ts'
 import { sourceSchema } from './source.ts'
 import { egressSchema } from './egress.ts'
 import { envSchema, type EnvConfig } from './env.ts'
+import { servicesSchema, type ServicesConfig } from './services.ts'
 import { CONNECTED_APPS } from '../connections.ts'
 import { needsProjectImage, projectImageLabel } from '../image.ts'
 
@@ -605,6 +606,13 @@ export const projectConfigSchema = z.object({
    * another worker's gate never got.
    */
   env: envSchema.prefault({}),
+  /**
+   * How the project's own stack is brought up (`services.ts`). A peer of `tests:` and
+   * `env:`, and the third member of the same family: one repository has one way to start
+   * itself, and the reason it is declared here rather than written into an entrypoint is
+   * that Ogun has to be able to *not* run it — see the header of `services.ts`.
+   */
+  services: servicesSchema.prefault({}),
   policies: policiesSchema.prefault({}),
 })
 export type ProjectConfig = z.infer<typeof projectConfigSchema>
@@ -635,6 +643,36 @@ export function readEnv(yamlText: string): EnvConfig | undefined {
   }
   const parsed = z.object({ env: envSchema.prefault({}) }).safeParse(raw)
   return parsed.success ? parsed.data.env : undefined
+}
+
+/**
+ * The `services:` block out of a `config.yaml`, from text, on the same terms as `readEnv`
+ * and for the same reason: this is read from the blob at the pinned base, and the blob may
+ * carry a `workers:` block written by a build of Ogun that is not the one reading it. What
+ * runs *around* an agent must not depend on the rest of the file parsing.
+ *
+ * The pinned blob and never the workspace, which is the part that makes it trustworthy at
+ * all. A modifier has a read-write checkout; `services.start` is a command Ogun runs inside
+ * that container before the agent gets a turn, so read off disk it would be an agent
+ * choosing what the host executes on its behalf — one line in its own `config.yaml`. The
+ * blob at the pinned base is the copy a person reviewed and merged (ADR-0009, §4.6).
+ *
+ * Follows `readEnv`'s asymmetry rather than `readTestCommand`'s, because this is a
+ * prerequisite and not a gate. `undefined` means the file did not parse *or* its `services:`
+ * block did not, and the caller refuses the run; an empty object means the file parsed and
+ * declared nothing, which is what nearly every repository says and what every repository
+ * written before this block existed says. Folding those together would stop every job on
+ * every project that has no stack.
+ */
+export function readServices(yamlText: string): ServicesConfig | undefined {
+  let raw: unknown
+  try {
+    raw = parseYaml(yamlText)
+  } catch {
+    return undefined
+  }
+  const parsed = z.object({ services: servicesSchema.prefault({}) }).safeParse(raw)
+  return parsed.success ? parsed.data.services : undefined
 }
 
 /**
