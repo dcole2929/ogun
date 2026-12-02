@@ -207,6 +207,167 @@ describe('a modifier run is recorded', () => {
     const rows = await db.select().from(schema.changes).where(eq(schema.changes.runId, r.runId))
     assert.equal(rows.length, 1)
   })
+
+  // --- a gate that did not answer is not a patch that needs work ---------------------
+
+  /**
+   * The breaker row for this describe's one worker, read as a pair.
+   *
+   * Every test in this block shares the worker, so the count is cumulative and nothing
+   * here may assert an absolute value — what each test owns is the *change* it made. That
+   * is the right shape for this property anyway: "an unproved run moves nothing" is a
+   * statement about a delta, and a test that happened to know the count would start
+   * failing the day somebody adds a failing run above it.
+   */
+  const breaker = async (): Promise<{ failures: number; openedAt: Date | null }> => {
+    const [worker] = await db
+      .select()
+      .from(schema.workers)
+      .where(eq(schema.workers.projectId, projectId))
+    const [row] = await db
+      .select()
+      .from(schema.breakers)
+      .where(eq(schema.breakers.workerId, worker!.id))
+    return { failures: row?.consecutiveFailures ?? 0, openedAt: row?.openedAt ?? null }
+  }
+
+  /**
+   * The run this value was added for: thirty-five turns of genuine review, then
+   * `API Error: Connection lost mid-response`, then no verdict file — over a patch whose
+   * suite was green. It was recorded as `changes-requested`, which is the gate's verdict
+   * on the *work*, and it told its operator their patch needed changes.
+   *
+   * `unproved` is the same refusal with the cause attached. It still blocks — nothing is
+   * published and the job failed — and the difference is entirely about where it sends the
+   * person who reads it: one to a diff, this one to the gate.
+   */
+  test('a gate that reached no verdict is not recorded as a patch that needs work', async () => {
+    const r = await runOnce({
+      ...withPatch,
+      gates: [
+        {
+          name: 'review',
+          method: 'agent',
+          passed: false,
+          ran: false,
+          detail: 'the review of this diff produced no verdict this gate can read',
+        },
+      ],
+      change: { ...withPatch.change, testsRun: true, testsPassed: true },
+    })
+
+    assert.equal(r.result.outcome, 'unproved')
+    // It blocks exactly as `changes-requested` does: an unjudged patch is not publishable,
+    // and nothing downstream may proceed as though it were.
+    assert.equal(r.result.jobState, 'failed')
+    // Recorded anyway, with its green suite on it — which is the evidence that the patch
+    // was never the problem.
+    assert.equal(r.rows[0]?.testsRun, true)
+    assert.equal(r.rows[0]?.testsPassed, true)
+  })
+
+  /**
+   * **A reviewer that answered still produces `changes-requested`.** The whole value of
+   * the split is that it is narrow: a gate that reached a verdict is a verdict about the
+   * work, and an outcome that absorbed those would be a ledger in which no patch is ever
+   * recorded as needing changes.
+   */
+  test('a gate that reached a verdict is still the gate rejecting the work', async () => {
+    const r = await runOnce({
+      ...withPatch,
+      gates: [
+        {
+          name: 'review',
+          method: 'agent',
+          passed: false,
+          ran: true,
+          detail: 'the review of this diff refused it on 1 ground(s)',
+        },
+      ],
+    })
+    assert.equal(r.result.outcome, 'changes-requested')
+  })
+
+  /**
+   * Silence from the gate is read as a verdict, not as an absence of one.
+   *
+   * A runner older than `GateResult.ran` reports no such field, and every lens that
+   * existed before it reached a verdict. Taking the missing value for "inconclusive" would
+   * turn every ordinary refusal from every older runner into an `unproved` run that counts
+   * against nothing — so only an explicit `false` moves an outcome, which is the direction
+   * that keeps refusing.
+   */
+  test('a runner that says nothing about the gate still gets changes-requested', async () => {
+    const r = await runOnce({
+      ...withPatch,
+      gates: [{ name: 'tests', method: 'tool', passed: false, detail: '2 failing' }],
+    })
+    assert.equal(r.result.outcome, 'changes-requested')
+  })
+
+  /**
+   * A red suite beside a review that never answered is a patch that needs work.
+   *
+   * `every` rather than `some`, and this is the case that decides which: the patch really
+   * is broken, that is the fact somebody has to act on, and letting the silent reviewer
+   * rename the outcome would hide a red suite behind a reviewer's outage.
+   */
+  test('an unreviewed patch with a red suite is still a patch that needs work', async () => {
+    const r = await runOnce({
+      ...withPatch,
+      gates: [
+        { name: 'tests', method: 'tool', passed: false, ran: true, detail: '2 failing' },
+        { name: 'review', method: 'agent', passed: false, ran: false, detail: 'no verdict' },
+      ],
+      change: { ...withPatch.change, testsRun: true, testsPassed: false },
+    })
+    assert.equal(r.result.outcome, 'changes-requested')
+  })
+
+  /**
+   * **A reviewer outage does not latch a worker off.** The reason the breaker has an arm
+   * of its own: the run lands on `jobs.state = 'failed'`, which would otherwise count.
+   *
+   * The breaker is live state about one worker and its remedy is a person clearing a latch
+   * on the Workers page. A reviewer that stops answering is a fact about a model provider
+   * and is fleet-wide, so counting it would latch off every worker that asked for a review
+   * on the night of an outage and leave somebody clearing them the next morning for a
+   * cause that has already passed. It would also hide a permanently broken review seam
+   * behind a disabled worker whose latch is not the problem.
+   *
+   * Not reset either, which is the other half: a worker with two real failures behind it
+   * must not be able to launder them with one outage.
+   */
+  test('a gate that did not answer neither latches the breaker nor clears it', async () => {
+    const silent = {
+      ...withPatch,
+      gates: [
+        { name: 'review', method: 'agent', passed: false, ran: false, detail: 'no verdict' },
+      ],
+    } satisfies Omit<RunReport, 'runId'>
+
+    // A real failure first, so there is a count for the outages to leave alone — a
+    // breaker sitting at zero cannot show the difference between "not incremented" and
+    // "reset".
+    const before = await breaker()
+    const failed = await runOnce({
+      ...withPatch,
+      gates: [{ name: 'tests', method: 'tool', passed: false, ran: true, detail: '2 failing' }],
+    })
+    assert.equal(failed.result.outcome, 'changes-requested')
+    const counted = await breaker()
+    assert.equal(counted.failures, before.failures + 1, 'a red suite is the worker failing')
+
+    // Three outages in a row, which is the shape of a bad night at a model provider.
+    for (let i = 0; i < 3; i++) {
+      const r = await runOnce(silent)
+      assert.equal(r.result.outcome, 'unproved')
+    }
+
+    const after = await breaker()
+    assert.equal(after.failures, counted.failures, 'not incremented, and not reset either')
+    assert.deepEqual(after.openedAt, counted.openedAt, 'and nothing was latched or unlatched')
+  })
 })
 
 

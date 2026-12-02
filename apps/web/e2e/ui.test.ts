@@ -436,11 +436,19 @@ describe('the runs list', () => {
     await page.click('.key button')
     await page.waitForSelector('.key-list')
     const key = (await page.textContent('.key-list')) ?? ''
-    // The four that are deliberately not interchangeable, each in its own words.
+    // The five that are deliberately not interchangeable, each in its own words.
     assert.match(key, /its answer was no/, 'declined is a result, not a failure')
     assert.match(key, /harness or the agent failed/, 'error is somebody going to fix it')
     assert.match(key, /verify gate rejected its output/, 'changes-requested is the gate')
     assert.match(key, /A modifier ran and left a patch/, 'dispatched produced something')
+    // The pair this key most has to separate: a verdict on the work, and no verdict at
+    // all. They are both red-ish words for a blocked run, and only one of them is about
+    // the patch.
+    assert.match(
+      key,
+      /could not reach a verdict on it/,
+      'unproved is the gate not answering, not the work being wrong',
+    )
 
     // Only the words on the page. A key listing outcomes no row has is padding between a
     // reader and the one definition they came for — and `skipped` is the clearest case,
@@ -474,10 +482,22 @@ describe('the runs list', () => {
     const { page } = h
     await onList(page)
     const again = page.locator('tbody .linklike')
-    assert.equal(await again.count(), 2, 'the crash and the gate rejection, and nothing else')
+    assert.equal(
+      await again.count(),
+      3,
+      'the crash, the gate rejection and the gate that never answered, and nothing else',
+    )
 
     const failed = page.locator('tr:has(a[href="/runs/run-error"])')
     assert.match((await failed.textContent()) ?? '', /failed · run again/)
+
+    /**
+     * The row that most needs the control, because for this one pressing it *is* the
+     * repair: a reviewer that lost its connection is repaired by asking again, where a red
+     * suite is repaired by somebody reading code first.
+     */
+    const unproved = page.locator('tr:has(a[href="/runs/run-unproved"])')
+    assert.match((await unproved.textContent()) ?? '', /nothing judged it · run again/)
 
     const publishedRow = page.locator('tr:has(a[href="/runs/run-dispatched"])')
     assert.equal(

@@ -158,6 +158,14 @@ const OUTCOME_TONE: Record<string, string> = {
   dispatched: 'green',
   succeeded: 'green',
   'changes-requested': 'red',
+  /**
+   * Yellow, next to a red `changes-requested`, and the colour is the whole point of the
+   * outcome. Red says "a verdict was reached and it was no", which is what sends somebody
+   * to read a diff. Nothing judged an `unproved` run, so red would send them to read a
+   * patch that may well be fine — the mistake this value was added to stop. Yellow is
+   * already what this page means by "nothing broke and nothing went ahead".
+   */
+  unproved: 'yellow',
   error: 'red',
   failed: 'red',
   skipped: 'yellow',
@@ -233,6 +241,8 @@ export const STATUS_HELP: Record<string, string> = {
   approved: 'The worker ran, the verify gate passed, and its findings — possibly zero — were persisted.',
   'changes-requested':
     'The worker ran and the verify gate rejected its output, so nothing was persisted. The gate’s word, not the worker’s: a finding that fails its own schema or cites a file that does not exist is worse than none.',
+  unproved:
+    'The worker ran and produced work, and the gate could not reach a verdict on it — the review of the diff never answered. Nothing is known to be wrong with the work and nothing proved it right either, so this is the one refusal that is not about the patch. Nothing was published; running the job again is usually the whole repair, and it does not count toward the worker’s failure breaker.',
   skipped:
     'Admission refused the job before any agent ran — the failure breaker is open, or the worker is disabled. Nothing was looked at and nothing was spent.',
   dispatched: 'A modifier ran and left a patch. Whether that patch was published is a separate fact.',

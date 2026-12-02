@@ -8,6 +8,7 @@ import {
   RERUN_PRESSED,
   RUN_FAILED,
   RUN_PUBLISHED,
+  RUN_UNPROVED,
   RUN_WITH_EVENTS,
   RUNS,
   RUNS_AFTER_RERUN,
@@ -353,6 +354,18 @@ const SHOTS: Shot[] = [
     path: '/runs/run-published',
     now: '2026-10-16T15:00:00.000Z',
     routes: { '/api/runs/run-published': RUN_PUBLISHED },
+  },
+  {
+    /**
+     * The refusal that is not about the patch, which is the one thing a picture can check.
+     * Beside `run-rerun` this is a note rather than an error, the sentence says nothing
+     * judged the work rather than that the gate rejected it, and the control underneath is
+     * the whole repair instead of a question about a cause.
+     */
+    name: 'run-unproved',
+    path: '/runs/run-unproved-detail',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/runs/run-unproved-detail': RUN_UNPROVED },
   },
   {
     /**

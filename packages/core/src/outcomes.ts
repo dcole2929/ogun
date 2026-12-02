@@ -8,6 +8,34 @@ export const RUN_OUTCOMES = [
   'approved',
   /** Reviewer ran and the verify gate rejected the output — nothing persisted. */
   'changes-requested',
+  /**
+   * The worker ran and produced work, and the gate could not reach a verdict on it: a
+   * lens that was asked a question and did not answer, rather than one that answered no.
+   *
+   * The run that forced this value was a modifier whose patch was fine. Thirty-five turns
+   * of genuine review, then `API Error: Connection lost mid-response`, and no verdict file
+   * — so the review lens refused, `finalizeRun` derived the run down to
+   * `changes-requested`, and the ledger told the operator their patch needed work. The
+   * suite had been green. The sentence under the outcome was the only thing in the row
+   * that said otherwise, and nobody reads a sentence to check whether a red word means
+   * what it says.
+   *
+   * `changes-requested` is the gate's verdict on the *work*, and the two call for opposite
+   * repairs: one sends a person to read a diff, this one sends them to look at the
+   * reviewer — or simply to run the job again, because a dropped connection is repaired by
+   * a second attempt. Collapsing them makes "did anything actually judge last night's
+   * patches" unanswerable from the one column that is supposed to answer it (principle 6).
+   *
+   * `error` is the other near miss and is wrong in the other direction: the harness did
+   * not fail and neither did the agent. A patch exists, its suite was green, and every
+   * deterministic lens passed — what is missing is a judgement, not a result.
+   *
+   * It blocks exactly as `changes-requested` does: nothing is published, the job state is
+   * `failed`, and the dependents do not run. An unjudged patch is not a publishable one.
+   * What it does **not** do is count toward the per-worker failure breaker — see
+   * `finalizeRun`, where the reasoning lives next to the counter.
+   */
+  'unproved',
   /** Admission refused the job before any agent ran. */
   'skipped',
   /** Modifier produced a patch (phase 3). */

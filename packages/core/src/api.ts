@@ -216,6 +216,36 @@ export const gateResultSchema = z.object({
   method: z.enum(['tool', 'agent']),
   passed: z.boolean(),
   detail: z.string().optional(),
+  /**
+   * Whether this lens reached a verdict at all — the split `VerifyOutcome.tests` and
+   * `VerifyOutcome.review` already make, said on the gate itself so that the control plane
+   * can read it (principle 6).
+   *
+   * It exists because `passed: false` carries two unrelated facts. "I read the diff and
+   * refuse it" is a verdict about the work; "I never produced a verdict" is a fact about
+   * the lens, and `finalizeRun` has to tell them apart to decide whether a run is
+   * `changes-requested` or `unproved`. Those facts travel inside the runner on
+   * `review.ran`, and that structure stops at the wire: `runReportSchema` carries a flat
+   * list of gates, so without this the distinction is thrown away at exactly the boundary
+   * where the outcome is decided.
+   *
+   * On the gate rather than as a `review:` block beside `change:`, deliberately. The
+   * alternative is a per-lens field in the report plus a control plane that knows which
+   * gate happens to be the review one — the arrangement `change.testsRun` is documented as
+   * avoiding, because "reading a lens by name here would make the control plane
+   * responsible for knowing which gate happens to be the test one, and a renamed lens
+   * would silently start writing nulls". A gate that says so itself needs no such
+   * knowledge, and the day the tests lens wants the same distinction it sets the same
+   * field rather than adding a second one.
+   *
+   * **Absent means a lens that did not say, and is read as having reached a verdict.**
+   * Every lens before this field existed reached one, every runner older than it reports
+   * none, and the two readings are not symmetric: taking silence for "inconclusive" would
+   * quietly turn every ordinary refusal into an `unproved` run that counts against
+   * nothing. So only an explicit `false` moves an outcome, which is the direction that
+   * keeps refusing.
+   */
+  ran: z.boolean().optional(),
 })
 export type GateResult = z.infer<typeof gateResultSchema>
 

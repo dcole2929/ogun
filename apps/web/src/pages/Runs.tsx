@@ -469,6 +469,20 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
       </>
     )
   }
+  /**
+   * Said as a fact about the gate rather than about the patch, because the word next to it
+   * is the one thing standing between a reader and an hour spent looking at code nobody
+   * complained about. "Rejected by the gate" above and this are the same column and
+   * opposite mornings.
+   */
+  if (r.run.outcome === 'unproved') {
+    return (
+      <>
+        nothing judged it
+        <RerunLink run={r} />
+      </>
+    )
+  }
   if (r.run.outcome === 'error') {
     return (
       <>
