@@ -36,6 +36,7 @@ const recorder = () => {
     publish: async () => assert.fail('a review opened a pull request'),
     revise: async () => assert.fail('a review pushed commits'),
     unlabel: async () => assert.fail('a review took a label off'),
+    ready: async () => assert.fail('a review marked a pull request ready'),
     comment: async (input) => {
       comments.push(input)
     },

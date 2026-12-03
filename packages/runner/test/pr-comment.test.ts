@@ -17,8 +17,11 @@ import { test } from 'node:test'
  * is the only thing that notices when a later edit reaches for `exec` or interpolates a
  * number into a string.
  *
- * The method under test is `comment`, which is the one that exists and is not yet called
- * by anything. `openPullRequestBranches`, `headOf` and `publish` are left to the seam's own tests for
+ * The method under test is `comment`, which now has two callers — a revision, and the
+ * review the gate posts on a pull request it approved — and had none when this file was
+ * written. That is why the argv matters more than it did: the body is agent prose on one
+ * of those paths, and the number arrives from a database row on the other.
+ * `openPullRequestBranches`, `headOf` and `publish` are left to the seam's own tests for
  * now: this file is the place to add them, and a fake `gh` that has to also impersonate
  * `git push` to a real remote is the fixture `publish.test.ts` already is.
  */

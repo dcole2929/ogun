@@ -26,6 +26,10 @@ import type { Sandbox } from './sandbox/index.ts'
  * decides whether there is another round — the gate is where a rejection reason is
  * produced, and `retry.ts` is where it is turned into a decision. Nothing about a lens
  * changes for that; `retryable()` there reads the results this returns.
+ *
+ * The two kinds of lens can also be run as two calls — see `only` — because a modifier's
+ * draft pull request is now opened between them. That changes nothing about what any lens
+ * decides; it is the order in which the *publisher* hears about it.
  */
 export type VerifyInput = {
   config: VerifyConfig | undefined
@@ -100,6 +104,31 @@ export type VerifyInput = {
   bootstrap?: Omit<ProjectImageInput, 'sandbox' | 'patch' | 'deadline'>
   /** Timeline events an agent lens produced, handed to the caller that owns the sequence. */
   onLensEvent?: (events: RunEvent[]) => void
+  /**
+   * Run only one half of the gate, so the caller can do something between the halves.
+   *
+   * Absent is the whole gate in one call, which is what every reviewer and observer run
+   * does and what this function did exclusively. A modifier now asks for `'tool'`, acts,
+   * and then asks for `'agent'` — because the thing it does in between is open a draft
+   * pull request, and the order the product owner settled is "a patch that does not build
+   * is not published; a patch that builds is published and then reviewed" (see
+   * `publishDraft`). The review of the diff is a model round of several minutes, and a
+   * draft that only appears after it is a draft that appears last.
+   *
+   * **A split rather than a callback**, which was the other way to do it: the gate could
+   * take an `onToolLensesPassed` hook and publish from inside. Rejected because it would
+   * make this module the thing that decides a pull request exists — the gate's whole
+   * contract is that it answers a question and acts on nothing — and a reader following
+   * the publish would land in the middle of a grading loop. Two calls and
+   * `combineOutcomes` keep both facts where they belong: the pipeline sequences, the gate
+   * judges.
+   *
+   * Running the halves in order with nothing in between is exactly one whole call: the
+   * tool loop short-circuits on the first failure and the caller is required not to ask
+   * for the agent half after one — which is the same condition the single call enforced
+   * by returning early. `combineOutcomes` says what happens to the results.
+   */
+  only?: 'tool' | 'agent'
 }
 
 export type VerifyOutcome = {
@@ -174,7 +203,7 @@ export async function runVerifyGate(input: VerifyInput): Promise<VerifyOutcome> 
     ...(image ? { image } : {}),
   })
 
-  for (const lens of lenses.filter((l) => l.method === 'tool')) {
+  for (const lens of input.only === 'agent' ? [] : lenses.filter((l) => l.method === 'tool')) {
     if (lens.name === TESTS_LENS && !lens.command) {
       const checked = await testsCheck(input)
       tests = checked.tests
@@ -231,7 +260,7 @@ export async function runVerifyGate(input: VerifyInput): Promise<VerifyOutcome> 
    * passing an expectation somebody wrote down is the failure this whole column is
    * shaped around.
    */
-  for (const lens of lenses.filter((l) => l.method === 'agent')) {
+  for (const lens of input.only === 'tool' ? [] : lenses.filter((l) => l.method === 'agent')) {
     if (lens.name !== REVIEW_LENS) {
       results.push({
         name: lens.name,
@@ -250,6 +279,39 @@ export async function runVerifyGate(input: VerifyInput): Promise<VerifyOutcome> 
   }
 
   return outcome()
+}
+
+/**
+ * The two halves of one gate, back together — `only: 'tool'` then `only: 'agent'`.
+ *
+ * Field by field rather than `{ ...first, ...second }`, and that is the whole reason this
+ * is a named function instead of a spread at the call site. A spread would silently keep
+ * whichever half happened to set a key last, so the day `VerifyOutcome` grows a field the
+ * agent half fills in, a tool-half default would quietly win and nothing would fail. Here
+ * a new field does not compile until somebody has said which half owns it.
+ *
+ * `gates` concatenates in call order, which is the order a single call produces: the
+ * deterministic lenses first, then the agent ones. The run report carries this array and
+ * `finalizeRun` reads any failed entry in it as the gate's answer, so the order is
+ * presentation and the contents are the verdict.
+ *
+ * `tests` and `image` come from the first half and `review` from the second, because that
+ * is where each is produced and nothing else sets them. Taken with `??` in both
+ * directions anyway: a caller that hands the halves over in the wrong order, or passes
+ * the same outcome twice, gets the measurement rather than an `undefined` that
+ * `retryDecision` would read as "nothing measured what this gate costs to run again" and
+ * refuse a second round over.
+ */
+export function combineOutcomes(first: VerifyOutcome, second: VerifyOutcome): VerifyOutcome {
+  const tests = first.tests ?? second.tests
+  const review = second.review ?? first.review
+  const image = first.image ?? second.image
+  return {
+    gates: [...first.gates, ...second.gates],
+    ...(tests ? { tests } : {}),
+    ...(review ? { review } : {}),
+    ...(image ? { image } : {}),
+  }
 }
 
 /**

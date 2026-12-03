@@ -127,11 +127,18 @@ runsRoutes.post('/:id/report', async (c) => {
  * Three things are checked, and each of them is a claim a runner should not be able to
  * make on its own:
  *
- *   - the run is recorded as `dispatched`. That is the only outcome that means "there was
- *     a patch to publish" (§5.2), and it is the control plane that decides it — a gate
- *     failure derives `dispatched` down to `changes-requested` in `finalizeRun`. A runner
- *     announcing a pull request for a run this database calls failed is either confused
- *     or lying, and either way the row must not say the work was published.
+ *   - the run has *finished*, and finished in one of the ways that leaves a patch behind.
+ *     This used to be `dispatched` alone, on the grounds that it is the only outcome
+ *     meaning "there was a patch to publish" (§5.2) and that a runner announcing a pull
+ *     request for a run this database calls failed is either confused or lying. Half of
+ *     that argument expired when the publisher started opening the draft *before* the
+ *     review of the diff (ADR-0009): a draft on a run the gate then refused is now the
+ *     honest outcome and not a confused one, which is why `changes-requested`, `unproved`
+ *     and `error` are listed below with a sentence each. What has not expired is the other
+ *     half, and it is the one this check is really for: an unfinished run — `outcome` null
+ *     — cannot record a publish, so "report before you record" is enforced here rather
+ *     than merely observed by the runner. The outcomes that are refused are the ones that
+ *     say no patch ever existed.
  *   - a `changes` row exists. Nothing to fill in otherwise.
  *   - that row has no branch yet. Two publishes of one run means something has gone
  *     wrong upstream, and the first pull request is the one already linked from the run
@@ -141,17 +148,48 @@ runsRoutes.post('/:id/report', async (c) => {
  * writes two columns of one row that the transaction already created, so there is no
  * partial state to protect and nothing else racing for it.
  */
+/**
+ * The outcomes a pull request may be recorded against, as an allowlist.
+ *
+ * A list rather than a negation, on exactly the grounds `finalizeRun`'s `reported` list is
+ * one: a new run outcome should arrive here refused and be argued about, not admitted by
+ * default into the route that writes "this work is on GitHub".
+ *
+ *  - `dispatched` — the gate accepted everything and the draft has been marked ready.
+ *  - `changes-requested` — the review refused the patch. The draft exists, carries the
+ *    review's complaint, and stays a draft; recording it is what puts the link on the
+ *    Runs page and what lets a re-run of the job recognise its own branch.
+ *  - `unproved` — nothing reached a verdict. Same draft, and the row is the only place a
+ *    reader can find out that there is one.
+ *  - `error` — the run crashed *after* the draft went up. The least comfortable of the
+ *    four and the one with the most to lose by being left out: without it the branch is
+ *    an orphan, and a re-run of the job finds a branch of its own name that no record
+ *    claims and refuses to touch it (`collisionVerdict`).
+ *
+ * Not listed: `approved` (a modifier that changed nothing has no patch), `skipped`
+ * (admission refused it before an agent ran), `declined` (a verdict that the work should
+ * not be attempted, which the report refuses to file as `dispatched` in the first place),
+ * and a null outcome, which is a run that has not reported — the case this check exists
+ * for and the one that keeps the publish from preceding the report.
+ */
+const PUBLISHABLE_OUTCOMES = new Set<string>([
+  'dispatched',
+  'changes-requested',
+  'unproved',
+  'error',
+])
+
 runsRoutes.post('/:id/published', async (c) => {
   const { db } = c.var.ctx
   const body = runPublishedSchema.parse({ ...(await c.req.json()), runId: c.req.param('id') })
 
   const run = await db.query.runs.findFirst({ where: eq(runs.id, body.runId) })
   if (!run) return c.json({ error: 'no such run' }, 404)
-  if (run.outcome !== 'dispatched') {
+  if (!PUBLISHABLE_OUTCOMES.has(run.outcome ?? '')) {
     return c.json(
       {
-        error: `run ${body.runId} is recorded as "${run.outcome ?? 'not finished'}", not ` +
-          '"dispatched" — only a run that ended with a publishable patch can have one',
+        error: `run ${body.runId} is recorded as "${run.outcome ?? 'not finished'}" — only a ` +
+          'run that has finished and left a patch can have a pull request',
       },
       409,
     )

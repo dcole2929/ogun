@@ -335,6 +335,14 @@ const permanence = (
  *    its change and say so, which is an `approved` run with a note rather than a second
  *    red patch. Said out loud because the pressure at this point in a round is entirely
  *    the other way.
+ *
+ * And one thing it is told that used to be the opposite. This prompt said "a run that ends
+ * refused produces no pull request at all", which was true and was the sharpest thing in
+ * it; a patch that passed the tests lens is now pushed to a draft pull request before the
+ * review of it runs, so what a refused round ends with is a draft nobody has cleared. The
+ * replacement is not softer — the next round's commits land on that same branch, which
+ * means the thing an agent is being asked to improve is already somewhere a person can
+ * see.
  */
 export function retryPrompt(input: {
   round: number
@@ -361,9 +369,12 @@ export function retryPrompt(input: {
   const minutes = Math.max(1, Math.round(input.agentBudgetMs / 60_000))
 
   return [
-    'Your work was extracted and graded, and the verify gate refused to publish it. This',
-    `is round ${input.round} of ${input.maxRounds}; there is no round after the last one,`,
-    'and a run that ends refused produces no pull request at all.',
+    'Your work was extracted and graded, and the verify gate refused to let it through.',
+    `This is round ${input.round} of ${input.maxRounds}, and there is no round after the`,
+    'last one. If your work passed the test gate it is already pushed to a draft pull',
+    'request; your next commits go onto that same branch, and the draft is only handed to',
+    'a person once the gate stops refusing it. A round that ends refused leaves a draft',
+    'carrying this complaint.',
     '',
     'What the gate said, verbatim:',
     '',

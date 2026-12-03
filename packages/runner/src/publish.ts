@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import type { PinnedPolicies, RunOutcome } from '@ogun/core'
+import type { GateResult, PinnedPolicies, RunOutcome } from '@ogun/core'
 import { GIT_HARDENING, RUNNER_IDENTITY, gitIn } from './workspace.ts'
 
 const run = promisify(execFile)
@@ -19,6 +19,16 @@ const run = promisify(execFile)
  * GitHub is through these two files.
  *
  *   patch → scratch worktree → git am → push → gh pr create --draft
+ *
+ * **The draft is opened before the whole gate has finished, and stays a draft until it
+ * has.** That is the one ordering in this file a reader is likely to arrive with the wrong
+ * model of, because it used to be the other way round. The tests lens is still a gate —
+ * nothing that does not build is pushed — but the review of the diff runs *after* this
+ * module has opened the pull request, a refused review sends the work round again on the
+ * same branch (`alreadyPublished`), and `markReady` is what finally says the thing is
+ * ready to read. Publishing a draft is not a claim that the work is done; it is the work
+ * being visible while it is argued about. See `publishIfReady` in `pipeline.ts` for why
+ * that distinction is what keeps "report before you publish" intact.
  *
  * **A scratch worktree of the project's own checkout, not a fresh clone.** The worktree
  * shares the object store, so `git am` costs nothing to set up and the commits it writes
@@ -100,11 +110,16 @@ export type Publication = {
   /**
    * Something that went wrong *after* the work landed, and so is not a refusal.
    *
-   * One case today: a revision whose label could not be removed. The commits are on the
-   * branch and the reviewer has been told, so the run succeeded — but a person looking at
-   * that pull request sees a label saying work is pending, and the only place that can be
-   * explained is here. A third state, because flattening it into either of the two above
-   * would report a landed revision as a failure or lose the sentence entirely.
+   * Four cases today, and they are the same shape: a revision whose label could not be
+   * removed, a re-run that updated a branch rather than opening a second pull request, a
+   * publish whose review could not be posted on the pull request it approved, and a draft
+   * that passed its review and could not be marked ready (`markReady`). In each one the
+   * commits are on the branch and the run succeeded — but a person looking at that pull
+   * request sees something that is not the whole truth: a label saying work is pending, a
+   * draft saying nobody has read it, or a missing review that was the one thing saying
+   * what had been checked. Here is the only place any of that can be explained. A third
+   * state, because flattening it into either of the two above would report landed work as
+   * a failure or lose the sentence entirely.
    */
   warning?: string
 }
@@ -116,7 +131,8 @@ export type Publication = {
  * ordinary local work that needs no secret and can be tested without one. This type is
  * where that stops, and it is deliberately the smallest surface that can still do the
  * job: count what Ogun already has open, get one branch to the remote with a draft pull
- * request on it, and say something on a pull request that is already there.
+ * request on it, say something on a pull request that is already there, and take the draft
+ * flag off one the gate has finished with.
  *
  * There is exactly one implementation today, `githubCli`, which shells out to the host's
  * `git` and `gh`. Two more are expected, and the seam exists so that they arrive as new
@@ -183,23 +199,6 @@ export type PublishRemote = {
     body: string
   }): Promise<{ url: string }>
   /**
-   * Say something on a pull request that already exists.
-   *
-   * On this seam rather than at a call site because commenting is a write to GitHub, and
-   * a write to GitHub needs the credential this type is the only holder of. A caller that
-   * reached for `gh pr comment` where it stood would be the "ambient `gh` at every call
-   * site" ADR-0009 rejected — undiscoverable, and one more thing to unpick the day the
-   * installation token arrives. Three methods, still one credential path.
-   *
-   * Called on one path: a revision, after its commits are on the branch (§4.13). That
-   * was the change to the job wire this comment used to predict — `changeRequest` on a
-   * claimed job, carrying the number as far as the runner.
-   *
-   * Still only that one path, and for the reason it always gave: a decline and a
-   * gate-refused patch are both rounds in which no pull request of ours exists to comment
-   * on. Posting on somebody's pull request stays a side effect a caller decides to want.
-   */
-  /**
    * Put new commits on a pull request that already exists.
    *
    * `publish`'s sibling, and separate from it because the two differ in the only way that
@@ -238,6 +237,49 @@ export type PublishRemote = {
     number: number
     label: string
   }): Promise<void>
+  /**
+   * Take the draft flag off a pull request this publisher opened.
+   *
+   * The one write on this seam that is a *claim* rather than an artefact. Everything else
+   * here puts something where a person can see it; this says "the gate has finished with
+   * this and it is yours to read", which is why it is the last thing to happen in a run
+   * and the only thing that waits for the control plane's recorded outcome (`markReady`).
+   *
+   * Separate from `publish` rather than a second argument to it, for the reason `revise`
+   * is separate: the two run at different times and on different evidence. `publish` runs
+   * in the middle of a round on the strength of a green suite; this runs after the report,
+   * on the strength of an outcome this process did not decide. A `draft: boolean` on
+   * `publish` would put both behind one call and the choice would get made from whatever
+   * was in scope.
+   *
+   * There is no un-ready. `gh pr ready --undo` exists and nothing here calls it: a draft
+   * that was marked ready has been read by then, and a runner that could put a pull
+   * request back into draft could undo a person's own decision about somebody's work.
+   */
+  ready(input: {
+    /** The project's checkout on this host. How the remote and its credential are found. */
+    repo: string
+    /** The pull request's number on that repository. */
+    number: number
+  }): Promise<void>
+  /**
+   * Say something on a pull request that already exists.
+   *
+   * On this seam rather than at a call site because commenting is a write to GitHub, and
+   * a write to GitHub needs the credential this type is the only holder of. A caller that
+   * reached for `gh pr comment` where it stood would be the "ambient `gh` at every call
+   * site" ADR-0009 rejected — undiscoverable, and one more thing to unpick the day the
+   * installation token arrives. Seven methods, still one credential path.
+   *
+   * **Two callers now, and they are the same shape.** A revision, after its commits are
+   * on the branch (§4.13); and an ordinary publish, after the draft pull request exists,
+   * carrying the verify gate's review of the diff. Both comment because they have a pull
+   * request of Ogun's to comment on and something about it a reader cannot otherwise see
+   * — which is the condition this method's old "one caller" note was really stating. A
+   * decline and a gate-refused patch still comment on nothing, for the reason they always
+   * did: there is no pull request of ours there. Posting on somebody's pull request stays
+   * a side effect a caller decides to want.
+   */
   comment(input: {
     /** The project's checkout on this host. How the remote and its credential are found. */
     repo: string
@@ -246,8 +288,10 @@ export type PublishRemote = {
     /**
      * Markdown, posted as written. Nothing here fences it, and a comment is interpreted
      * exactly as a pull request body is — so a caller passing agent prose owns the
-     * `Closes #12` and `@mention` problem `bodyFor` solves for the body. There is no
-     * agent prose on this path today because there is no path today.
+     * `Closes #12` and `@mention` problem `bodyFor` solves for the body. There is agent
+     * prose on this path now: a review's finding titles and the reviewer's own note were
+     * written inside the sandbox, and `reviewComment` fences them for exactly the reason
+     * `bodyFor` fences a commit message.
      */
     body: string
   }): Promise<void>
@@ -411,8 +455,48 @@ export async function publishPatch(input: {
    * The outcome **the control plane recorded**, not the one the runner proposed. The two
    * differ exactly when a gate failed, and that difference is the whole reason this is a
    * parameter rather than something read off the report.
+   *
+   * `'unreported'` is the draft publish, which happens mid-run and therefore before the
+   * run has an outcome at all. It is not a fourth kind of permission and it does not skip
+   * a gate: it says that the gate this publish answers to is the one that has already run
+   * — the project's own suite, checked two paragraphs down in `refuseBefore` exactly as it
+   * is for every other caller — rather than a verdict the control plane has written down.
+   * What `'unreported'` cannot do is anything that claims the work is finished; that is
+   * `markReady`, and it takes a recorded outcome or it does nothing.
+   *
+   * A value on this field rather than an optional one, because "the caller forgot to pass
+   * the outcome" and "there is deliberately no outcome yet" must not arrive wearing the
+   * same `undefined` — this is the gate that decides whether a pull request exists, and an
+   * absent parameter defaulting into the permissive branch is the one mistake in this file
+   * nothing downstream would catch.
    */
-  outcome: RunOutcome
+  outcome: RunOutcome | 'unreported'
+  /**
+   * What an earlier round of *this run* already pushed, when one did.
+   *
+   * The second round of a modifier is a revision of a pull request Ogun opened minutes
+   * ago, and it must land on that pull request rather than beside it. Absent on every
+   * first publish; present, it decides two things that would otherwise be derived and
+   * could therefore be derived differently:
+   *
+   *  - **the branch**, taken from here rather than from `branchFor`. The name is built out
+   *    of the first commit's subject and the subject does not change between rounds, so
+   *    recomputing it gives the same answer today — and "gives the same answer today" is
+   *    exactly the kind of guarantee that a later change to `branchFor` or to how an agent
+   *    is told to commit would quietly withdraw, leaving a second pull request where the
+   *    bug is invisible until somebody counts them.
+   *  - **the lease**, `--force-with-lease=<branch>:<headSha>`, against the commit this run
+   *    left on the branch. So a person who pushed to the draft while the review round was
+   *    running has their work refused rather than discarded, on git's atomic check and not
+   *    on this process's memory of what it did.
+   *
+   * Held in the run's own memory rather than read back from `changes.branch`, because the
+   * row has no branch yet: the record is written after the report (ADR-0009) and the
+   * report is after the last round. Which makes this the better evidence in any case —
+   * `priorPublish` answers "did some run of this job publish here", and this answers "I
+   * pushed this, to this commit, four minutes ago".
+   */
+  alreadyPublished?: { branch: string; headSha: string; prUrl: string }
   /** The two test columns as reported, absent and false kept apart on purpose. */
   tests: { run?: boolean; passed?: boolean }
   /** From the blob at `baseSha`. `undefined` means it could not be read, and refuses. */
@@ -427,6 +511,40 @@ export async function publishPatch(input: {
    * in front of whoever presses merge.
    */
   bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
+  /**
+   * What the gate's agent lens said about this diff, when a worker asked for one — the
+   * gate result itself, as `review.ts` produced it.
+   *
+   * Absent is the ordinary case and must stay silent: most workers declare no `review`
+   * expectation, and a comment reading "no review was configured" on every pull request is
+   * noise that teaches people to stop reading the ones that say something.
+   *
+   * **Handed over whole rather than reshaped**, which is the smallest honest way to carry
+   * it. The three facts the comment needs — a verdict exists, it was yes, and what it said
+   * — are already on a `GateResult` and are already the only record of this review that
+   * survives the container: the reviewer's findings document is written inside the sandbox
+   * and dies with it, and `detail` is what the runner carries out. A bespoke
+   * `{ findings, severities }` struct here would be a second definition of "what the
+   * review said", able to disagree with the one the ledger has, and it would have to be
+   * rebuilt from prose that has already been flattened into a sentence.
+   *
+   * This publisher reads `ran`, `passed` and `detail` and never `name`: which gate is the
+   * review one is the caller's question, and keeping lens names out of this file is the
+   * same argument `changes.testsRun` makes for keeping them out of the control plane — a
+   * renamed lens should break at one site, loudly, rather than quietly stop reporting.
+   */
+  review?: GateResult
+  /**
+   * Whether a review of this diff is coming, which only the caller knows: it is a worker's
+   * own `verify.expectations`, and this file is kept out of the business of recognising a
+   * lens by name for the reason `changes.testsRun` gives. It reaches `bodyFor` and nothing
+   * else — see there for which sentence it changes and why that sentence is written as
+   * history rather than as status.
+   *
+   * The pair with `review` above, at the two ends of one round: this is what the draft's
+   * body promises, that is what the comment delivers once the lens has run.
+   */
+  awaitingReview?: boolean
   remote: PublishRemote
   /**
    * Of these branches, which ones has this project recorded publishing? The control-plane
@@ -545,14 +663,20 @@ export async function publishPatch(input: {
      * exist until `git am` has run. The cost is that a refusal below happens after local
      * work that is then thrown away — which the cap already accepted, for the reason given
      * there, and which buys a branch name a person can read.
+     *
+     * A later round of a run that has already opened a draft is the third case and reads
+     * the same way as the first: the branch is a fact, not a derivation. `branchFor` would
+     * almost certainly agree with it — see `alreadyPublished` for why "almost certainly" is
+     * not good enough when the failure is a second pull request nobody notices.
      */
-    const branch = input.changeRequest
-      ? input.changeRequest.branch
-      : branchFor({
-          ...(input.ticket ? { ticket: input.ticket } : {}),
-          subject: subjects[0],
-          workerName: input.workerName,
-        })
+    const branch =
+      input.changeRequest?.branch ??
+      input.alreadyPublished?.branch ??
+      branchFor({
+        ...(input.ticket ? { ticket: input.ticket } : {}),
+        subject: subjects[0],
+        workerName: input.workerName,
+      })
 
     /**
      * `directPush: false` is the rule that Ogun proposes rather than pushes, and this is
@@ -678,9 +802,12 @@ export async function publishPatch(input: {
      * step, so the count is as fresh as it can be. Closing a pull request while a run is
      * in flight should make room for it.
      *
-     * Skipped when revising, and now also when updating a branch this job already
-     * published, because the cap counts pull requests and neither of those opens one —
-     * both move a branch that is already open and already counted. Applying it to them
+     * Skipped when revising, when updating a branch this job already published, and when
+     * a later round pushes to the draft this run opened, because the cap counts pull
+     * requests and none of those opens one — they all move a branch that is already open
+     * and already counted. Counting the third would be the worst of them: a cap reached
+     * mid-run would refuse to let a review finish improving work the same cap has already
+     * admitted. Applying it to them
      * would be worse than redundant: a project at its cap would stop being able to *fix*
      * the pull requests that are holding the cap, which is the one action guaranteed to
      * bring the number down.
@@ -720,26 +847,53 @@ export async function publishPatch(input: {
           commits: subjects.length,
           log,
           ...(input.bootstrap ? { bootstrap: input.bootstrap } : {}),
+          ...(input.awaitingReview ? { awaitingReview: true } : {}),
         }),
       })
-      return { pr: { branch, url, headSha: head } }
+      /**
+       * And the review that let it through, on the pull request it let through — after
+       * `publish` has returned and not before, because there is nothing to comment on
+       * until GitHub has made it. The same ordering argument the revision path makes one
+       * branch up, with the two writes the other way round: there the comment is a claim
+       * about a push, so the push goes first; here the comment is a claim about a pull
+       * request, so the pull request goes first.
+       *
+       * A failure cannot reach the caller, which is the whole reason this returns a string
+       * instead of throwing. See `postReview`.
+       */
+      const reviewWarning = await postReview({
+        repo: input.repo,
+        remote: input.remote,
+        url,
+        ...(input.review ? { review: input.review } : {}),
+      })
+      return {
+        pr: { branch, url, headSha: head },
+        ...(reviewWarning ? { warning: reviewWarning } : {}),
+      }
     }
 
     /**
-     * A re-run of work that was already published: the branch is ours and is exactly
-     * where Ogun left it, so the new commits replace the old ones on it.
+     * Work that is already published, pushed again: either a re-run of a job whose branch
+     * is still exactly where Ogun left it, or the round that is answering a review on the
+     * draft this same run opened minutes ago. The branch is ours in both, so the new
+     * commits replace the old ones on it.
      *
      * `revise` rather than `publish`, reused rather than reimplemented — it is the method
      * whose entire contract is "move a branch somebody else can see", and the lease it
      * builds (`--force-with-lease=<branch>:<expect>`) is the thing that makes the
      * overwrite atomic against the remote. `publish` deliberately refuses a branch that
-     * already exists, which is the right behaviour for it and the wrong one here.
+     * already exists, which is the right behaviour for it and the wrong one here. This is
+     * also the answer to "do not open a second pull request": a round that re-enters this
+     * function with a draft behind it cannot reach `publish` at all, because the verdict
+     * above sends it here.
      *
-     * No comment is posted. A revision comments because somebody asked for the change and
-     * is waiting on the thread; a re-run is Ogun doing the same job again, and a thread
-     * that fills up with "re-ran this" every time an operator retries a failed job is
-     * noise on somebody else's pull request. The run timeline says it instead — see the
-     * warning below.
+     * No comment is posted on either. A revision comments because somebody asked for the
+     * change and is waiting on the thread; these two are Ogun doing its own job again, and
+     * a thread that fills up with "pushed again" every time a review asks for one more
+     * round is noise on a pull request a person has not read yet. The run timeline says it
+     * instead — see `collision.warning`, which is set for the re-run and not for the
+     * review round, because only one of the two is a surprise worth a sentence.
      */
     await input.remote.revise({
       repo: input.repo,
@@ -749,10 +903,7 @@ export async function publishPatch(input: {
     })
     return {
       pr: { branch, url: collision.prUrl, headSha: head },
-      warning:
-        `"${branch}" already existed and carried this job's previous publish at ` +
-        `${collision.expect.slice(0, 12)}, so it was updated in place rather than opened ` +
-        'again. The pull request on it is the same one.',
+      ...(collision.warning ? { warning: collision.warning } : {}),
     }
   } finally {
     // Whatever happened. The objects `am` wrote live in the shared store and are either
@@ -821,6 +972,187 @@ async function countOurs(input: {
 }
 
 /**
+ * Put the gate's review on the pull request that was just opened, and return a sentence
+ * when it is not there — never a rejection.
+ *
+ * ### Why this is reported at all
+ *
+ * The review the gate ran is the only thing besides the project's own suite that has read
+ * this diff, and until now it reached `runs.detail` and nowhere else. The person who reads
+ * the pull request is the person the review was for; a judgement nobody can see may as
+ * well not have happened, which is the argument a decline's reason already won. The pull
+ * request is where that reader is standing, so the review goes there — the same move
+ * `bodyFor` makes for the after-merge image instruction.
+ *
+ * ### The three things that post nothing, and why each is right
+ *
+ * **No review at all** (`review` absent). Most workers declare no `review` expectation, so
+ * this is the common case, and it is silent on purpose: "no review was configured" on
+ * every pull request is a line that is true, useless and repeated, and a comment people
+ * learn to skip is a comment that hides the next one that matters.
+ *
+ * **A reviewer that reached no verdict** (`ran === false`). No file, prose instead of JSON,
+ * a connection lost mid-response — `reviewVerdict` refuses those as unjudged rather than
+ * approved, and a comment built from one would report a review that did not happen. Such a
+ * run does not normally get here at all, because an unjudged patch fails the gate and
+ * `refuseBefore` declines to publish it; the guard is here because this function's first
+ * sentence asserts the diff was read, and a guard is cheaper than a sentence that can
+ * become false. Only an explicit `false` silences it, which is how `gateResultSchema`
+ * documents an absent `ran`: a lens that did not say is read as having reached a verdict,
+ * and inventing a second reading of that field here would be a second answer to "was this
+ * patch reviewed".
+ *
+ * **A refusal** (`passed === false`). Also unreachable through `refuseBefore` — a failed
+ * gate derives the run down to `changes-requested` — and guarded for the same reason.
+ * Rejected: posting the refusal anyway with different wording, which would mean this file
+ * publishing a pull request and arguing against it in the same breath. A patch the gate
+ * refused should have no pull request, and if one ever appears the bug is upstream of the
+ * comment.
+ *
+ * A **clean** review is not in that list, and deliberately. "The gate looked and found
+ * nothing" is information — it is the entire argument behind the `clean` coverage outcome
+ * — and it is one sentence, not a page. The reader's alternative is to guess from silence
+ * whether a review ran, which is the thing that cannot be distinguished from the first
+ * case above.
+ *
+ * ### A failure here cannot fail the publish
+ *
+ * By the time this runs the branch is pushed and the pull request is open, so a thrown
+ * error would report work that landed as work that did not — `Publication.warning` exists
+ * for exactly this, and the revision path's failed `unlabel` is the same shape for the
+ * same reason. The sentence names where the review can be read instead, because that is
+ * the remedy: it is on the run timeline and in `runs.detail` whatever GitHub did.
+ */
+async function postReview(input: {
+  repo: string
+  remote: PublishRemote
+  /** The pull request `publish` just opened. The number is read back out of it. */
+  url: string
+  review?: GateResult
+}): Promise<string | undefined> {
+  const review = input.review
+  if (!review || review.ran === false || !review.passed) return undefined
+  const detail = review.detail?.trim()
+  // A verdict with nothing written on it. There is no such gate in this build — every
+  // branch of `reviewVerdict` sets a detail — and a comment with an empty fence under it
+  // would say less than no comment at all.
+  if (!detail) return undefined
+
+  /**
+   * The seam takes a number, so the number has to come from somewhere, and the url is
+   * where it is: `publish` already promises one, and `gh pr create` prints nothing else
+   * that identifies what it made.
+   *
+   * Derived here rather than returned by `publish`, which is the choice worth defending.
+   * Widening that method to `{ url, number }` would put the parse inside `githubCli` —
+   * where it needs a credential to exercise and where every future implementation has to
+   * remember to do it — for a value that is a pure function of one it already returns.
+   * This is `pullRequestUrl` run backwards, and it is testable with no token. Rejected
+   * too: letting `comment` take a url, which would dissolve the positive-integer guard
+   * that keeps `gh pr comment -5` from being read as an option.
+   */
+  const number = pullRequestNumber(input.url)
+  if (number === undefined) {
+    return (
+      `the pull request was opened at ${input.url.slice(0, 200)}, but no pull request ` +
+      'number could be read out of that url, so the gate\'s review was not posted on it. ' +
+      'The review is on the run timeline and in this run\'s detail.'
+    )
+  }
+
+  try {
+    await input.remote.comment({ repo: input.repo, number, body: reviewComment(detail) })
+  } catch (err) {
+    return (
+      `the pull request was opened, but the gate's review could not be posted on #${number}: ` +
+      `${err instanceof Error ? err.message.slice(-300) : String(err)}. The review is on ` +
+      "the run timeline and in this run's detail."
+    )
+  }
+  return undefined
+}
+
+/**
+ * Take the draft flag off a pull request the gate has finished with, and return a sentence
+ * when it is still a draft — never a rejection.
+ *
+ * ### What this call means, and why it is the only part that waits for the report
+ *
+ * It is the one write in this module that is a claim about the work rather than a copy of
+ * it. The branch, the commits and the body are all the agent's output moved somewhere a
+ * person can see; "ready for review" is Ogun saying it believes this is worth reading. So
+ * it is the step that answers to the control plane's recorded outcome rather than to
+ * anything this process worked out — see `publishIfReady`, which calls this and nothing
+ * else after the report, and ADR-0009's ordering, which this is now what preserves.
+ *
+ * ### A failure here cannot fail the run
+ *
+ * By the time this runs the pull request exists, carries the work, and has whatever the
+ * review said on it. A draft that could not be marked ready is therefore a presentation
+ * problem and not a lost patch: the only thing wrong is that a person skimming their
+ * review queue may pass over it, and the remedy is one click. `Publication.warning` is
+ * where that sentence goes, exactly as a revision's failed `unlabel` does — and for the
+ * same reason, which is that the alternative reports work that landed as work that did
+ * not.
+ *
+ * ### `undefined` means ready, and a draft that is already ready is not an error
+ *
+ * Nothing is read back to confirm it. A verification read would be a second call needing
+ * the same credential to answer a question whose only honest answer is "GitHub accepted
+ * the request", which the exit code already gives.
+ */
+export async function markReady(input: {
+  /** The project's checkout on this host. How the remote and its credential are found. */
+  repo: string
+  remote: PublishRemote
+  /** The pull request to mark ready. The number is read back out of it. */
+  prUrl: string
+}): Promise<string | undefined> {
+  const number = pullRequestNumber(input.prUrl)
+  if (number === undefined) {
+    return (
+      `the work is on ${input.prUrl.slice(0, 200)}, which stays a draft: no pull request ` +
+      'number could be read out of that url, and marking one ready takes a number. ' +
+      'Pressing "Ready for review" on it is the whole of the repair.'
+    )
+  }
+  try {
+    await input.remote.ready({ repo: input.repo, number })
+  } catch (err) {
+    return (
+      `the gate accepted this work and #${number} could not be marked ready for review: ` +
+      `${err instanceof Error ? err.message.slice(-300) : String(err)}. It is still a ` +
+      'draft, and everything in it is the work this run finished.'
+    )
+  }
+  return undefined
+}
+
+/**
+ * `https://github.com/<owner>/<name>/pull/42` → `42`, and `undefined` for anything this
+ * cannot read with certainty.
+ *
+ * The inverse of `pullRequestUrl`, and bounded the same way `comment` and `ready` bound
+ * their argument: digits only, a safe positive integer, or nothing. A trailing `/files` or
+ * `#issuecomment` is tolerated because a url that arrived from anywhere other than
+ * `gh pr create` may carry one; anything else gives up rather than guessing, since the
+ * cost of guessing is a write to a different pull request.
+ *
+ * Derived here rather than returned by `publish`, which is the choice worth defending.
+ * Widening that method to `{ url, number }` would put the parse inside `githubCli` — where
+ * it needs a credential to exercise and where every future implementation has to remember
+ * to do it — for a value that is a pure function of one it already returns. Rejected too:
+ * letting `ready` take a url, which would dissolve the positive-integer guard that keeps
+ * `gh pr ready -5` from being read as an option.
+ */
+function pullRequestNumber(url: string): number | undefined {
+  const digits = /\/pull\/(\d{1,15})(?:[/?#].*)?$/.exec(url.trim())?.[1]
+  if (digits === undefined) return undefined
+  const number = Number(digits)
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined
+}
+
+/**
  * What this job already published to a branch, as the publisher needs to hear it.
  *
  * Three states and not a nullable object, for the reason `ProjectSecret` has five: each
@@ -857,6 +1189,9 @@ export type PriorPublish =
  * Answered with the same tool as everything else in this change — the record — and the
  * three answers are forced by what is at stake:
  *
+ *  - **this run opened it minutes ago** → update it in place, under a lease. The round
+ *    revising a draft the review refused, and the case the record cannot answer — see
+ *    `mine` below;
  *  - **the branch does not exist** → push, which is every first publish;
  *  - **the branch is ours and untouched** → update it in place, under a lease;
  *  - **anything else** → refuse, naming the branch.
@@ -879,15 +1214,63 @@ async function collisionVerdict(
   input: {
     repo: string
     remote: PublishRemote
+    alreadyPublished?: { branch: string; headSha: string; prUrl: string }
     priorPublish(branch: string): Promise<PriorPublish>
   },
   branch: string,
 ): Promise<
   | { act: 'push' }
-  | { act: 'update'; expect: string; prUrl: string }
+  /**
+   * `warning` is the sentence the run timeline gets about *why* this was an update, when
+   * that is a thing a reader did not expect. Carried on the verdict rather than composed
+   * where the push happens, because the two updates arrive at the same two lines of code
+   * and only the decision above knows which of them it is.
+   */
+  | { act: 'update'; expect: string; prUrl: string; warning?: string }
   | { act: 'refuse'; reason: string }
 > {
   const existing = await input.remote.headOf({ repo: input.repo, branch })
+
+  /**
+   * This run's own draft, which is the one collision the record cannot speak for.
+   *
+   * `priorPublish` reads `changes.branch`, and that column is filled in after the report
+   * — so for the round that is revising a draft opened four minutes ago it says `none`,
+   * which the case below reads as somebody else's branch and refuses. Asked first, and
+   * answered out of what this process did rather than out of a database, which is also
+   * the strongest evidence that exists for it.
+   *
+   * Both refusals here are deliberate and neither re-opens anything. A branch that has
+   * vanished is a pull request a person closed or a branch they deleted *while the review
+   * round was running*, and the obvious reflex — push it again — would hand them back the
+   * work they have just thrown away, as a second pull request. A branch that has moved is
+   * the force-with-lease case: their commit is not discarded, here or in `revise`, which
+   * checks it again atomically.
+   */
+  const mine = input.alreadyPublished
+  if (mine && mine.branch === branch) {
+    if (existing === undefined) {
+      return {
+        act: 'refuse',
+        reason:
+          `this run opened a draft pull request on "${branch}" and that branch is no ` +
+          'longer on the remote — it was closed or deleted while this round was running. ' +
+          'Nothing is pushed again: a second pull request for work somebody has just ' +
+          'discarded is worse than none.',
+      }
+    }
+    if (existing !== mine.headSha) {
+      return {
+        act: 'refuse',
+        reason:
+          `this run pushed "${branch}" at ${mine.headSha.slice(0, 12)} and it now points ` +
+          `at ${existing.slice(0, 12)} — somebody has pushed to the draft since. Their ` +
+          'commits are not discarded.',
+      }
+    }
+    return { act: 'update', expect: mine.headSha, prUrl: mine.prUrl }
+  }
+
   if (existing === undefined) return { act: 'push' }
 
   const prior = await input.priorPublish(branch)
@@ -944,7 +1327,15 @@ async function collisionVerdict(
   // The lease is built from the *recorded* head, not from what was just read — the two
   // are equal here, and using the record keeps the guarantee stated in terms of the thing
   // Ogun wrote down rather than the thing it observed.
-  return { act: 'update', expect: prior.headSha, prUrl: prior.prUrl }
+  return {
+    act: 'update',
+    expect: prior.headSha,
+    prUrl: prior.prUrl,
+    warning:
+      `"${branch}" already existed and carried this job's previous publish at ` +
+      `${prior.headSha.slice(0, 12)}, so it was updated in place rather than opened ` +
+      'again. The pull request on it is the same one.',
+  }
 }
 
 /**
@@ -955,7 +1346,7 @@ async function collisionVerdict(
  * module — the mechanics below them are five git commands and could be written by anyone.
  */
 function refuseBefore(input: {
-  outcome: RunOutcome
+  outcome: RunOutcome | 'unreported'
   tests: { run?: boolean; passed?: boolean }
   policies?: PinnedPolicies
   patchRef: string
@@ -972,8 +1363,15 @@ function refuseBefore(input: {
    * derives `dispatched` down to `changes-requested` in `finalizeRun` — which is why this
    * takes the outcome the control plane recorded rather than the one the runner proposed.
    * Reading "there is a patch on disk" as "open a pull request" would publish all four.
+   *
+   * **A draft publish has no outcome to check and is not excused the check.** It arrives
+   * as `'unreported'`, which skips this gate and nothing else: the gate it answers to is
+   * the tests lens, three checks down, and that lens has already run against the tree this
+   * patch was taken from. What it is not allowed to skip is the suite, the policy, or the
+   * object name — a patch that does not build has no draft, which is the first of the four
+   * decisions this reordering was settled on.
    */
-  if (input.outcome !== 'dispatched') {
+  if (input.outcome !== 'dispatched' && input.outcome !== 'unreported') {
     return (
       `this run is recorded as "${input.outcome}", not "dispatched" — only a run that ` +
       'ended with a patch the gate accepted is publishable'
@@ -1139,6 +1537,62 @@ function revisionComment(input: {
   ].join('\n')
 }
 
+/**
+ * What the gate's review looks like on the pull request it approved.
+ *
+ * `revisionComment`'s register, and the same rule: it introduces nothing the reader can
+ * already see and says the one thing they cannot. The body above it already names the
+ * worker, the run, the base and the commits, so none of that is repeated — what is not
+ * anywhere on the page is that a second agent read the diff, that it could have stopped it,
+ * and what it noticed on the way past.
+ *
+ * Three sentences doing three different jobs, and none of them is decoration:
+ *
+ *  - **"Not blocked"**, because it is the fact the list below cannot establish on its own.
+ *    A reader who sees three findings and no verdict has to work out whether this pull
+ *    request exists in spite of them.
+ *  - **The severity cut**, because without it a `[medium]` reads as something that slipped
+ *    through. The rubric defines `high` as "a reason a person should not merge this"
+ *    (`reviewPrompt`), so everything under it is on the record precisely *because* it is
+ *    not a reason to withhold the work — and a reader needs to know which of the two they
+ *    are holding.
+ *  - **"Not a person, and not a merge decision"**, because the risk of putting a review on
+ *    a pull request is that the next reader takes it for the sign-off they were about to
+ *    give. §4.10 says this lens is not the last word; the comment has to say so too, or it
+ *    quietly becomes one.
+ *
+ * It also corrects the one line in `bodyFor` this makes untrue — "the only thing that has
+ * looked at it is the project's own test suite". Said here rather than by changing the
+ * body, because the body is what a run with *no* review gets and is the same text either
+ * way: one judgement in one place, with the correction standing next to it, beats the same
+ * review written twice on one page and able to disagree with itself.
+ *
+ * The verdict goes inside a fence, sized to its content, for exactly the reason `bodyFor`
+ * fences a commit message: finding titles and the reviewer's note were written inside the
+ * sandbox by an agent, a comment is interpreted the way a body is, and `Closes #12` is the
+ * most natural sentence in the world for a reviewer describing a bug. GitHub processes
+ * neither closing keywords nor mentions inside a fence.
+ */
+function reviewComment(detail: string): string {
+  // The same bound `bodyFor` puts on a log, for the same reason: GitHub rejects an
+  // over-long body, and by here the branch is already pushed.
+  const text = clean(detail, { newlines: true }).slice(0, 50_000).trim()
+  const fence = '`'.repeat(Math.max(3, longestBacktickRun(text) + 1))
+  return [
+    'Reviewed by the verify gate before this pull request existed, and not blocked. A',
+    "second agent read these commits with no sight of the author's reasoning — one more",
+    'thing than the body above says has looked at them. A `critical` or `high` finding',
+    'refuses the patch and opens nothing, so whatever is listed here was seen and judged',
+    'not to be a reason to withhold the work.',
+    '',
+    fence,
+    text,
+    fence,
+    '',
+    '<sub>An agent lens, not a person, and not a merge decision.</sub>',
+  ].join('\n')
+}
+
 function bodyFor(input: {
   workerName: string
   runId: string
@@ -1162,6 +1616,24 @@ function bodyFor(input: {
    * standing, so the instruction goes here.
    */
   bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
+  /**
+   * Set when this worker asked for its diff to be reviewed, which changes the one sentence
+   * in this body that the reordering made false.
+   *
+   * It used to say that the only thing which had looked at this patch was the project's
+   * own test suite, and for a reviewed worker that is now wrong in the direction that
+   * matters: the review runs immediately after this pull request is opened, and the draft
+   * flag coming off is its verdict. So the sentence is replaced rather than extended.
+   *
+   * Written as an account of how the pull request got here rather than as a report of what
+   * is true right now, deliberately — the body is composed once, when the draft is opened,
+   * and nothing rewrites it when the review passes. "The review is the step that decides
+   * whether this stops being a draft" is still true of a pull request that is no longer
+   * one; "a review is pending" would become a lie on every pull request Ogun ever
+   * published. The place to read what the review actually said is the pull request's own
+   * timeline.
+   */
+  awaitingReview?: boolean
 }): string {
   const text = clean(input.log, { newlines: true }).slice(0, 50_000)
   const fence = '`'.repeat(Math.max(3, longestBacktickRun(text) + 1))
@@ -1176,8 +1648,17 @@ function bodyFor(input: {
         `(${input.bootstrap.buildSeconds}s to build), on \`--network none\``
       : `- ${input.commits} commit(s); the project's suite passed on this tree`,
     '',
-    'Nobody has read this. It is a draft because an agent wrote it and the only thing',
-    "that has looked at it is the project's own test suite.",
+    ...(input.awaitingReview
+      ? [
+          'Nobody has read this. It is a draft because an agent wrote it, and it was opened',
+          'as soon as the suite was green rather than once the gate had finished with it:',
+          'a second agent reviews these commits next, and that review is the step that',
+          'decides whether this stops being a draft.',
+        ]
+      : [
+          'Nobody has read this. It is a draft because an agent wrote it and the only thing',
+          "that has looked at it is the project's own test suite.",
+        ]),
     '',
     ...(input.bootstrap
       ? [
@@ -1403,6 +1884,27 @@ export function githubCli(): PublishRemote {
         cwd: repo,
         env: GH_ENV,
       })
+    },
+    async ready({ repo, number }) {
+      // The same guard `comment` and `unlabel` make, for the same reason: a number out of
+      // a parsed url reaching argv as `-5` is an option rather than a pull request.
+      if (!Number.isSafeInteger(number) || number <= 0) {
+        throw new Error(`refusing to mark "${number}" ready, which is not a pull request number`)
+      }
+      /**
+       * Nothing is read back. `gh pr ready` prints a line confirming what it did and the
+       * only thing worth knowing is whether it exited zero — a success this process cannot
+       * verify any further, since the next read of that pull request would need another
+       * call and would answer a question nobody asked.
+       *
+       * Called once per run and never in a loop, which is what keeps this from needing to
+       * know whether `gh` treats an already-ready pull request as a failure. If it ever
+       * runs twice — an operator re-running a job whose pull request is already open and
+       * read — the worst case is `markReady` returning a warning about a pull request that
+       * was already in the state it wanted, which is a sentence on a timeline rather than
+       * anything undone.
+       */
+      await run('gh', ['pr', 'ready', String(number)], { cwd: repo, env: GH_ENV })
     },
     async comment({ repo, number, body }) {
       /**
