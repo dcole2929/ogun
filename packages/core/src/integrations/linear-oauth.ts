@@ -56,24 +56,48 @@ export const LINEAR_REVOKE_URL = 'https://api.linear.app/oauth/revoke'
 const GRAPHQL_URL = 'https://api.linear.app/graphql'
 
 /**
- * What Ogun asks for, and it is one scope.
+ * What Ogun asks for, which is what an agent working a ticket needs to do its job.
  *
- * `read` only, deliberately, and not because more would be hard. Ogun polls today and
- * writes nothing back (ADR-0004), so `write`, `issues:create` and `comments:create` would
- * be permissions granted against a feature that does not exist — and a scope is granted at
- * authorization time by a workspace admin who is trusting the sentence on the consent
- * screen. Asking for what tonight's code cannot use spends that trust on nothing and makes
- * the *next* request, the one that is real, indistinguishable from this one.
+ * ### Why this is no longer `read` alone
  *
- * When write-back lands it adds `comments:create` here rather than `write`, which is
- * Linear's own advice ("If your application only needs to create comments, use a more
- * targeted scope"), and re-authorization is the honest cost of widening a grant.
+ * It was, and the reasoning was sound at the time: Ogun polled and wrote nothing back, so
+ * anything wider would have been a permission granted against a feature that did not
+ * exist — spending, on nothing, the trust of a workspace admin reading a consent screen.
+ *
+ * The feature exists. An evaluator that declines a ticket has a reason worth reading and
+ * no way to say it; a plan that carves a ticket into three leaves two of them as prose in
+ * a pull request body that nothing files. Both are silence where a person would have
+ * written a sentence, and that is what these scopes buy.
+ *
+ * ### Why not `write`
+ *
+ * Linear's own advice: "If your application only needs to create comments, use a more
+ * targeted scope". `write` is every mutation in the API, and nothing here needs most of
+ * them.
+ *
+ * `issues:create` is the one worth knowing about, because its name is wrong. Linear
+ * describes it as "creating **and updating** issues" and there is no `issues:update` or
+ * `issues:write` anywhere in their set — so **moving a card between states is
+ * `issues:create`**, and a reader who assumes otherwise will go looking for a scope that
+ * does not exist.
+ *
+ * ### One level, asked for every time
+ *
+ * Not a flag. A connect that asks for less than the system uses produces a grant that
+ * works until the first write, months later, because somebody did not pass something —
+ * which is the shape of failure this repository spends most of its comments preventing.
+ * Asking once, for the whole set, means the consent screen a workspace admin reads is the
+ * truth about what Ogun does.
+ *
+ * Re-authorization is the honest cost of widening a grant: a scope is fixed when the
+ * token is minted, so an existing `['read']` grant cannot be upgraded in place. It has to
+ * be reconnected, and `scopesToRequest` is what makes that reconnect actually widen it.
  *
  * Linear notes that `read` "will always be present" whether or not it is asked for. It is
  * still sent explicitly: `scope` is a required parameter, and a request that relies on a
  * default is a request that changes meaning when the default does.
  */
-export const LINEAR_SCOPES = ['read'] as const
+export const LINEAR_SCOPES = ['read', 'comments:create', 'issues:create'] as const
 
 /**
  * `actor=app`, fixed, and this is the decision the whole ADR turns on.

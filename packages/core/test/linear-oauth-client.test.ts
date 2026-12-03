@@ -5,6 +5,7 @@ import {
   authorizationUrl,
   exchangeCode,
   identify,
+  LINEAR_SCOPES,
   LinearOAuthError,
   refreshGrant,
   revokeToken,
@@ -447,4 +448,34 @@ test('a revoke that cannot reach linear reports false rather than throwing', asy
   // from where the caller sits — but it is reported honestly rather than rewritten.
   const { fn } = stub(400, '{}')
   assert.deepEqual(await revokeToken({ token: 'token', fetch: fn }), { revoked: false })
+})
+
+/**
+ * What Ogun asks Linear for, and that it asks for the same thing every time.
+ *
+ * This used to be `read` alone, correctly: nothing wrote back, so a wider request would
+ * have spent a workspace admin's trust on a feature that did not exist.
+ *
+ * The feature exists now — an evaluator that declines a ticket has a reason worth reading
+ * and, without these, no way to say it. The test is here rather than the constant being
+ * left to speak for itself because a scope is fixed when a token is minted: get this
+ * wrong and every grant issued until somebody notices has to be reconnected.
+ */
+test('Ogun asks for the scopes its writes need, at one fixed level', () => {
+  assert.deepEqual([...LINEAR_SCOPES], ['read', 'comments:create', 'issues:create'])
+
+  /**
+   * Not `write`, which is every mutation in the API — Linear's own advice is to use a
+   * targeted scope. And `issues:create` is the one whose name misleads: Linear describes
+   * it as "creating *and updating* issues", so **moving a card between states is
+   * `issues:create`**, and there is no `issues:update` in their set to reach for.
+   */
+  assert.ok(!(LINEAR_SCOPES as readonly string[]).includes('write'), 'targeted, not blanket')
+
+  // One level, every connect. A flag here would mint grants that work until the first
+  // write months later, because somebody did not pass something.
+  const url = new URL(
+    authorizationUrl({ clientId: 'c', redirectUri: 'http://127.0.0.1/cb', state: 's' }),
+  )
+  assert.equal(url.searchParams.get('scope'), 'read,comments:create,issues:create')
 })

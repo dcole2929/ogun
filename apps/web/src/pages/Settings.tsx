@@ -1291,8 +1291,10 @@ function LinearConnection() {
           <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
             as <span className="mono">actor={data.actor}</span> — implicit on the plain
             Connect, and a workspace-level install on the consent flow, where Linear needs a
-            workspace admin to approve it. Write scopes are added when the code that needs
-            them lands, not before.
+            workspace admin to approve it. Every connect asks for this same set, so there is
+            nothing to pass and nothing to forget. A scope is fixed when a token is minted,
+            so a grant holding less than this was made before these existed and has to be
+            reconnected rather than widened.
           </span>
         </dd>
       </dl>

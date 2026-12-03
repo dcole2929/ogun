@@ -24,8 +24,8 @@ parameter, and no setting; the key *is* a person.
 [amended] **The default grant is now `client_credentials`, and the command is now `ogun
 connect`.** Two changes, recorded in place below rather than as a new record, because
 neither touches the decision this ADR exists for: a project still connects as an
-application rather than as a person, still asks for `read` and nothing else, and still
-keeps the personal API key as a documented fallback. What changed is *which* OAuth grant
+application rather than as a person and still keeps the personal API key as a documented
+fallback. (A third amendment below widens what it asks for past `read`.) What changed is *which* OAuth grant
 gets it there and *what an operator types*. Every superseded sentence is quoted where it is
 amended.
 
@@ -38,12 +38,18 @@ nothing else in the system can hold a second opinion about it.
 
 Scope is the second reason, and it is worth stating separately because it does not depend
 on writing anything. A personal key is *everything that person can do* in that workspace,
-forever. This asks for `read` and nothing else, and it will ask for `comments:create` when
-the code that posts a comment lands — which is Linear's own advice ("If your application
-only needs to create comments, use a more targeted scope"). The cost of that is
+forever. This asks for a targeted set — which is Linear's own advice ("If your
+application only needs to create comments, use a more targeted scope"). The cost of that is
 re-authorization when the scope widens, and it is the right cost: a scope is approved by
 somebody reading a consent screen, and asking for a permission the current build cannot use
 spends their attention on nothing.
+
+> **AMENDED.** The sentence here read "This asks for `read` and nothing else, and it will
+> ask for `comments:create` when the code that posts a comment lands". That code has
+> landed, and the prediction held: the set is now
+> `read, comments:create, issues:create`. See the amendment at the end of this record for
+> why it is one level asked for every time rather than a flag, and why `issues:create` is
+> the scope that moves a card.
 
 Ogun ships **no client id**. It is self-hosted, so there is no Ogun-the-company to register
 an application on anybody's behalf, and there is nowhere to keep a client secret that every
@@ -946,3 +952,50 @@ use is how someone spends an hour debugging the wrong one:
   `source_emissions` is currently the only thing standing between one card and 288 runs a
   day. A finding that Ogun should request `comments:create` is not a finding until the code
   that posts a comment exists.
+
+---
+
+## AMENDMENT: one level, asked for every time, and an agent may hold it
+
+Two things changed and they are separable.
+
+### What is asked for
+
+`LINEAR_SCOPES` is `read, comments:create, issues:create`, requested by every connect.
+
+**Not a flag.** A connect that can ask for less than the system uses mints a grant that
+works until the first write, months later, because somebody did not pass something. That
+is the failure this repository spends most of its comments preventing, and a flag would
+have reintroduced it at the one place where the cost is a re-authorization by a workspace
+admin rather than a code change.
+
+**`issues:create` is the scope that moves a card**, which its name actively hides. Linear
+describes it as "creating *and updating* issues", and there is no `issues:update` or
+`issues:write` anywhere in their set — so a reader who assumes otherwise goes looking for
+a scope that does not exist. `write` is rejected for Linear's stated reason: it is every
+mutation in the API and nothing here needs most of them.
+
+A scope is fixed when a token is minted, so an existing `['read']` grant cannot be widened
+in place — it has to be reconnected. `ogun connect linear --project <slug>`, no flags,
+reuses the application already on disk.
+
+### Who may hold it
+
+A write-capable grant **is** spliced into a sandbox for a worker that declares
+`connections: [linear]`, on the same terms a read-only one was.
+
+An earlier design refused that, and routed writes through a host-side seam instead so a
+run could write only to its own ticket. The containment was real; the premise under it was
+not. Stated plainly: `read` in Linear already reaches every issue, comment, document and
+attachment in every team the grant covers, and `api.anthropic.com` is on every allowlist,
+so an injected agent could already disclose the entire workspace — silently, permanently.
+What the write scopes add is mutation, which Linear records in its own history and which
+can be undone. The capability already permitted was the worse of the two.
+
+"Read is safe, write is dangerous" is an intuition that does not survive writing down what
+each one is. Ogun orchestrates agents; an agent that can answer on a tracker the way a
+person does is the purpose of the system, not a hazard to be designed around. The honest
+residual risk is blast radius — a prompt-injected agent acts without judgement and at
+machine speed, and Linear offers no per-team or per-ticket scope to contain it — and that
+is a property of the workspace an operator is choosing to automate, not something this
+layer can narrow by withholding half of it.

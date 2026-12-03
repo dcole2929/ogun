@@ -917,7 +917,7 @@ export const LINEAR_OAUTH = {
   apps: [],
   redirectUri: 'http://127.0.0.1:7777/api/oauth/linear/callback',
   registerUrl: 'https://linear.app/settings/api/applications/new',
-  scopes: ['read', 'write'],
+  scopes: ['read', 'comments:create', 'issues:create'],
   actor: 'the app',
   writesAllowed: true,
   failures: {},
