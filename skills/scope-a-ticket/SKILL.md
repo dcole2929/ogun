@@ -42,14 +42,23 @@ A **wrong admit** spends a pipeline. The planner plans, the modifier writes, the
 runs, and somebody gets a draft pull request they did not want. That is expensive, visible,
 and undone by closing it.
 
-A **wrong decline is permanent.** Ogun writes nothing back to the tracker — it will not
-comment, move or close anything — and the emission ledger is keyed on the ticket for good:
-a ticket already emitted for is never emitted again, not even after somebody rewrites it.
-So the card stays exactly where it is, with its label on, and no poll will ever pick it up
-again. Your sentence is the only trace that anything happened.
+A **wrong decline is final, and now it is also visible.** The emission ledger is keyed on
+the ticket for good: a ticket already emitted for is never emitted again, not even after
+somebody rewrites it. No poll will pick this card up a second time, so whatever you decide
+is the last thing this factory will ever do about it.
 
-An admit is *spent*. A decline is *lost*. Neither of those is an argument for defaulting to
-the other; both are arguments for being able to say why.
+What changed is that your reason no longer dies on a run page. **You post it on the ticket**
+— see *Posting the decline* below — so the person who filed it reads it, in the place they
+filed it, and can act on it. That is the difference between a dead end and a reply.
+
+Do not read that as a licence to decline more freely. It is the opposite: a decline is now
+something a person actually receives, with your name on the mechanism, which is a reason to
+make it worth receiving. The ticket still never comes back on its own — a filer who rewrites
+it has to say so, and somebody has to re-file or re-label it — so the comment is the only
+route back and it has to carry everything that route needs.
+
+An admit is *spent*. A decline is *answered*. Neither of those is an argument for defaulting
+to the other; both are arguments for being able to say why.
 
 ## Decline for kind, not for difficulty
 
@@ -196,8 +205,8 @@ around; it is the shape of the job.
 
 ## A decline has to be worth more than a no
 
-Your reason is the only trace and the ticket is never emitted again, so a decline that
-merely refuses has thrown the ticket away and told nobody how to get it back. Every
+Your reason is posted on the ticket and the ticket is never emitted again, so a decline
+that merely refuses has thrown the ticket away in front of the person who filed it. Every
 decline says concretely what would make this ticket workable: the endpoint and the status
 code it should return, the decision stated as already taken, the number somebody has to go
 and measure, the term each state uses. Write it so the filer can paste it in as the
@@ -208,6 +217,48 @@ Then watch for one sentence in your own draft: "any one of these parts, on its o
 be actionable." That is not a decline. You have already named the piece, and the only
 difference between writing it as a refusal and writing it as an admit is which one leaves
 a pull request behind.
+
+## Posting the decline
+
+**On a decline, and only on a decline, say it on the ticket.** An admit posts nothing: the
+pull request that follows is the answer, it arrives with the ticket number on it, and a
+comment saying "working on this" ahead of it is a notification that costs attention and
+tells nobody anything they will not learn better in ten minutes.
+
+You can reach Linear because this worker declares `connections: [linear]`. The token is
+spliced in at the gateway and never reaches this container, so `$LINEAR_API_KEY` is a
+placeholder — send it anyway, exactly as written, because the header it lands in is the one
+that gets replaced:
+
+```sh
+curl -sS "$OGUN_LINEAR_ENDPOINT" \
+  -H "Authorization: $LINEAR_API_KEY" \
+  -H 'content-type: application/json' \
+  --data @comment.json
+```
+
+with `comment.json` holding the mutation and the ticket's **identifier** from your brief:
+
+```json
+{ "query": "mutation($id: String!, $body: String!) { commentCreate(input: { issueId: $id, body: $body }) { success } }",
+  "variables": { "id": "HEI-35", "body": "..." } }
+```
+
+Write the body as a person writing to the person who filed the ticket. The reason you are
+about to record *is* the body — do not write it twice and do not write a politer version
+here. Open with what you concluded in one line, then the ground in the ticket's own terms,
+then what would change the answer. No preamble about being an automated evaluator; the
+comment carries Ogun's identity already and a reader who wants that can see it.
+
+**If the call fails, record the verdict anyway and say so in `notes`.** A decline whose
+comment did not post is still a decline, and losing the verdict because a network call
+failed would be the worse outcome by a long way. Do not retry more than once, and do not
+let the comment become the reason this run ends in a crash.
+
+**Nothing else on this ticket.** Not the status, not a label, not an assignee. The grant can
+move a card and you are not going to: a status somebody else curates is theirs, and an
+evaluator that tidied the board would be making a decision nobody asked it for. One comment,
+on a decline, and that is the whole of what this worker writes.
 
 ## Finishing
 

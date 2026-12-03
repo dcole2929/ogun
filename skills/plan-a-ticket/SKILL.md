@@ -65,9 +65,10 @@ forgetting the last command is recorded as a run that answered nothing rather th
 quiet yes.
 
 `reason` is prose and it is required on both. On a decline it is the whole product of the
-run and very likely the last thing that will ever happen to the card: Ogun writes nothing
-back to Linear and never re-emits a ticket, so nothing automatic looks at it again. Write
-it for the person who filed it, and write the sentence that tells them what to change — "it
+run and the last thing this factory will do about the card: you post it on the ticket (see
+*Posting the decline*) and Ogun never re-emits a ticket, so nothing automatic looks at it
+again. Write it for the person who filed it — they read it where they filed it — and write
+the sentence that tells them what to change — "it
 asks for the export to be faster and never says what fast enough would be", not "out of
 scope". On an admit, say in one line what you are admitting; it is the first thing anybody
 wants when a pull request two nodes later turns out not to be what they expected.
@@ -148,10 +149,10 @@ A ticket that needs three changes does not become a three-part plan — and it d
 become a decline either. **It becomes a plan for the most valuable of the three, which
 says out loud that it is one of three and names the other two.** A modifier handed a
 three-part plan produces a diff nobody can review. A ticket turned away for holding three
-changes produces nothing at all, and nothing is the worse of the two: Ogun writes nothing
-back to the tracker and never re-emits a ticket, so the decline is read by almost nobody
-and the card never moves again, while a draft pull request is something a person can
-critique in five minutes.
+changes produces nothing at all, and nothing is the worse of the two: Ogun never re-emits a
+ticket, so the card never moves again whatever you say about it, while a draft pull request
+is something a person can critique in five minutes. Your decline does reach them now, which
+makes it a better refusal and not a cheaper one.
 
 The failure worth guarding against is the adverb: **quietly** building one part of a
 ticket and letting the pull request claim the whole of it. That one is real, and the
@@ -181,9 +182,9 @@ failure breaker counts — and it stops the cycle there rather than sending an e
 down the chain. There is no credit for producing a plan, and the run that declines well is
 worth more than the run that invented one it could not ground in the code.
 
-There is no credit for declining either. A decline ends the ticket — nothing writes back
-to the tracker and the same ticket is never emitted twice — so it has to be the answer and
-not the safe answer. The list below is the whole of it, and "I would have had to decide
+There is no credit for declining either. A decline ends the ticket — the same ticket is
+never emitted twice, and the comment you leave is the only route back — so it has to be the
+answer and not the safe answer. The list below is the whole of it, and "I would have had to decide
 something" is not on it.
 
 Decline when:
@@ -249,6 +250,44 @@ better equipped again — it has the suite, the retry and the tests. So the hone
 Size is not a kind. Neither is a decision, and neither is a migration: a schema change and
 the code it exists to serve belong in one pull request, and splitting them is what makes
 either half unreviewable.
+
+## Posting the decline
+
+**On a decline, and only on a decline, say it on the ticket.** An admit posts nothing: the
+plan goes to the node after you and the pull request that follows carries the ticket number,
+which is a better notification than anything you could write ahead of it.
+
+You can reach Linear because this worker declares `connections: [linear]`. The token is
+spliced in at the gateway and never reaches this container, so `$LINEAR_API_KEY` is a
+placeholder — send it anyway, exactly as written, because the header it lands in is the one
+that gets replaced:
+
+```sh
+curl -sS "$OGUN_LINEAR_ENDPOINT" \
+  -H "Authorization: $LINEAR_API_KEY" \
+  -H 'content-type: application/json' \
+  --data @comment.json
+```
+
+with `comment.json` holding the mutation and the ticket's **identifier** from your brief:
+
+```json
+{ "query": "mutation($id: String!, $body: String!) { commentCreate(input: { issueId: $id, body: $body }) { success } }",
+  "variables": { "id": "HEI-35", "body": "..." } }
+```
+
+The reason you are about to record *is* the body. Do not write it twice, and do not write a
+politer version here: what makes it worth posting is that it names what you read and what
+would change the answer, and a summary of that is just a refusal with better manners.
+
+**If the call fails, record the verdict anyway and say so in `notes`.** A decline whose
+comment did not post is still a decline, and losing the verdict to a failed network call
+would be the worse outcome by a long way. One retry at most, and never let the comment be
+the reason this run crashes.
+
+**Nothing else on this ticket.** Not the status, not a label, not an assignee — a board
+somebody else curates is theirs, and a planner that tidied it would be making a decision
+nobody asked for.
 
 ## What is out of scope
 
