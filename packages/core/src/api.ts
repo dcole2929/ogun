@@ -185,6 +185,57 @@ export const claimedJobSchema = z.object({
       label: z.string().optional(),
     })
     .optional(),
+  /**
+   * The pull request this job is a **review** of, and `changeRequest`'s deliberate
+   * opposite number.
+   *
+   * Two fields rather than a `changeRequest` with a mode, because the two carry different
+   * permissions and a shared field would carry them behind the same name. `changeRequest`
+   * present means "push to this branch"; this means "say something on this pull request".
+   * The pull request under review is routinely **not Ogun's**, so a reviewer's job
+   * reaching the publisher as a `changeRequest` would be a force-push over a stranger's
+   * branch on the strength of a field nobody looked at twice.
+   *
+   * The field name is therefore the permission: `publishPatch` reads `changeRequest` and
+   * nothing else, and `publishReview` reads this and nothing else. A reviewer also runs
+   * on a read-only mount and produces no patch, so the publish path is unreachable for a
+   * second, independent reason — but the field split is the one that survives somebody
+   * configuring a reviewer with the wrong permission profile.
+   *
+   * Absent on every ordinary job and on every job claimed by a runner older than this
+   * field, which is the safe direction: without it nothing is posted anywhere.
+   */
+  review: z
+    .object({
+      /** `owner/name`, as the source polled it. */
+      repo: z.string(),
+      number: z.number().int().positive(),
+      /** The pull request's head branch, for the sentence a person reads. */
+      branch: z.string(),
+      /**
+       * The commit this round was keyed to, and what the workspace is pinned at.
+       *
+       * The exact tree, not "the branch tip now". A review names a commit — the comment
+       * says which one — and reviewing a tree nobody keyed this round to would mean the
+       * round the bound counted and the code actually read are different things. If the
+       * commit is gone because somebody force-pushed, the run refuses and the next poll
+       * keys a fresh round on the new head.
+       */
+      headSha: z.string(),
+      /**
+       * Which round this is, and the bound it was judged against — both decided by
+       * `admitsReview` on the control plane and carried rather than recomputed.
+       *
+       * The runner needs them because the comment it posts names them, and because the
+       * last round's comment has to say it is the last (`reviewComment`). Recomputing
+       * them here would mean a count the runner cannot make: the ledger is in a database
+       * this process never opens, and by claim time this job's own row is part of the
+       * count.
+       */
+      round: z.number().int().positive(),
+      maxRounds: z.number().int().positive(),
+    })
+    .optional(),
   timeoutMs: z.number().int().positive(),
   skillRef: z.string(),
   verify: z.unknown().optional(),

@@ -286,7 +286,50 @@ sources:
     }
     const revisions = listed.sources.find((s) => s.name === 'revisions')!
     assert.equal(revisions.pollMinutes, 10)
-    assert.deepEqual(revisions.conditions, github.conditions, 'what it saves, it reads back')
+    /**
+     * `mode: revise` is read back although nobody typed it, and that is the schema's
+     * default being written down rather than a key the editor invented. The editor sends
+     * the parsed conditions, so the saved file says which of the two things this source
+     * does instead of leaving it to whatever a later build defaults to — the same reason
+     * `includeDrafts: true` is written out.
+     */
+    assert.deepEqual(
+      revisions.conditions,
+      { ...github.conditions, mode: 'revise' },
+      'what it saves, it reads back',
+    )
+  })
+
+  test('the editor cannot silently turn a review source into a revise one', async () => {
+    /**
+     * The hazard this covers is specific to the web editor: it round-trips the whole
+     * `conditions` object, so a key it has no field for survives only because it spreads
+     * what it was given. If that ever stops being true, a person opening a review source
+     * to change its poll cadence would save it back as a source that force-pushes — and
+     * the only symptom would be a mode quietly flipping.
+     */
+    const review = {
+      ...github,
+      conditions: {
+        repos: ['acme/api'],
+        label: 'ogun-review',
+        includeDrafts: true,
+        mode: 'review',
+        maxRounds: 2,
+      },
+    }
+    assert.equal((await edit(review, 'revisions')).status, 200)
+
+    const saved = (await readSource('revisions')).conditions as Record<string, unknown>
+    assert.equal(saved.mode, 'review')
+    assert.equal(saved.maxRounds, 2)
+
+    // And the same body again is idempotent rather than drifting back to `revise`.
+    assert.equal((await edit(review, 'revisions')).status, 200)
+    assert.equal(((await readSource('revisions')).conditions as Record<string, unknown>).mode, 'review')
+
+    // Left as it was found, since the tests after this one read the revise fixture.
+    assert.equal((await edit(github, 'revisions')).status, 200)
   })
 
   /**

@@ -208,6 +208,47 @@ workers:
     # the sentence — legible, and still a run that produced no pull request.
     timeoutMs: 3600000
 
+  # Reviews one open pull request and leaves the findings on it as a comment (§4.13).
+  #
+  # **Why this is a worker and the verify gate's `review` lens is not.** That lens execs
+  # inside the implementer's own sandbox, with the implementer's runtime, model and
+  # credential — which is why `implement` above had to write `model: claude-opus-5` out
+  # longhand before anybody noticed that every patch was being graded by the model that
+  # wrote it. A lens has no run, no cost line and no re-run button, so there was nothing
+  # for that to look wrong on. This has all of them: its own runtime and model, its own
+  # permission profile, its own egress, its own circuit breaker, a visible run per review
+  # and a re-run. Both exist; the lens still gates the patch in-run, and this says
+  # something a person reads.
+  #
+  # `permissions: reviewer` — read-only mount, no edit tools — and that is load-bearing
+  # rather than tidy. The pull request under review is very often not Ogun's, and the one
+  # thing this worker must never do to somebody else's branch is write to it.
+  #
+  # `model: reviewer` for `fix-a-finding`'s reason, from the other side: the expensive
+  # mistake is not a slow round, it is a confident wrong finding posted under Ogun's name
+  # on a stranger's pull request. A `worker`-model review that is 80% as good costs the
+  # same reader attention and is read with the same trust.
+  #
+  # **No `schedule:` and no source pointing at it here** — see the `sources:` note below
+  # for why this repository has no such block, and for the review-mode source somebody
+  # writes in a repository it is actually about. `ogun trigger` is honest about this
+  # worker's limits and worth knowing: a manual run gets no `review` on its job, so the
+  # workspace pins the default branch, no brief names a pull request, and nothing is
+  # posted anywhere. The job this worker does only exists when a source hands it one.
+  review-a-pr:
+    skill: review-a-pr
+    runtime: claude
+    model: reviewer
+    permissions: reviewer
+    sandbox: container
+    # 20 minutes rather than the default 30, and the cap is a bound on a failure mode
+    # rather than a performance target — `scope-a-ticket`'s argument applied to a diff.
+    # The way this skill goes wrong is scope creep: the agent is in the repository, the
+    # diff is small, and reading the rest of the codebase is more satisfying than deciding
+    # whether these forty lines are right. Reading one diff and its callers does not need
+    # half an hour.
+    timeoutMs: 1200000
+
 cycles:
   # The reviewers run in parallel and stage what they find; triage is the only thing
   # that writes to the inbox. Listing a worker under `then:` is what makes its inputs
@@ -254,6 +295,42 @@ cycles:
 #
 # plus `ogun secret set <project> linear` or `ogun connect linear <project>` for the
 # credential, which lives on the host and never reaches a container.
+#
+# A `github` source has two modes, and they are two different permissions:
+#
+#     sources:
+#       pr-feedback:
+#         kind: github
+#         cycle: implement        # a modifier: it pushes to the pull request's branch
+#         conditions:
+#           repos: [acme/api]
+#           label: ogun-revise
+#           # mode: revise is the default, and it only ever touches pull requests whose
+#           # branch `changes` records Ogun publishing. A stranger's branch is refused.
+#       pr-review:
+#         kind: github
+#         cycle: review-a-pr      # a reviewer: it only ever comments
+#         conditions:
+#           repos: [acme/api]
+#           label: ogun-review
+#           mode: review
+#           # The termination bound: at most this many reviews on one pull request, ever.
+#           # Counted out of `source_emissions` by pull request number, so a force-push
+#           # does not reset it. Defaults to 3; see `admitsReview`.
+#           maxRounds: 3
+#
+# **Run both and the bound is the only thing that ends it.** The reviewer comments, and
+# `pr-feedback` acts on that comment because the loop guard lets a marked review through
+# where it strips the publisher's own "I revised this" receipt. The revision pushes, which
+# is new code, which is a new review. Every iteration of that cycle contains exactly one
+# review, so capping reviews per pull request caps the cycle — and the last review Ogun
+# posts says on the pull request that it is the last, rather than the reviewer going quiet
+# and looking broken. After that, every poll records the refusal with its reason.
+#
+# **`mode: review` does not need the pull request to be Ogun's**, which is the point of it:
+# it is for code generated outside Ogun as much as for Ogun's own. `mode: revise` still
+# refuses anything whose branch is not in `changes`, and those two facts must not be
+# conflated — commenting and force-pushing are not the same permission.
 #
 # **`cycle:` may name a worker.** Every worker is a one-node cycle (§5.1, ADR-0007), so
 # pointing a source straight at `scope-a-ticket` is the smallest thing that works and needs

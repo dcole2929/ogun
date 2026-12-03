@@ -1,0 +1,12 @@
+interface:
+  display_name: "Review a Pull Request"
+  short_description: "Read one open pull request and leave the findings on it as a comment"
+  default_prompt: "Use the review-a-pr skill."
+policy:
+  # Never auto-triggered, and here that is more than the standing rule for a factory
+  # skill (§4.8). This one's output is posted under Ogun's name on somebody else's pull
+  # request. An agent that reached for it mid-task would be reviewing a diff nobody asked
+  # it about, outside the bound that stops a reviewer and a reviser answering each other
+  # forever — the bound lives on the source, not in the skill, so a skill invoked by
+  # another route has no bound at all.
+  allow_implicit_invocation: false
