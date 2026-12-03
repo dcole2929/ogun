@@ -338,7 +338,7 @@ describe('running a finished job again', () => {
     assert.equal(after.claimedBy, 'test')
   })
 
-  test('a job whose work was published is refused, naming the pull request', async () => {
+  test('a job whose work was handed over is refused, naming the pull request', async () => {
     const cycleRunId = await fromTicket('ENG-8')
     const { runId } = await attempt(cycleRunId, 'implement', {
       outcome: 'dispatched',
@@ -355,8 +355,42 @@ describe('running a finished job again', () => {
     assert.equal(result.ok, false)
     assert.equal(!result.ok && result.status, 409)
     assert.match(!result.ok ? result.reason : '', /pull\/412/)
-    assert.match(!result.ok ? result.reason : '', /second pull request/)
+    assert.match(!result.ok ? result.reason : '', /already been asked to read/)
     assert.equal((await jobAt(cycleRunId, 'implement')).state, 'succeeded')
+  })
+
+  /**
+   * And the case that had to be given back: a pull request that is still a *draft* does
+   * not refuse a re-run.
+   *
+   * The publisher opens a modifier's pull request while the gate is still judging it, so
+   * from here on every refused modifier has a branch — and reading a branch as "somebody
+   * was told" would withdraw the button from exactly the runs whose remedy it is. This run
+   * is `unproved`: a reviewer that never answered, over a patch whose suite was green, and
+   * running the job again is the whole of the repair (§4.10). What makes it safe is that
+   * `collisionVerdict` recognises its own branch and moves it under a lease rather than
+   * opening a second pull request.
+   */
+  test('a draft nobody was handed does not refuse a re-run', async () => {
+    const cycleRunId = await fromTicket('ENG-20')
+    const { runId } = await attempt(cycleRunId, 'implement', {
+      outcome: 'dispatched',
+      detail: undefined,
+      gates: [{ name: 'review', method: 'agent', passed: false, ran: false }],
+      change: { baseSha: 'abc', filesChanged: 2, testsRun: true, testsPassed: true },
+      coverage: { outcome: 'changed' },
+    })
+    // The gate derives it down to `unproved`, which is what makes the pull request a
+    // draft: `markReady` only ever runs on a `dispatched` one.
+    const [run] = await db.select().from(schema.runs).where(eq(schema.runs.id, runId))
+    assert.equal(run?.outcome, 'unproved')
+    await db
+      .update(schema.changes)
+      .set({ branch: 'retry-the-webhook-send', prUrl: 'https://github.com/o/r/pull/414' })
+      .where(eq(schema.changes.runId, runId))
+
+    assert.equal((await rerunRun(db, runId)).ok, true)
+    assert.equal((await jobAt(cycleRunId, 'implement')).state, 'queued')
   })
 
   /**

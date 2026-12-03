@@ -205,7 +205,7 @@ Guards, each at the scope where its scarce resource actually lives:
 | Credential preflight | runtime × host | **yes** — a job that cannot log in is refused, not dispatched |
 | Runs per day | worker × project | defer |
 | Token budget per day | global, per runtime | defer |
-| Open agent PRs | project | **built** — `policies.maxOpenPullRequests`, at publish (ADR-0009) |
+| Open agent PRs | project | **built** — `policies.maxOpenPullRequests`, default 10, at publish (ADR-0009) |
 
 **Modifier verifiability has exactly one exemption, and it is named.** [built —
 ADR-0016] Both requirements are files in the repository, which makes the refusal circular
@@ -717,7 +717,18 @@ exceeded) rather than an agent capability.
 job finalizes — and *after* the report, so a publish that fails halfway leaves a `changes`
 row with a null `branch` rather than a live pull request the database has never heard of.
 Its gates are the run's recorded outcome being `dispatched`, `changes.tests_passed` being
-true rather than merely not-false, and `policies.maxOpenPullRequests` counted live against
+true rather than merely not-false, and
+
+[amended] **The draft is opened mid-round and the handover is what waits for the report.**
+The order is `tests lens → push + draft PR → review lens → report → gh pr ready`, so a
+patch the review refuses ends as a draft with the complaint on it instead of as a run with
+no pull request at all. A draft is not a claim: the `changes` row is still written by the
+report, `POST /api/runs/:id/published` refuses a run that has not reported, and the one
+step that says the work is ready to read still reads the outcome the control plane
+recorded. A revision still publishes after the report, because its pull request already
+exists. The gates below are unchanged — the run's recorded outcome being `dispatched` is
+what `gh pr ready` is gated on, and the draft is gated on the tests lens, which is the
+whole of what has judged the patch at that point. `policies.maxOpenPullRequests` counted live against
 the open pull requests **whose branch this project recorded publishing** — `changes.branch`,
 joined through `runs` → `jobs`. It used to be counted by the `ogun/` branch prefix, which
 anybody with push access could satisfy, so a colleague's `ogun/wip` both filled the cap and
@@ -1185,8 +1196,10 @@ policies:
   # and never from the database. See "Where each policy is read from" below.
   directPush: false
   allowSandboxDowngrade: false
-  maxOpenPullRequests: 3   # the publisher's cap, counted live on the remote against
-                           # the branches Ogun recorded publishing
+  maxOpenPullRequests: 10  # the publisher's cap, counted live on the remote against
+                           # the branches Ogun recorded publishing. Ten rather than three
+                           # because a draft is opened before the review of the diff runs,
+                           # so the count includes work in progress (ADR-0009).
 
   # Stored on the project row by `ogun project sync`, read by the foreman.
   maxConcurrentModifiers: 1
@@ -2522,6 +2535,14 @@ a review *node* after it can only annotate a pull request that is already open. 
 gate is the only place a patch is stopped, so the review of the diff is a lens there: it
 withholds the pull request, and `retryDecision` hands its refusal back to the agent verbatim
 exactly as it hands back a red suite.
+
+[amended] **It withholds the handover rather than the pull request.** The superseded phrase
+is *"it withholds the pull request"*. The draft is now opened between the tests lens and
+this one (ADR-0009), so what a refusal holds back is `gh pr ready` — the claim that the work
+is ready to read — while the retry round pushes its answer onto the same branch. Everything
+else in this paragraph is unchanged, including the reason the review is a lens and not a
+node: it has to reach the agent that wrote the patch, and that agent's container is gone by
+the time a downstream node runs.
 
 Three other things were settled by machinery that already existed rather than by taste. A
 **plan is a staged finding**, because `/inputs` is the one channel between the nodes of a

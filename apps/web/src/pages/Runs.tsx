@@ -452,18 +452,30 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
     return <>{findings > 0 ? `${findings} finding${findings === 1 ? '' : 's'}` : 'nothing found'}</>
   }
   /**
-   * The two outcomes that produced nothing and left nothing behind, each offering the one
-   * thing to do about it.
+   * The two outcomes that the gate refused, each offering the one thing to do about it.
    *
-   * Right here rather than in a column of its own, and only on these rows: the control is
-   * read as part of the sentence `failed · run again`, and a tenth column holding a button
-   * on one row in six is furniture on the other five. `RerunLink` renders nothing when the
-   * server did not offer it, so a row whose job has already been re-run — or whose work
-   * was published — says only what it said before.
+   * **Both of them can have a pull request now, and that is the change here.** A
+   * modifier's draft is opened as soon as the project's suite is green and before the
+   * review of the diff runs, so a refused review no longer means there is nothing to look
+   * at: it means a draft is waiting, with the review's complaint on it. The column said
+   * "rejected by the gate" and nothing else, which read as "nothing happened" — the exact
+   * reading this reordering exists to stop.
+   *
+   * The link comes first and the verdict after it, because the link is the thing to act
+   * on and the pill beside this column already carries the word. A row with no pull
+   * request keeps exactly what it said before, since for that run nothing was published:
+   * the patch was refused by the suite, or the publisher was.
+   *
+   * `RerunLink` stays on both, and it renders nothing when the server did not offer it —
+   * so a row whose job has already been re-run says only what it said before. Right here
+   * rather than in a column of its own: the control is read as part of the sentence
+   * `failed · run again`, and a tenth column holding a button on one row in six is
+   * furniture on the other five.
    */
   if (r.run.outcome === 'changes-requested') {
     return (
       <>
+        <DraftLink produced={produced} />
         rejected by the gate
         <RerunLink run={r} />
       </>
@@ -473,11 +485,13 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
    * Said as a fact about the gate rather than about the patch, because the word next to it
    * is the one thing standing between a reader and an hour spent looking at code nobody
    * complained about. "Rejected by the gate" above and this are the same column and
-   * opposite mornings.
+   * opposite mornings — and the draft under both is the same draft, which is why this one
+   * says "unjudged" rather than repeating the verdict it does not have.
    */
   if (r.run.outcome === 'unproved') {
     return (
       <>
+        <DraftLink produced={produced} />
         nothing judged it
         <RerunLink run={r} />
       </>
@@ -496,6 +510,37 @@ function Result({ run: r, running }: { run: RunSummary; running: boolean }) {
   // carries it whole.
   if (r.run.outcome === 'declined') return <>{truncate(r.run.detail ?? 'declined')}</>
   return <>—</>
+}
+
+/**
+ * The draft a refused run left behind, in front of the sentence that says it was refused.
+ *
+ * Marked `draft` in the cell rather than left to look like the `#412` on a `dispatched`
+ * row, because the two are different things to walk into: one is work the gate finished
+ * with and handed over, the other is work it is still arguing with. The pull request is a
+ * draft on GitHub as well — the publisher only takes that flag off once the gate stops
+ * refusing — so the word here is a copy of a fact and not a label this page invented.
+ *
+ * Renders nothing when there is no pull request, which is most refused runs: a patch the
+ * suite refused was never pushed anywhere, and a cell that said "draft" with nothing
+ * behind it would be worse than the sentence it interrupted.
+ */
+function DraftLink({ produced }: { produced: RunSummary['produced'] }) {
+  if (!produced?.prUrl) return null
+  return (
+    <>
+      <a
+        className="extlink"
+        href={produced.prUrl}
+        target="_blank"
+        rel="noreferrer noopener"
+        title={`${produced.prUrl} — a draft, waiting on the gate`}
+      >
+        {prLabel(produced.prUrl)} draft
+      </a>
+      {' · '}
+    </>
+  )
 }
 
 /**

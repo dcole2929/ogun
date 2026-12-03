@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import type { ClaimedJob, RunReport } from '@ogun/core'
 import { executeJob, type RunnerContext } from '../src/pipeline.ts'
 import type { ControlPlane } from '../src/client.ts'
+import type { PublishRemote } from '../src/publish.ts'
 import type { ExecOptions, Sandbox } from '../src/sandbox/index.ts'
 
 /**
@@ -163,27 +164,92 @@ const scriptedSandbox = (turns: Turn[], workspace: string) => {
   return { sandbox, calls }
 }
 
+/**
+ * GitHub, as a pipeline test needs it: no `gh`, no network, and a head per branch that is
+ * a real commit read out of the worktree that was pushed.
+ *
+ * It became necessary rather than nice when the draft moved into the round loop. This file
+ * used to lean on the control plane answering `changes-requested` so that the publisher
+ * refused on the outcome and never reached `gh` — which stopped being true the moment a
+ * publish started happening *before* the report. Faking the seam instead of relying on a
+ * refusal is also what lets the interesting half be asserted: which branch the second
+ * round pushed to, and whether anything was marked ready.
+ *
+ * `headOf` and the lease in `revise` are modelled rather than stubbed, because the
+ * property under test is that a second round pushes to the first round's branch at the
+ * commit the first round left — a `revise` that accepted anything would pass whatever the
+ * publisher did.
+ */
+const fakeRemote = () => {
+  const heads = new Map<string, string>()
+  const calls = {
+    published: [] as Array<{ branch: string; body: string }>,
+    revised: [] as Array<{ branch: string; expect: string }>,
+    ready: [] as number[],
+  }
+  const headOfWorktree = async (from: string): Promise<string> =>
+    (await git(from, ['rev-parse', 'HEAD'])).stdout.trim()
+  const remote: PublishRemote = {
+    openPullRequestBranches: async () => [...heads.keys()],
+    headOf: async ({ branch }) => heads.get(branch),
+    publish: async ({ from, branch, body }) => {
+      heads.set(branch, await headOfWorktree(from))
+      calls.published.push({ branch, body })
+      return { url: `https://github.test/o/r/pull/${calls.published.length}` }
+    },
+    revise: async ({ from, branch, expect }) => {
+      if (heads.get(branch) !== expect) {
+        throw new Error('! [rejected] (stale info)')
+      }
+      heads.set(branch, await headOfWorktree(from))
+      calls.revised.push({ branch, expect })
+    },
+    unlabel: async () => {},
+    comment: async () => {},
+    ready: async ({ number }) => {
+      calls.ready.push(number)
+    },
+  }
+  return { remote, calls }
+}
+
 const controlPlane = () => {
   const reports: RunReport[] = []
+  const recorded: Array<{ branch: string; prUrl: string }> = []
   const cp = {
     inputs: async () => null,
     history: async () => null,
     started: async () => {},
     events: async () => {},
-    // `changes-requested`, so `publishIfReady` refuses on the outcome before it can reach
-    // `gh`. What this test asserts is the report, not the publish.
+    /**
+     * The outcome is *derived* from the gates the way `finalizeRun` derives it, rather
+     * than answered with a constant.
+     *
+     * It used to be a hard-coded `changes-requested`, which was honest while the publisher
+     * only ran after the report — the publish was out of scope and refusing on the outcome
+     * kept it there. Now the thing worth asserting is what happens to the draft *after*
+     * the report, and that is decided by this answer: a constant would mean no test in
+     * this file could ever see a pull request handed over.
+     */
     report: async (r: RunReport) => {
       reports.push(r)
-      return { outcome: 'changes-requested' }
+      const failed = r.gates.filter((g) => !g.passed)
+      if (failed.length === 0) return { outcome: r.outcome }
+      return { outcome: failed.every((g) => g.ran === false) ? 'unproved' : 'changes-requested' }
     },
-    published: async () => {},
+    recordedBranches: async (_runId: string, branches: string[]) => branches,
+    priorPublish: async () => ({ state: 'none' }),
+    published: async (_runId: string, branch: string, prUrl: string) => {
+      recorded.push({ branch, prUrl })
+    },
   } as unknown as ControlPlane
-  return { cp, reports }
+  return { cp, reports, recorded }
 }
 
 const drive = async (turns: Turn[], over: Partial<ClaimedJob> = {}) => {
   const { repo, scratch } = await fixture()
-  const { cp, reports } = controlPlane()
+  const { cp, reports, recorded } = controlPlane()
+  const { remote, calls: remoteCalls } = fakeRemote()
   let calls: Recorded[] = []
   const config: RunnerContext = {
     projects: { fix: repo },
@@ -193,9 +259,17 @@ const drive = async (turns: Turn[], over: Partial<ClaimedJob> = {}) => {
       calls = made.calls
       return made.sandbox
     },
+    publishRemote: () => remote,
   }
   const outcome = await executeJob(cp, config, job(over))
-  return { outcome, report: reports.at(-1)!, calls: () => calls, repo }
+  return {
+    outcome,
+    report: reports.at(-1)!,
+    calls: () => calls,
+    repo,
+    remote: remoteCalls,
+    recorded,
+  }
 }
 
 const commitInWorkspace = (file: string, body: string, message: string) => async (ws: string) => {
@@ -423,10 +497,16 @@ test('findings written in the first round survive into the second', async () => 
 /**
  * The review lens inside the loop it feeds (§4.10, §9's phase 4).
  *
- * `review-lens.test.ts` covers the verdict and the decision in isolation. What can only
- * be seen from here is that the two meet: a review that refuses a patch which the suite
- * was perfectly happy with still ends the round, still costs the run its pull request,
- * and still buys the agent a second attempt with the reviewer's words in its prompt.
+ * `review-lens.test.ts` covers the verdict and the decision in isolation. What can only be
+ * seen from here is that the two meet: a review that refuses a patch which the suite was
+ * perfectly happy with still ends the round, still keeps the work from being handed to
+ * anybody, and still buys the agent a second attempt with the reviewer's words in its
+ * prompt.
+ *
+ * It no longer costs the run its pull request, which is the thing that changed. The draft
+ * is opened on the strength of the suite, before the review runs, and a refusal holds back
+ * the handover rather than the artefact — so these tests assert what the remote was asked
+ * to do as well as what the ledger was told.
  */
 const REVIEWED = {
   verify: { expectations: [{ name: 'review', method: 'agent' }] },
@@ -446,16 +526,21 @@ const rejection = (title: string) =>
   })
 
 /**
- * A green suite is not a publishable patch.
+ * A green suite is not a *finished* patch — and now it is a published one.
  *
- * This is the whole reason the review is a lens rather than a fourth node: the refusal has
- * to arrive before `publishIfReady`, and it has to arrive somewhere `retryDecision` can
- * read it. Round one's suite passes and the review refuses; round two is delivered the
- * refusal and the review clears it; the run ends `dispatched` carrying only the final
- * verdict, exactly as a recovered test failure does.
+ * This is the whole reason the review is a lens rather than a fourth node: the refusal
+ * arrives somewhere `retryDecision` can read it, inside a run whose agent is still in its
+ * container. Round one's suite passes, the draft goes up, and the review refuses it; round
+ * two is delivered the refusal, pushes to the branch round one opened, and the review
+ * clears it; the run ends `dispatched` carrying only the final verdict, exactly as a
+ * recovered test failure does, and the draft is handed over.
+ *
+ * The three assertions at the end are the three halves of "do not open a second pull
+ * request": one `publish` for two rounds, the second round reaching the remote as a
+ * `revise` of the first round's branch, and one pull request recorded.
  */
-test('a review that refuses a green patch costs the round and buys another', async () => {
-  const { report, calls } = await drive(
+test('a review that refuses a green patch revises the draft it already opened', async () => {
+  const { report, calls, remote, recorded } = await drive(
     [
       {
         write: commitInWorkspace(
@@ -498,6 +583,118 @@ test('a review that refuses a green patch costs the round and buys another', asy
   )
   assert.equal(rounds.length, 2)
   assert.ok(rounds[1]!.argv.some((a) => a.includes('This patch does two things')))
+
+  // One pull request, opened on the first round's green suite and not on the review.
+  assert.equal(remote.published.length, 1)
+  assert.equal(remote.published[0]?.branch, 'fix-it-and-tidy-up')
+  /**
+   * And the body says what a reader of a mid-run draft needs to know: that the thing
+   * which has looked at it is the suite and that a review decides whether it stops being
+   * a draft. The standing sentence — "the only thing that has looked at it is the
+   * project's own test suite" — would be the more misleading of the two available truths
+   * on a worker that asked for a review.
+   */
+  assert.match(remote.published[0]?.body ?? '', /stops being a draft/)
+
+  // The second round moved that same branch, under a lease against the commit the first
+  // round left on it — which the fake enforces rather than records.
+  assert.equal(remote.revised.length, 1)
+  assert.equal(remote.revised[0]?.branch, 'fix-it-and-tidy-up')
+
+  // The gate finished satisfied, so the draft was handed over, once.
+  assert.deepEqual(remote.ready, [1])
+  assert.deepEqual(recorded, [
+    { branch: 'fix-it-and-tidy-up', prUrl: 'https://github.test/o/r/pull/1' },
+  ])
+})
+
+/**
+ * The run the owner reordered all of this for: the review never stops refusing, and the
+ * morning after there is something to read.
+ *
+ * Both rounds are refused, so the run is recorded as `changes-requested` — the same word
+ * it had before this change, and now it means "a draft is waiting for you" rather than
+ * "nothing happened". What makes the difference assertable is the three facts underneath
+ * it: the pull request exists, it was never marked ready, and the branch is recorded
+ * against the run so that the Runs page can link it and a re-run can recognise it.
+ */
+test('a review that never passes leaves a draft nobody was handed', async () => {
+  const { outcome, report, remote, recorded } = await drive(
+    [
+      {
+        write: commitInWorkspace('app.ts', 'export const answer = 42\n', 'Fix it'),
+        suiteExit: 0,
+        review: rejection('This patch does two things'),
+      },
+      {
+        write: commitInWorkspace('app.ts', 'export const answer = 43\n', 'Try again'),
+        suiteExit: 0,
+        review: rejection('It still does two things'),
+      },
+    ],
+    REVIEWED,
+  )
+
+  assert.equal(outcome, 'changes-requested')
+  assert.equal(report.rounds, 2)
+  assert.equal(report.gates.find((g) => g.name === 'review')?.passed, false)
+
+  // The work is on the remote, on one branch, with both rounds' commits on it.
+  assert.equal(remote.published.length, 1)
+  assert.equal(remote.revised.length, 1)
+  // And nothing claimed it was ready to read. That is the one thing a refused review
+  // still holds back, and the only thing it ever needed to.
+  assert.deepEqual(remote.ready, [])
+  assert.equal(recorded.length, 1, 'the draft was not recorded, so nothing can link to it')
+})
+
+/**
+ * A reviewer that never answered must not mark a draft ready — and must not refuse one
+ * either.
+ *
+ * `unproved` is the outcome for a gate that reached no verdict, and the draft is exactly
+ * where it should be left: open, carrying the work, claiming nothing. Marking it ready
+ * would be reporting a review that did not happen; closing it or withholding it would be
+ * reporting a complaint nobody made. Doing neither is the whole of the right answer, which
+ * is why this test asserts an absence and a presence together.
+ */
+test('a reviewer that never answered neither hands over the draft nor withdraws it', async () => {
+  const { outcome, remote, recorded } = await drive(
+    [
+      {
+        write: commitInWorkspace('app.ts', 'export const answer = 42\n', 'Fix it'),
+        suiteExit: 0,
+        review: null,
+      },
+    ],
+    REVIEWED,
+  )
+
+  assert.equal(outcome, 'unproved')
+  assert.equal(remote.published.length, 1)
+  assert.deepEqual(remote.ready, [])
+  assert.equal(recorded.length, 1)
+})
+
+/**
+ * And the gate that is still a gate: a patch the suite refused is not published at all.
+ *
+ * The first of the four decisions this reordering was settled on, and the one that keeps
+ * "publish early" from meaning "publish anything". Both rounds are red, so nothing ever
+ * reaches the remote — no branch, no draft, nothing recorded — and the run says so with
+ * the same `changes-requested` the review's refusal gets, which is why the pull request
+ * being absent here and present above is the fact worth pinning down.
+ */
+test('a patch the suite refused is never pushed anywhere', async () => {
+  const { remote, recorded } = await drive([
+    { write: commitInWorkspace('app.ts', 'export const answer = 0\n', 'A first try'), suiteExit: 1 },
+    { write: commitInWorkspace('app.ts', 'export const answer = 1\n', 'Another'), suiteExit: 1 },
+  ])
+
+  assert.deepEqual(remote.published, [])
+  assert.deepEqual(remote.revised, [])
+  assert.deepEqual(remote.ready, [])
+  assert.deepEqual(recorded, [])
 })
 
 /**
@@ -523,8 +720,8 @@ test('a patch nothing could review is refused, with no second attempt', async ()
 
   assert.equal(report.rounds, 1)
   assert.equal(report.gates.find((g) => g.name === 'review')?.passed, false)
-  // The suite passed, so the only thing standing between this patch and a pull request is
-  // the review — which is the arrangement, stated as an assertion.
+  // The suite passed, so the only thing standing between this patch and a person reading
+  // it is the review — which is the arrangement, stated as an assertion.
   assert.equal(report.change?.testsPassed, true)
   assert.equal(
     calls().filter((c) => c.opts?.raw !== true && !c.argv.some((a) => a.includes(REVIEW_MARKER)))

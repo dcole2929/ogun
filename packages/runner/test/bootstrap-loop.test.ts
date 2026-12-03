@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import type { ClaimedJob, RunReport } from '@ogun/core'
 import { executeJob, imageFor, type RunnerContext } from '../src/pipeline.ts'
 import type { ControlPlane } from '../src/client.ts'
+import type { PublishRemote } from '../src/publish.ts'
 import type { ImageBuilder } from '../src/bootstrap.ts'
 import type { ExecOptions, Sandbox } from '../src/sandbox/index.ts'
 
@@ -137,6 +138,35 @@ const fakeBuilder = (over: { ok?: boolean; declares?: boolean } = {}) => {
   return { builder, built }
 }
 
+/**
+ * GitHub, stubbed down to the four answers a publish needs, because the draft now goes up
+ * from inside the round loop.
+ *
+ * This file used to rely on the control plane answering `changes-requested`, which made
+ * the publisher refuse on the outcome and never reach `gh` at all. That worked while the
+ * only publish happened after the report; a containerisation patch whose image built and
+ * whose proposed suite passed is now pushed mid-round like any other green patch, so the
+ * seam has to exist here even though nothing in this file is about publishing. What it
+ * does assert is one thing worth having: the body a bootstrap run puts in front of
+ * whoever merges it.
+ */
+const fakeRemote = () => {
+  const published: Array<{ branch: string; body: string }> = []
+  const remote: PublishRemote = {
+    openPullRequestBranches: async () => [],
+    headOf: async () => undefined,
+    publish: async ({ branch, body }) => {
+      published.push({ branch, body })
+      return { url: 'https://github.test/o/r/pull/1' }
+    },
+    revise: async () => {},
+    unlabel: async () => {},
+    comment: async () => {},
+    ready: async () => {},
+  }
+  return { remote, published }
+}
+
 const controlPlane = () => {
   const reports: RunReport[] = []
   const cp = {
@@ -144,12 +174,20 @@ const controlPlane = () => {
     history: async () => null,
     started: async () => {},
     events: async () => {},
-    // `changes-requested`, so `publishIfReady` refuses on the outcome before it can reach
-    // `gh`. What is asserted here is the report, not the publication.
+    /**
+     * Derived from the gates the way `finalizeRun` derives it, so that a run whose image
+     * built and whose suite passed is recorded as what it is. A constant here would mean
+     * the publish half of every test in this file was answered by a fixture rather than by
+     * the code under test.
+     */
     report: async (r: RunReport) => {
       reports.push(r)
-      return { outcome: 'changes-requested' }
+      const failed = r.gates.filter((g) => !g.passed)
+      if (failed.length === 0) return { outcome: r.outcome }
+      return { outcome: failed.every((g) => g.ran === false) ? 'unproved' : 'changes-requested' }
     },
+    recordedBranches: async (_runId: string, branches: string[]) => branches,
+    priorPublish: async () => ({ state: 'none' }),
     published: async () => {},
   } as unknown as ControlPlane
   return { cp, reports }
@@ -163,6 +201,7 @@ const drive = async (
   const { repo, scratch } = await fixture()
   const { cp, reports } = controlPlane()
   const { builder, built } = fakeBuilder(builderOpts)
+  const { remote, published } = fakeRemote()
   let calls: Recorded[] = []
   const config: RunnerContext = {
     projects: { thing: repo },
@@ -173,9 +212,10 @@ const drive = async (
       return made.sandbox
     },
     imageBuilder: () => builder,
+    publishRemote: () => remote,
   }
   const outcome = await executeJob(cp, config, job(over))
-  return { outcome, report: reports.at(-1)!, calls: () => calls, built }
+  return { outcome, report: reports.at(-1)!, calls: () => calls, built, published }
 }
 
 /**
@@ -191,12 +231,22 @@ const drive = async (
  * perfectly true and entirely beside the point.
  */
 test('a containerise run succeeds against a project with neither of the two files', async () => {
-  const { report, built } = await drive({ write: writesTheImage('pnpm -s test') })
+  const { report, built, published } = await drive({ write: writesTheImage('pnpm -s test') })
 
   assert.equal(report.outcome, 'dispatched')
   assert.deepEqual(report.gates.filter((g) => !g.passed), [])
   assert.equal(report.change?.testsPassed, true, 'the publisher reads this field and no other')
   assert.deepEqual(built, ['ogun/project-thing:candidate-11111111-222 in-workspace'])
+
+  /**
+   * And the pull request says the thing nothing else will ever tell whoever merges it:
+   * build the image. The measurements it is built from only exist inside the gate, and
+   * the draft is opened mid-round now — so this assertion is also what proves the
+   * bootstrap numbers survived the move.
+   */
+  assert.equal(published.length, 1)
+  assert.match(published[0]?.body ?? '', /After merging this, build the image/)
+  assert.match(published[0]?.body ?? '', /inside the image this patch builds/)
 })
 
 /**

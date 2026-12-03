@@ -38,6 +38,48 @@ Reporting first also puts the gate in the right place. `finalizeRun` derives a
 runner *proposed* is exactly the claim the gate exists to overrule, so the publisher reads
 the recorded one.
 
+[amended] **The draft goes up in the middle of the round, and what waits for the report is
+the handover.** The superseded phrase is *"it reports first"* read as "nothing reaches
+GitHub before the report". The new order, settled by the product owner:
+
+```
+implement → tests lens  GATE → push + gh pr create --draft → review lens
+                                     ↑ refused: another round, same branch
+          → cp.report(...) → recorded === 'dispatched'? → gh pr ready
+                           → cp.published(branch, url, headSha)
+```
+
+The reason it does not contradict the paragraphs above is that **a draft is not a claim**.
+Those paragraphs protect two things, and both still hold. The ordering protects against a
+pull request the database has never heard of: the `changes` row is still written by the
+report, the branch is still recorded after it, and `POST /api/runs/:id/published` now
+refuses a run that has not reported — so the rule is enforced by the control plane rather
+than observed by the runner. And reporting first puts the gate in the right place: the
+decision the gate exists to overrule is "this work is ready to read", which is
+`gh pr ready`, and that is taken from `result.outcome` after the report exactly as the
+publish used to be.
+
+What moved is the artefact, and only for the path that would otherwise open a *new* pull
+request — a revision publishes after the report as it always did, because its pull request
+already exists and pushing to it early would tell a waiting reviewer they had been answered
+by work that was about to change again.
+
+What it costs is a window: between the push and the report, a pull request exists that no
+row describes. It is bounded by the review and any retry round rather than by milliseconds.
+Three things make it survivable. The pull request body names the run. A crash reports the
+patch and the branch together rather than dropping both, so the row is filled in on the way
+out. And a branch Ogun published but did not record would otherwise block every re-run of
+that job, which is why `error` is one of the outcomes the publish route accepts.
+
+What it buys is the whole point: the review improves the work instead of withholding it.
+Before this, a patch the review lens refused became `changes-requested` and **no pull
+request ever existed** — the agent's commits died in a scratch directory and the morning's
+artefact was a sentence saying somebody's patch needed work, with nothing to read. Now the
+refusal is a round that pushes to the same branch, and a run that never passes review ends
+with a draft carrying the review's own words. `changes-requested` is still the recorded
+outcome, and it now means "a draft is waiting for you" rather than "nothing happened" —
+which is what the Runs page and the run page were changed to say.
+
 **The credential reaches it through one two-method interface**, `PublishRemote`: count the
 pull requests already open under the `ogun/` branch prefix, and get one branch to the
 remote with a draft pull request on it. Everything else — every gate, the scratch worktree,
@@ -179,7 +221,8 @@ about the container applied one level out, and has no condition yet.
   recorded before the gate existed, or the patch was unextractable — and refusing on the
   absence of evidence is not the same act as refusing on evidence (principle 6). Both
   refuse; the reasons are different sentences and the tests assert that they are.
-- **The PR cap is `policies.maxOpenPullRequests`, default 3**, counted live against open
+- **The PR cap is `policies.maxOpenPullRequests`, default 3** (ten, since the draft moved
+  in front of the review — see the amendment at the end of this bullet), counted live against open
   pull requests whose head branch starts with `ogun/` (ADR-0004). By branch prefix and not
   by author, because the three credential implementations authenticate as three different
   identities and a cap counted by author would silently start counting nothing. `0` is
@@ -194,6 +237,17 @@ about the container applied one level out, and has no condition yet.
   nothing, and then the cap counts their branch and refuses to publish Ogun's work on
   account of somebody else's — and the revision source had the same hole pointing the
   other way, where a labelled pull request on `ogun/looks-real` got force-pushed over.
+
+  [amended] **The default is ten.** The superseded phrase is *"default 3"*. Three was
+  chosen while a pull request only existed once the whole gate had accepted the patch, so
+  it counted finished proposals waiting on a person. The same number now also counts every
+  patch a review is still arguing with, including the one this run is about to add — and
+  holding it at three would refuse to publish work for the length of somebody else's
+  review, which is the throttle jamming shut rather than being loose. Ten, because the
+  number a person cares about has not changed: a morning with ten drafts on it is still a
+  morning worth noticing, and the mid-review ones clear themselves within the night.
+  `policies.maxOpenPullRequests` in a project's own config still wins, and `0` still stops
+  publishing without stopping modifiers.
 
   The third option is the record. `changes.branch` is written by this publisher after a
   push succeeds and by nothing else, so it is a fact about what Ogun *did*: no credential

@@ -63,12 +63,12 @@ test('no tests block, an empty command, and unparseable yaml are all "none"', ()
  * most repositories have. Anything the reader cannot make sense of *is* a failure, and
  * comes back `undefined` so the publisher refuses rather than publishing on a guess. Those
  * two must not converge: a project that carefully set `maxOpenPullRequests: 0` and then
- * broke its YAML would otherwise get three pull requests the next morning.
+ * broke its YAML would otherwise get the default ten pull requests the next morning.
  */
 
 test('an absent policies block means the defaults, not an unreadable one', () => {
   const defaults = readPolicies('project:\n  name: demo\n')
-  assert.equal(defaults?.maxOpenPullRequests, 3)
+  assert.equal(defaults?.maxOpenPullRequests, 10)
   assert.equal(defaults?.directPush, false)
 })
 
