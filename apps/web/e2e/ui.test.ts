@@ -372,7 +372,14 @@ describe('the runs list', () => {
   test('the pull request link in a row is not swallowed by the row', async () => {
     const { page } = h
     await onList(page)
-    const pr = page.locator('a[href^="https://github.com"]')
+    /**
+     * Three of them now — the published one, and the drafts the two refused runs left
+     * behind — which is why this picks the row rather than "the one link on the page".
+     */
+    assert.equal(await page.locator('a[href^="https://github.com"]').count(), 3)
+    const pr = page
+      .locator('tr:has(a[href="/runs/run-dispatched"])')
+      .locator('a[href^="https://github.com"]')
     assert.equal(await pr.count(), 1)
     assert.equal(await pr.textContent(), '#412', 'the number, not a url filling the column')
     assert.equal(await pr.getAttribute('target'), '_blank')
@@ -440,7 +447,7 @@ describe('the runs list', () => {
     assert.match(key, /its answer was no/, 'declined is a result, not a failure')
     assert.match(key, /harness or the agent failed/, 'error is somebody going to fix it')
     assert.match(key, /verify gate rejected its output/, 'changes-requested is the gate')
-    assert.match(key, /A modifier ran and left a patch/, 'dispatched produced something')
+    assert.match(key, /marked ready for review/, 'dispatched is a pull request handed over')
     // The pair this key most has to separate: a verdict on the work, and no verdict at
     // all. They are both red-ish words for a blocked run, and only one of them is about
     // the patch.
@@ -498,6 +505,21 @@ describe('the runs list', () => {
      */
     const unproved = page.locator('tr:has(a[href="/runs/run-unproved"])')
     assert.match((await unproved.textContent()) ?? '', /nothing judged it · run again/)
+
+    /**
+     * And both refused rows carry the draft they left behind, which is the thing this
+     * column could not say before: a modifier's pull request is opened as soon as the
+     * suite is green, so "rejected by the gate" with nothing beside it read as "nothing
+     * happened" on a run that had pushed a branch and collected a complaint.
+     */
+    const rejected = page.locator('tr:has(a[href="/runs/run-rejected"])')
+    assert.match((await rejected.textContent()) ?? '', /#414 draft · rejected by the gate/)
+    assert.equal(
+      await rejected.locator('a[href="https://github.com/Heirchive/heirchive-api/pull/414"]').count(),
+      1,
+      'the draft is a link, since going to look at it is the whole point',
+    )
+    assert.match((await unproved.textContent()) ?? '', /#415 draft/)
 
     const publishedRow = page.locator('tr:has(a[href="/runs/run-dispatched"])')
     assert.equal(

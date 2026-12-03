@@ -23,9 +23,16 @@ import type { Sandbox } from './sandbox/index.ts'
  *
  * The verify gate is where a patch is stopped, and it is the only place (§4.10). So this
  * is a lens: it refuses the patch, `finalizeRun` derives the run down to
- * `changes-requested`, `refuseBefore` declines to publish on that outcome, and
- * `retryDecision` hands the reviewer's own words back to the agent exactly as it hands
- * back a red suite. One gate, not two.
+ * `changes-requested`, and `retryDecision` hands the reviewer's own words back to the
+ * agent exactly as it hands back a red suite. One gate, not two.
+ *
+ * What a refusal stops is no longer the pull request's *existence*. The draft is opened as
+ * soon as the suite is green and before this lens runs (`publishDraft`), so a refusal
+ * holds back the one thing that was ever this lens's to hold back: the claim that the work
+ * is ready to read. `markReady` is the step that waits on the recorded outcome, and a
+ * patch this lens refuses sits in a draft with the complaint attached — which is the
+ * artefact the owner wanted, because a review that withholds the work gives the next round
+ * and the next person nothing to work from.
  *
  * ### What it is not
  *
@@ -123,8 +130,8 @@ export function reviewVerdict(raw: string | null): ReviewOutcome {
         ran: false,
         detail:
           'the review of this diff produced no verdict this gate can read. That is not an ' +
-          'approval: a patch whose worker asked to be reviewed is not published on a ' +
-          'reviewer that did not answer',
+          'approval: a patch whose worker asked to be reviewed is not handed to anybody ' +
+          'on a reviewer that did not answer. Its draft pull request stays a draft',
       },
       review: { ran: false },
     }

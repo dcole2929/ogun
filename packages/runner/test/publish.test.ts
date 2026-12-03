@@ -10,6 +10,7 @@ import { policiesSchema, type Policies, type RunOutcome } from '@ogun/core'
 import { extractPatch } from '../src/patch.ts'
 import {
   branchFor,
+  markReady,
   publishPatch,
   type PriorPublish,
   type PublishRemote,
@@ -96,6 +97,12 @@ type Recorded = {
   revised: Array<{ branch: string; expect: string }>
   /** Labels cleared, so "the done signal was sent" is asserted rather than assumed. */
   unlabelled: Array<{ number: number; label: string }>
+  /**
+   * Pull requests handed over. Recorded because this is the only claim the publisher
+   * makes, so both halves have to be assertable: that it happens when the gate is
+   * satisfied, and that it does not happen when a draft is waiting on a review.
+   */
+  readied: number[]
 }
 
 /**
@@ -127,6 +134,8 @@ type World = {
    */
   prior?: PriorPublish
   failUnlabel?: boolean
+  /** Set by a test that needs the handover to fail after the pull request exists. */
+  failReady?: boolean
 }
 
 /**
@@ -144,6 +153,7 @@ const fakeRemote = (
     commented: [],
     revised: [],
     unlabelled: [],
+    readied: [],
   }
   /** Set by a test that needs the label removal to fail after the work has landed. */
   const failUnlabel = opts.failUnlabel ?? false
@@ -198,6 +208,10 @@ const fakeRemote = (
       },
       async comment({ number, body }) {
         calls.commented.push({ number, body })
+      },
+      async ready({ number }) {
+        if (opts.failReady ?? false) throw new Error('gh: HTTP 403 Must have write access')
+        calls.readied.push(number)
       },
     },
   }
@@ -1032,6 +1046,234 @@ test('an ordinary pull request says nothing about building an image', async () =
   const body = calls.published[0]!.body
   assert.match(body, /suite passed on this tree/)
   assert.doesNotMatch(body, /ogun image build/)
+})
+
+/**
+ * The draft, published before the run has an outcome at all — which is the ordering the
+ * whole of this file's gate list used to assume could not happen.
+ *
+ * `'unreported'` is what the round loop passes while the review of the diff has not run
+ * yet (`publishDraft`). What it must not do is loosen anything: the four tests below are
+ * the gate that is still a gate, the gate that was never one, and the two things an
+ * early draft has to get right about a branch it has already opened.
+ */
+test('a draft is published for a run that has no outcome yet', async () => {
+  const { fixture, calls, go } = await publishing()
+  const published = await go({ outcome: 'unreported' })
+
+  assert.ok(published.pr, `expected a draft, got: ${published.refused}`)
+  assert.equal(published.pr!.branch, 'correct-the-answer')
+  assert.equal(calls.published.length, 1)
+  // Nothing is handed over here. The claim that the work is ready is `markReady`, after
+  // the report, and this call is not in a position to make it.
+  assert.deepEqual(calls.readied, [])
+  assert.deepEqual(calls.commented, [])
+  assert.deepEqual(await remoteBranches(fixture.origin), ['correct-the-answer', 'main'])
+})
+
+/**
+ * **A patch that does not build is not published**, draft or otherwise — the first of the
+ * four decisions this reordering was settled on, and the one that keeps "publish early"
+ * from meaning "publish anything".
+ *
+ * All three of the tests lens's answers are checked on the draft path, because they are
+ * three different sentences for a reason (principle 6) and the temptation when loosening
+ * the outcome gate is to loosen the rest with it. A red suite, a suite that never ran, and
+ * a run that said nothing about tests at all: none of them reaches the remote.
+ */
+test('a patch the tests lens refused is not published, not even as a draft', async () => {
+  const { calls, go } = await publishing()
+
+  const red = await go({ outcome: 'unreported', tests: { run: true, passed: false } })
+  assert.equal(red.pr, undefined)
+  assert.match(red.refused!, /suite failed on this tree/)
+
+  const never = await go({ outcome: 'unreported', tests: { run: false, passed: false } })
+  assert.equal(never.pr, undefined)
+  assert.match(never.refused!, /never executed against this tree/)
+
+  const silent = await go({ outcome: 'unreported', tests: {} })
+  assert.equal(silent.pr, undefined)
+  assert.match(silent.refused!, /no test result at all/)
+
+  assert.equal(calls.published.length, 0, 'an unbuildable patch reached the remote')
+  // And the policy is still read on this path: nothing is published on a guessed cap.
+  const noPolicy = await go({ outcome: 'unreported', policies: undefined })
+  assert.equal(noPolicy.pr, undefined)
+  assert.match(noPolicy.refused!, /could not be established/)
+})
+
+/**
+ * The second round: a review refused the patch, the agent fixed it, and the commits go
+ * onto the branch the first round opened.
+ *
+ * This is the hard part of the reordering. The first round's publish is the only thing
+ * that knows which branch the pull request is on — `changes.branch` is not written until
+ * after the report, which is after the last round — so the round that answers the review
+ * is handed the fact rather than re-deriving it. A publisher that re-derived it would
+ * agree on this fixture and would open a second pull request the first time an agent's
+ * first commit subject changed between rounds, which is the failure nobody notices
+ * because both pull requests look right.
+ */
+test('a round answering a review revises the draft rather than opening a second one', async () => {
+  const { fixture, calls, go } = await publishing()
+
+  const first = await go({ outcome: 'unreported' })
+  assert.ok(first.pr, first.refused)
+  assert.equal(calls.published.length, 1)
+
+  /**
+   * The second round's patch. A new commit on top, which is what the retry prompt tells a
+   * modifier to do and what keeps the patch extractable — then re-extracted, so the mbox
+   * carries both commits exactly as the loop's second extraction does.
+   */
+  await modify(fixture.workspace.path, 'export const answer = 42\nexport const checked = true\n', 'Prove it with a test')
+  const second = await extractPatch({
+    workspace: fixture.workspace.path,
+    baseSha: fixture.baseSha,
+    destDir: join(fixture.root, 'patches-2'),
+  })
+  assert.ok(second.patch)
+
+  const again = await go({
+    outcome: 'unreported',
+    patchRef: second.patch!.ref,
+    alreadyPublished: {
+      branch: first.pr!.branch,
+      headSha: first.pr!.headSha,
+      prUrl: first.pr!.url,
+    },
+  })
+
+  assert.ok(again.pr, again.refused)
+  // One pull request for the run, which is the assertion this whole test exists for.
+  assert.equal(calls.published.length, 1, 'the second round opened a second pull request')
+  assert.equal(again.pr!.url, first.pr!.url)
+  assert.equal(again.pr!.branch, first.pr!.branch)
+  // Moved under a lease against the commit the first round left on the branch.
+  assert.deepEqual(calls.revised, [
+    { branch: 'correct-the-answer', expect: first.pr!.headSha },
+  ])
+  // The branch on the remote really did move, and to the second round's work.
+  assert.equal(
+    (await git(fixture.origin, ['rev-parse', 'correct-the-answer'])).stdout.trim(),
+    again.pr!.headSha,
+  )
+  // Nothing is said on the pull request and nothing warns: a round that pushes to its own
+  // draft is the arrangement working, not a surprise. A re-run of a *job* warns, because
+  // that one is.
+  assert.deepEqual(calls.commented, [])
+  assert.equal(again.warning, undefined)
+  // The cap is not consulted a second time, because no pull request is being opened — a
+  // project at its cap must not lose the ability to let a review finish.
+  assert.equal(calls.listed, 1, 'updating a draft counted against the cap')
+})
+
+/**
+ * And the refusals on that path, which are what keeps "push to the same branch" from
+ * meaning "push over whatever is there".
+ *
+ * Somebody pushing to a draft mid-run is the case the lease exists for, and it is caught
+ * twice: here, by comparing the remote against the commit this run left — and then again
+ * inside `revise`, atomically, which is the one that is actually load-bearing and which
+ * `a revision refuses to push over work that landed mid-run` covers. A branch that has
+ * vanished is the other half: a person closed the pull request or deleted the branch while
+ * the review was running, and pushing again would hand them back work they discarded.
+ */
+test('a draft that moved or vanished is not force-pushed over', async () => {
+  const moved = await publishing()
+  const first = await moved.go({ outcome: 'unreported' })
+  assert.ok(first.pr, first.refused)
+
+  // Somebody lands a commit on the draft, after this run pushed it.
+  const intruder = join(moved.fixture.root, 'intruder')
+  await run('git', ['clone', '-q', '-b', first.pr!.branch, moved.fixture.origin, intruder])
+  await writeFile(join(intruder, 'theirs.ts'), 'export const mine = true\n')
+  await git(intruder, ['add', '-A'])
+  await commit(intruder, 'A change somebody else made')
+  await git(intruder, ['push', '-q', 'origin', first.pr!.branch])
+  const theirs = (await git(intruder, ['rev-parse', 'HEAD'])).stdout.trim()
+
+  const refused = await moved.go({
+    outcome: 'unreported',
+    alreadyPublished: {
+      branch: first.pr!.branch,
+      headSha: first.pr!.headSha,
+      prUrl: first.pr!.url,
+    },
+  })
+  assert.equal(refused.pr, undefined)
+  assert.match(refused.refused!, /somebody has pushed to the draft since/)
+  assert.equal(moved.calls.revised.length, 0, 'their commit was discarded')
+  assert.equal(
+    (await git(moved.fixture.origin, ['rev-parse', first.pr!.branch])).stdout.trim(),
+    theirs,
+  )
+
+  /** And the branch that is no longer there at all. */
+  const gone = await publishing()
+  const opened = await gone.go({ outcome: 'unreported' })
+  assert.ok(opened.pr, opened.refused)
+  await run('git', ['-C', gone.fixture.origin, 'update-ref', '-d', `refs/heads/${opened.pr!.branch}`])
+
+  const orphaned = await gone.go({
+    outcome: 'unreported',
+    alreadyPublished: {
+      branch: opened.pr!.branch,
+      headSha: opened.pr!.headSha,
+      prUrl: opened.pr!.url,
+    },
+  })
+  assert.equal(orphaned.pr, undefined)
+  assert.match(orphaned.refused!, /no longer on the remote/)
+  // Not re-opened as a second pull request, which is the tempting repair and the wrong one.
+  assert.equal(gone.calls.published.length, 1)
+})
+
+/**
+ * The handover, which is the only claim this module makes and therefore the only thing
+ * that waits for the control plane.
+ *
+ * `markReady` takes the pull request's url because that is what the publisher returned and
+ * what the `changes` row holds; the number is read back out of it rather than threaded
+ * through `publish`, so the parse is testable with no credential. The failure half is the
+ * point of the shape: a draft that could not be marked ready is a presentation problem on
+ * work that landed, so it comes back as a sentence rather than a rejection.
+ */
+test('marking a draft ready is a number read out of its url, and never a failure', async () => {
+  const { calls, remote } = fakeRemote()
+  assert.equal(
+    await markReady({ repo: '/repo', remote, prUrl: 'https://github.com/o/r/pull/42' }),
+    undefined,
+  )
+  assert.deepEqual(calls.readied, [42])
+
+  // A trailing path is tolerated, because a url that did not come from `gh pr create` may
+  // carry one; anything that is not a pull request url gives up rather than guessing,
+  // since the cost of guessing is a write to somebody else's pull request.
+  assert.equal(
+    await markReady({ repo: '/repo', remote, prUrl: 'https://github.com/o/r/pull/7/files' }),
+    undefined,
+  )
+  assert.deepEqual(calls.readied, [42, 7])
+
+  const unreadable = await markReady({
+    repo: '/repo',
+    remote,
+    prUrl: 'https://github.com/o/r/pulls',
+  })
+  assert.match(unreadable!, /stays a draft/)
+  assert.match(unreadable!, /no pull request number/)
+  assert.deepEqual(calls.readied, [42, 7], 'a url nobody could read still reached the remote')
+
+  const broken = fakeRemote({ failReady: true })
+  const warned = await markReady({
+    repo: '/repo',
+    remote: broken.remote,
+    prUrl: 'https://github.com/o/r/pull/9',
+  })
+  assert.match(warned!, /could not be marked ready/)
+  assert.match(warned!, /still a draft/)
 })
 
 /**
