@@ -1557,6 +1557,7 @@ export async function executeJob(
      * and the branch together.
      */
     if (change?.patch) {
+      const reviewGate = verdict.gates.find((g) => g.name === REVIEW_LENS)
       await publishIfReady({
         cp,
         flusher,
@@ -1577,6 +1578,25 @@ export async function executeJob(
          * said on the timeline.
          */
         ...(draft ? { draft } : {}),
+        /**
+         * The agent lens's verdict, so the review that let this patch through is on the
+         * pull request it let through rather than only in `runs.detail` — a judgement
+         * nobody can see may as well not have happened.
+         *
+         * Found by name here and not inside the publisher, which is the arrangement
+         * `TESTS_LENS` already uses two screens up: this file is the one that knows which
+         * lens is which, so a renamed lens breaks here, in the package that renamed it,
+         * instead of silently publishing pull requests with nothing on them. Absent for
+         * every worker that declared no `review` expectation, which is most of them, and
+         * `postReview` keeps those silent.
+         *
+         * The *last* round's gate, because `verdict` is the last round's verdict — the
+         * same reason `runReportSchema.gates` carries only that one. The review that
+         * matters is the one that approved the patch being published; an earlier round's
+         * refusal is on the timeline where it happened, and on a pull request it would be
+         * a complaint about commits that are not there.
+         */
+        ...(reviewGate ? { review: reviewGate } : {}),
         /**
          * What the pull request has to say instead of "the project's suite passed on this
          * tree", and the step nothing else would ever tell whoever merges it: build the
@@ -1922,6 +1942,12 @@ async function publishIfReady(input: {
   /** What a containerisation run proved, for the pull request body. See `bodyFor`. */
   bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
   /**
+   * The gate's review of this diff, for the pull request it approved. Absent for a worker
+   * that asked for no review, and passed straight through — see `postReview`, which owns
+   * the decision about whether anything is said.
+   */
+  review?: GateResult
+  /**
    * The draft a round of this run opened, when one did. Its presence is what says this is
    * a run whose work is already on the remote, so there is nothing left to push.
    */
@@ -2026,6 +2052,7 @@ async function publishIfReady(input: {
       tests: input.tests,
       ...(input.policies ? { policies: input.policies } : {}),
       ...(input.bootstrap ? { bootstrap: input.bootstrap } : {}),
+      ...(input.review ? { review: input.review } : {}),
       // Present only on a revision, and it changes the ending: the commits go onto the
       // pull request's own branch and the result is said there, rather than a new branch
       // and a second pull request answering the first (§4.13).
@@ -2066,10 +2093,13 @@ async function publishIfReady(input: {
 
     /**
      * After the line that says the work landed, because it is about the pull request
-     * rather than about the run — and the run succeeded. On this path that is a revision
-     * whose label could not be removed: the commits are on the branch and the reviewer has
-     * been told, and the only thing wrong is that the pull request still looks like it is
-     * waiting. The timeline is the one place that can be said.
+     * rather than about the run — and the run succeeded. Four cases today: a revision
+     * whose label could not be removed, so the pull request still looks like it is
+     * waiting; a re-run that updated a branch instead of opening a second pull request; a
+     * publish whose review could not be posted, so the pull request is missing the one
+     * thing that says what was checked; and a draft that passed and could not be marked
+     * ready, so it still reads as something nobody has looked at. None of them
+     * un-publishes anything, and the timeline is the one place any of them can be said.
      */
     if (published.warning) note(published.warning)
 
