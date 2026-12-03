@@ -64,17 +64,31 @@ export type RerunVerdict = { allowed: true } | { allowed: false; reason: string 
  *   - **Not while it is still going.** A job that is queued, blocked, claimed or running
  *     has not finished, so there is no attempt to repeat — and re-queueing a claimed job
  *     would hand the same work to a second runner while the first is still inside it.
- *   - **Not once it has been published.** A `changes` row with a branch on it means a
+ *   - **Not once it has been handed over.** A `changes` row with a branch on it means a
  *     branch exists on the remote and, usually, a pull request pointing at it (ADR-0005).
- *     Running that job again produces a second patch, and the publisher would either open
- *     a second pull request for one ticket or force the first one somewhere else. That is
- *     the one thing a re-run can do that cannot be undone from inside Ogun, so it is the
- *     one thing refused.
+ *     Running that job again produces a second patch, and that patch would land on a pull
+ *     request somebody has already been asked to read. That is the one thing a re-run can
+ *     do that cannot be undone from inside Ogun, so it is the one thing refused.
  *
- * Note what is deliberately *not* refused. A `dispatched` run whose `changes` row has no
- * branch is work that was done and that nobody can see — the publisher refused, or never
- * ran — and `runPublishedSchema` already calls that "exactly the state a retry starts
- * from". A `declined` run is not refused either: declining is a result, and nothing
+ * **A draft is not a handover, which is the one case this rule had to give back.** The
+ * publisher now opens a modifier's pull request while the gate is still judging it and
+ * marks it ready only when the gate is satisfied (ADR-0009), so a `changes` row with a
+ * branch is no longer evidence that anybody was told. Refusing on it would withdraw the
+ * button from exactly the runs whose remedy it is: an `unproved` run is a reviewer that
+ * lost its connection, "running the job again is usually the whole repair", and under the
+ * old reading every one of them would now arrive here with a branch and be refused.
+ *
+ * What makes it safe is that the publisher already handles its own branch rather than
+ * duplicating it: `collisionVerdict` recognises a branch this job published and still owns
+ * — proven against `changes.head_sha` — and updates it in place under a lease, which is
+ * the same thing a second round of one run does. So a re-run of a job whose draft was
+ * never handed over moves that draft forward. If a person has pushed to it since, the
+ * lease refuses and nothing is lost.
+ *
+ * Note what else is deliberately *not* refused. A `dispatched` run whose `changes` row has
+ * no branch is work that was done and that nobody can see — the publisher refused, or
+ * never ran — and `runPublishedSchema` already calls that "exactly the state a retry
+ * starts from". A `declined` run is not refused either: declining is a result, and nothing
  * outside Ogun was told about it, so asking the worker again after the ticket was rewritten
  * is an ordinary thing to want. And an `approved` reviewer may run again, because findings
  * are keyed by fingerprint and a second sighting increments a count rather than filing a
@@ -87,8 +101,16 @@ export type RerunVerdict = { allowed: true } | { allowed: false; reason: string 
  */
 export function rerunVerdict(input: {
   jobState: string
-  /** The branch or pull request any run of this job was published as, or null. */
-  publishedAs: string | null
+  /**
+   * What any run of this job was published as, or null for a job that published nothing.
+   *
+   * `draft` is what decides it, and it is a fact about the *run* that published rather
+   * than about the row: a pull request is a draft exactly while its run is not recorded
+   * `dispatched`, because that is the outcome `markReady` waits for. A column saying so
+   * would be a second answer to one question, able to disagree with the outcome beside
+   * it.
+   */
+  publishedAs: { ref: string; draft: boolean } | null
 }): RerunVerdict {
   if (!isTerminal(input.jobState as JobState)) {
     return {
@@ -98,39 +120,59 @@ export function rerunVerdict(input: {
         'again yet. Cancel it, or wait for it.',
     }
   }
-  if (input.publishedAs !== null) {
+  if (input.publishedAs !== null && !input.publishedAs.draft) {
     return {
       allowed: false,
       reason:
-        `this work was published as ${input.publishedAs}. Running it again would produce ` +
-        'a second patch for one piece of work, and the publisher would either open a ' +
-        'second pull request or move that one — so it is refused. Ask for another ' +
-        'revision on the pull request itself, which is what the revision source is for.',
+        `this work was published as ${input.publishedAs.ref}. Running it again would ` +
+        'produce a second patch for one piece of work, landing on a pull request somebody ' +
+        'has already been asked to read — so it is refused. Ask for another revision on ' +
+        'the pull request itself, which is what the revision source is for.',
     }
   }
   return { allowed: true }
 }
 
 /**
- * The branch or pull request each of these jobs has already been published as.
+ * What each of these jobs has already been published as, and whether anybody was handed
+ * it.
  *
  * Keyed by job and not by run, because the rule is about the job — see `rerunVerdict`. One
  * query for a page of rows rather than one per row, the same way the runs list reads
  * findings counts and the fleet.
+ *
+ * The publishing run's `outcome` comes back with it, because "is it still a draft" is that
+ * outcome and nothing else: `markReady` runs only on a `dispatched` one. A job with two
+ * published runs — a first attempt that was refused and a re-run that was accepted —
+ * resolves to the handed-over one whichever order the rows arrive in, because that is the
+ * one that forbids a third attempt.
  */
 export async function publishedByJob(
   db: Db,
   jobIds: string[],
-): Promise<Map<string, string>> {
+): Promise<Map<string, { ref: string; draft: boolean }>> {
   if (jobIds.length === 0) return new Map()
   const rows = await db
-    .select({ jobId: runs.jobId, branch: changes.branch, prUrl: changes.prUrl })
+    .select({
+      jobId: runs.jobId,
+      outcome: runs.outcome,
+      branch: changes.branch,
+      prUrl: changes.prUrl,
+    })
     .from(changes)
     .innerJoin(runs, eq(runs.id, changes.runId))
     .where(and(inArray(runs.jobId, jobIds), isNotNull(changes.branch)))
-  // The pull request where there is one, because that is the thing a person can go and
-  // look at; the branch is the fact underneath it and is what `isNotNull` filtered on.
-  return new Map(rows.map((r) => [r.jobId, r.prUrl ?? r.branch ?? 'a branch']))
+
+  const byJob = new Map<string, { ref: string; draft: boolean }>()
+  for (const r of rows) {
+    // The pull request where there is one, because that is the thing a person can go and
+    // look at; the branch is the fact underneath it and is what `isNotNull` filtered on.
+    const found = { ref: r.prUrl ?? r.branch ?? 'a branch', draft: r.outcome !== 'dispatched' }
+    const existing = byJob.get(r.jobId)
+    if (existing && !existing.draft) continue
+    byJob.set(r.jobId, found)
+  }
+  return byJob
 }
 
 export type RerunResult =

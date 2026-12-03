@@ -545,10 +545,10 @@ const PUBLISHED_REFUSAL = {
   available: false,
   reason:
     'this work was published as https://github.com/Heirchive/heirchive-api/pull/412. ' +
-    'Running it again would produce a second patch for one piece of work, and the ' +
-    'publisher would either open a second pull request or move that one — so it is ' +
-    'refused. Ask for another revision on the pull request itself, which is what the ' +
-    'revision source is for.',
+    'Running it again would produce a second patch for one piece of work, landing on a ' +
+    'pull request somebody has already been asked to read — so it is refused. Ask for ' +
+    'another revision on the pull request itself, which is what the revision source is ' +
+    'for.',
 }
 
 export const RUNS = {
@@ -586,20 +586,52 @@ export const RUNS = {
       outcome: 'declined',
       detail: 'the ticket names no acceptance criteria, so there is nothing to build against',
     }),
-    run('run-rejected', { outcome: 'changes-requested' }),
+    /**
+     * Refused by the review, *with* the draft it left behind — which is the row this list
+     * had no way to show until the publisher started opening the pull request before the
+     * review ran. A `changes-requested` row with no link reads as "nothing happened", and
+     * on this run something very much did: there is a branch, a draft and a complaint.
+     */
+    run(
+      'run-rejected',
+      {
+        outcome: 'changes-requested',
+        detail:
+          'review: 1 critical/high finding(s) refuse this patch: [high] Two unrelated ' +
+          'changes in one diff',
+      },
+      {
+        changed: true,
+        branch: 'hei-41-retry-the-webhook-send',
+        prUrl: 'https://github.com/Heirchive/heirchive-api/pull/414',
+      },
+    ),
     /**
      * The pair that has to be told apart at a glance, photographed side by side: the row
      * above is a verdict on a patch, and this one is a reviewer that lost its connection
      * over a patch whose suite was green. One sends a person to read a diff; the other
      * sends them to press the button on the end of the row.
      */
-    run('run-unproved', {
-      outcome: 'unproved',
-      detail:
-        'review: the review of this diff produced no verdict this gate can read. That is ' +
-        'not an approval: a patch whose worker asked to be reviewed is not published on a ' +
-        'reviewer that did not answer',
-    }),
+    run(
+      'run-unproved',
+      {
+        outcome: 'unproved',
+        detail:
+          'review: the review of this diff produced no verdict this gate can read. That is ' +
+          'not an approval: a patch whose worker asked to be reviewed is not handed to ' +
+          'anybody on a reviewer that did not answer',
+      },
+      /**
+       * A draft here too, deliberately, because the two rows differ in what the draft
+       * *means* rather than in whether there is one: above, somebody has a complaint to
+       * answer; here, nothing has read it and running the job again is the repair.
+       */
+      {
+        changed: true,
+        branch: 'hei-52-stop-double-counting-seats',
+        prUrl: 'https://github.com/Heirchive/heirchive-api/pull/415',
+      },
+    ),
     run('run-error', { outcome: 'error', detail: 'the container exited 137' }),
     run('run-approved', {}, {}, {}, null),
   ],
@@ -701,15 +733,22 @@ export const RUN_FAILED = {
  * One is a cause somebody has to go and fix before the button is worth pressing; this one
  * is an outage that is probably already over, so the button *is* the repair — and the
  * page must not say "the gate rejected this run's output" over a patch nothing read.
+ *
+ * It carries a draft pull request, which is the state this run actually ends in now: the
+ * suite was green, so the publisher opened the draft before the reviewer was asked, and a
+ * reviewer that never answered must neither hand it over nor withdraw it. The page has to
+ * say both halves — nothing judged this, and here it is — which is the pairing the
+ * screenshot is for.
  */
 export const RUN_UNPROVED = {
   ...run('run-unproved-detail', {
     outcome: 'unproved',
     detail:
       'review: the review of this diff produced no verdict this gate can read. That is ' +
-      'not an approval: a patch whose worker asked to be reviewed is not published on a ' +
-      'reviewer that did not answer. This was the second attempt — the first produced no ' +
-      'verdict either, so the reviewer is not answering and the patch itself is unjudged',
+      'not an approval: a patch whose worker asked to be reviewed is not handed to ' +
+      'anybody on a reviewer that did not answer. Its draft pull request stays a draft. ' +
+      'This was the second attempt — the first produced no verdict either, so the ' +
+      'reviewer is not answering and the patch itself is unjudged',
     durationMs: 1_284_000,
     endedAt: '2026-10-16T12:21:24.000Z',
     rounds: 1,
@@ -722,7 +761,20 @@ export const RUN_UNPROVED = {
     cycleRunId: 'cr-11',
     prompt: 'build the plan at .ogun-in/upstream.json',
   },
-  produced: { findings: [], suppressed: [], promoted: [], changes: [] },
+  produced: {
+    findings: [],
+    suppressed: [],
+    promoted: [],
+    changes: [
+      {
+        id: 'ch-3',
+        branch: 'hei-52-stop-double-counting-seats',
+        filesChanged: 3,
+        testsPassed: true,
+        prUrl: 'https://github.com/Heirchive/heirchive-api/pull/415',
+      },
+    ],
+  },
   events: [],
   artifacts: [],
 }

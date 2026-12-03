@@ -587,15 +587,30 @@ export const policiesSchema = z.object({
    * eleven draft branches nobody has read, at which point the honest thing to do with all
    * of them is close them, and a night's work is thrown away because it arrived in a pile.
    *
-   * Three, because the number wants to be small enough that exceeding it is a fact you
-   * notice rather than a limit you eventually raise. Counted against what is open on the
-   * remote right now (ADR-0004), so merging or closing one immediately makes room.
+   * **Ten, and it was three until the draft moved in front of the review.** The number
+   * was chosen to be small enough that exceeding it is a fact you notice rather than a
+   * limit you eventually raise, and it was counting a different thing: a pull request only
+   * existed once the whole verify gate — including the review of the diff — had accepted
+   * the patch, so three meant three finished proposals waiting on a person. The publisher
+   * now opens the draft as soon as the suite is green and the review improves it in place
+   * (ADR-0009), so the same count also includes every patch a review is still arguing
+   * with, and a run that is *about to* become one of the three it is being measured
+   * against. Holding that at three would refuse to publish work for the length of
+   * somebody else's review — the throttle jamming shut, which `countOurs` already argues
+   * is the worse way for this to be wrong.
+   *
+   * Ten rather than "a few more" because the number a person actually cares about has not
+   * changed: a morning with ten drafts on it is still a morning worth noticing, and the
+   * drafts that are mid-review clear themselves within the night. Counted against what is
+   * open on the remote right now (ADR-0004), so merging or closing one immediately makes
+   * room — and a draft the review refuses is now a thing you can close, which is a remedy
+   * the old shape did not have.
    *
    * Zero is a valid and useful value: it stops publishing without stopping modifiers, so
    * a run still produces a patch, a `changes` row, and a diff to read — which is what you
    * want while you are still deciding whether to trust this worker at all.
    */
-  maxOpenPullRequests: z.number().int().nonnegative().default(3),
+  maxOpenPullRequests: z.number().int().nonnegative().default(10),
 })
 export type Policies = z.infer<typeof policiesSchema>
 

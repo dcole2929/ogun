@@ -151,6 +151,18 @@ function Produced({ detail }: { detail: RunDetail }) {
   const { promoted, changes, findings, suppressed } = detail.produced
   const running = isInFlight(detail)
   const outcome = detail.run.outcome
+  /**
+   * A draft pull request this run left behind, which only a *refused* run makes worth a
+   * sentence of its own.
+   *
+   * The publisher opens a modifier's pull request as soon as the project's suite is green
+   * and marks it ready only once the whole gate is satisfied, so a run that was refused can
+   * still have one — and on this page, where the refusal is spelled out in a paragraph, a
+   * refusal that says "nothing was published" next to a `Pull request` field further down
+   * is the page contradicting itself. Derived rather than carried: "is it still a draft" is
+   * the run's outcome, and a column saying so would be a second answer to one question.
+   */
+  const draft = outcome !== 'dispatched' && changes.some((ch) => ch.prUrl)
 
   return (
     <>
@@ -232,8 +244,13 @@ function Produced({ detail }: { detail: RunDetail }) {
             <strong>Nothing judged this.</strong> The work was produced and the gate could
             not reach a verdict on it — the review of the diff never answered. That is not
             a complaint about the patch: nothing was found wrong with it, and nothing
-            proved it right. Nothing was published, and this does not count against the
-            worker.
+            proved it right.{' '}
+            {draft
+              ? 'The draft pull request below holds the work and was not handed over — a ' +
+                'review that never answered must not mark anything ready, and must not ' +
+                'withdraw it either.'
+              : 'Nothing was published.'}{' '}
+            This does not count against the worker.
             {detail.run.detail && (
               <>
                 {' '}
@@ -252,6 +269,18 @@ function Produced({ detail }: { detail: RunDetail }) {
               <>
                 {' '}
                 <span className="mono">{detail.run.detail}</span>
+              </>
+            )}
+            {/* The one thing this paragraph used to get wrong by omission: for a modifier
+                whose patch built, the work is on a draft pull request below, with the
+                review's complaint on it. "Rejected" and "nothing to look at" are not the
+                same sentence any more. */}
+            {draft && (
+              <>
+                {' '}
+                The work is on the draft pull request below. It was opened when the
+                project's suite passed and it was never handed over, so it is waiting
+                rather than abandoned.
               </>
             )}
           </p>
@@ -354,7 +383,11 @@ function Produced({ detail }: { detail: RunDetail }) {
             <dd>{ch.testsPassed === null ? '—' : ch.testsPassed ? 'passed' : 'failed'}</dd>
             {ch.prUrl && (
               <>
-                <dt>Pull request</dt>
+                {/* Named as a draft when it is one, because the difference is what to do
+                    next: a reader opening a `dispatched` run's link is being asked to
+                    review, and a reader opening this one is being shown work the gate is
+                    still arguing with. */}
+                <dt>{draft ? 'Pull request (draft)' : 'Pull request'}</dt>
                 <dd>
                   <a href={ch.prUrl} target="_blank" rel="noreferrer noopener">
                     {ch.prUrl}

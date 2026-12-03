@@ -40,8 +40,9 @@ import { nextSeq, newParserState, resolveModel, resolveRuntime } from './runtime
 import { dockerBuilder, type ImageBuilder } from './bootstrap.ts'
 import { checkDismissals, gatherEvidence } from './evidence.ts'
 import { extractPatch, type PatchExtraction } from './patch.ts'
-import { githubCli, publishPatch } from './publish.ts'
+import { githubCli, markReady, publishPatch, type PublishRemote } from './publish.ts'
 import { MAX_MODIFIER_ROUNDS, retryDecision, retryPrompt } from './retry.ts'
+import { REVIEW_LENS } from './review.ts'
 import {
   gitIn,
   materializeWorkspace,
@@ -50,7 +51,13 @@ import {
   stageAll,
   sweepGateArtifacts,
 } from './workspace.ts'
-import { runVerifyGate, TESTS_LENS, type VerifyOutcome } from './verify.ts'
+import {
+  combineOutcomes,
+  runVerifyGate,
+  TESTS_LENS,
+  type VerifyInput,
+  type VerifyOutcome,
+} from './verify.ts'
 import {
   defaultSearchPaths,
   ensureSkillAvailable,
@@ -135,6 +142,17 @@ export type RunnerContext = {
    * Absent means `dockerBuilder`, which is what every real caller uses.
    */
   imageBuilder?: () => ImageBuilder
+  /**
+   * How GitHub is reached, for the two steps that reach it. A seam on exactly the terms
+   * the two above are, and it became one for a reason worth recording: publishing used to
+   * be the last thing a run did, after the report, so a test that stopped at the report
+   * never reached it. The draft now goes up in the middle of the round loop, which means
+   * every pipeline test publishes — and a test that cannot say what the remote did is a
+   * test that proves the loop by watching `git` fail against a fixture with no origin.
+   *
+   * Absent means `githubCli`, which is what every real caller uses.
+   */
+  publishRemote?: () => PublishRemote
 }
 
 /**
@@ -173,6 +191,22 @@ export async function executeJob(
   let rounds = 0
 
   /**
+   * What the rounds produced, declared out here for the same reason `rounds` is: `fail`
+   * has to be able to report it.
+   *
+   * These three used to live beside the round loop, which was honest while a failure after
+   * grading lost nothing but a record. It is no longer: `draft` is a pull request that
+   * exists on GitHub, and a crash between opening it and the report would leave a branch
+   * no `changes` row knows about — which is the exact orphan the report-first ordering was
+   * built to prevent, arriving through the one step that now happens before the report.
+   * See `fail`, which closes that by reporting the patch and the branch together.
+   */
+  let change: PatchExtraction | undefined
+  let verdict: VerifyOutcome | undefined
+  /** The draft this run opened, and the branch a later round pushes to. See `publishDraft`. */
+  let draft: { branch: string; url: string; headSha: string } | undefined
+
+  /**
    * `extra` carries what the run had already produced when it failed. A modifier whose
    * patch could not be extracted still changed files, and the record of *what* it
    * touched is the only thing left to look at once the workspace is deleted — dropping
@@ -184,6 +218,30 @@ export async function executeJob(
     extra: Partial<Pick<RunReport, 'artifacts' | 'change'>> = {},
   ): Promise<RunOutcome> => {
     await flusher.flush()
+    /**
+     * A run that crashed with a draft pull request already open, reported as what it is.
+     *
+     * The patch record has to go with the error, and that is the only reason this is here:
+     * `changes.branch` is a column of a row the report writes, so a failure that reports no
+     * patch leaves nothing for `cp.published` to fill in and the branch becomes an orphan —
+     * on the remote, with a pull request on it, and invisible to every page and every
+     * re-run of this job. A re-run would then find a branch of its own name that no record
+     * claims and refuse to touch it (`collisionVerdict`), which is a crashed run blocking
+     * every later attempt at the same work until somebody deletes a branch by hand.
+     *
+     * Only when there is a draft, deliberately. A modifier that crashed before publishing
+     * is reported exactly as it was before — the case where a failure's `extra` carries the
+     * change is the unextractable one, and it says so at its call site.
+     */
+    const orphan =
+      draft && change
+        ? {
+            change: changeRecord(change, verdict?.tests),
+            artifacts: change.patch
+              ? [{ kind: 'patch', ref: change.patch.ref, bytes: change.patch.bytes }]
+              : [],
+          }
+        : {}
     await cp
       .report({
         runId: job.runId,
@@ -194,9 +252,21 @@ export async function executeJob(
         gates,
         coverage: { outcome: 'errored', reason: detail },
         artifacts: [],
+        ...orphan,
         ...extra,
       })
       .catch((err) => console.error('[runner] failed to report failure', err))
+    /**
+     * And the branch, after the report that made a row to put it in. Caught rather than
+     * allowed to propagate, because this is already the failure path: a record that is
+     * behind is recoverable from the pull request, which carries this run's id in its
+     * body, and throwing here would replace a reported error with an unreported one.
+     */
+    if (draft) {
+      await cp
+        .published(job.runId, draft.branch, draft.url, draft.headSha)
+        .catch((err) => console.error('[runner] failed to record the draft', err))
+    }
     return 'error'
   }
 
@@ -901,8 +971,6 @@ export async function executeJob(
     ])
 
     let output: unknown
-    let change: PatchExtraction | undefined
-    let verdict: VerifyOutcome | undefined
     let usage: RunReport['usage']
     /** Set at the end of a round when there is to be another, and consumed by it. */
     let pending: { prompt: string; budgetMs: number } | undefined
@@ -1072,7 +1140,12 @@ export async function executeJob(
         }
       }
 
-      verdict = await runVerifyGate({
+      /**
+       * The gate's input, named rather than written twice, because the gate is now asked
+       * for in two halves with a publish between them. See `only` in `verify.ts` for why
+       * the split is a split and not a callback.
+       */
+      const gateInput: VerifyInput = {
         config: job.verify ? verifySchema.parse(job.verify) : undefined,
         permissions: job.permissions as 'observer' | 'reviewer' | 'modifier',
         output,
@@ -1145,7 +1218,97 @@ export async function executeJob(
             })),
           )
         },
-      })
+      }
+
+      /**
+       * The deterministic half of the gate, which for a modifier ends with the project's
+       * own suite. A patch that does not get past here is not published — that is the
+       * first of the four decisions this ordering was settled on, and it is the reason
+       * this half is still called a gate while the half below it is not.
+       */
+      const proved = await runVerifyGate({ ...gateInput, only: 'tool' })
+      const refused = proved.gates.some((g) => !g.passed)
+
+      /**
+       * **The draft, here, between the two halves of the gate.**
+       *
+       * This is the step that moved, and a reader arriving with the old model of this file
+       * should know what has *not* moved with it. The report still comes before anything
+       * is recorded and before anything is called ready; what happens here is a branch and
+       * a draft pull request on GitHub and nothing else — no `changes` row, no outcome, no
+       * claim. ADR-0009's rule was that "publishing before reporting would mean deciding
+       * on the runner's own claim, which is the claim the gate exists to overrule", and a
+       * draft decides nothing: it is the work being visible while it is still being argued
+       * with. The decision the gate exists to overrule is "this is ready to read", and
+       * that one is still taken after the report, by `markReady`, on the outcome the
+       * control plane recorded rather than on the one this process proposed.
+       *
+       * What the owner bought for that is a review that improves work instead of
+       * withholding it. Before this, a patch the review refused was `changes-requested`
+       * with no pull request anywhere: the agent's commits died in a scratch directory and
+       * the only artefact was a sentence saying somebody's patch needed work, with nothing
+       * to read. Now the refusal is a round that pushes to the same branch, and the worst
+       * case is a draft with the review's complaint on it — which is a thing a person can
+       * take over.
+       *
+       * Not on the revision path, which is the one case where early is pointless: a
+       * `changeRequest` run already has a pull request, that pull request is the artefact,
+       * and pushing to it before the review has finished would tell a reviewer who is
+       * waiting on the thread that they have been answered by work that may be about to
+       * change again. Those runs publish after the report exactly as they always did.
+       */
+      if (!refused && change?.patch && !job.changeRequest) {
+        draft =
+          (await publishDraft({
+            cp,
+            flusher,
+            parser,
+            job,
+            ...(localPath ? { localPath } : {}),
+            scratch: config.scratch,
+            patchRef: change.patch.ref,
+            baseSha: change.baseSha,
+            ...(policies ? { policies } : {}),
+            tests: { run: proved.tests?.ran, passed: proved.tests?.passed },
+            remote: (config.publishRemote ?? githubCli)(),
+            round,
+            ...(draft ? { alreadyPublished: draft } : {}),
+            /**
+             * Whether the half below is going to run a review, which decides one sentence
+             * of the pull request body. Read off the worker's own `expectations` here
+             * rather than inside the publisher, which is the arrangement `TESTS_LENS`
+             * already uses two screens up: this file is the one that knows which lens is
+             * which, so a renamed lens breaks here, in the package that renamed it.
+             */
+            ...(gateInput.config?.expectations.some((e) => e.name === REVIEW_LENS)
+              ? { awaitingReview: true }
+              : {}),
+            ...(proved.image?.built && proved.image.command && proved.tests?.passed
+              ? {
+                  bootstrap: {
+                    image: candidateImage(job.projectSlug, job.runId),
+                    command: proved.image.command,
+                    buildSeconds: Math.round((proved.image.durationMs ?? 0) / 1000),
+                    suiteSeconds: Math.round((proved.tests.durationMs ?? 0) / 1000),
+                  },
+                }
+              : {}),
+          })) ?? draft
+      }
+
+      /**
+       * And the agent half, unless the first one already has its answer. Skipped on a
+       * refusal for the reason the single call returned early on one: a lens grading a
+       * patch the suite has already rejected is a model round spent reaching a conclusion
+       * that is in hand.
+       *
+       * `draft` is deliberately not cleared when a second round's push is refused — a
+       * round whose push failed keeps the previous round's pull request, because that is
+       * what is on the remote and what the record has to point at.
+       */
+      verdict = refused
+        ? proved
+        : combineOutcomes(proved, await runVerifyGate({ ...gateInput, only: 'agent' }))
       /**
        * Only when the *tests* lens produced it. A bootstrap run also fills `verdict.tests`
        * — its suite really did run, inside the image the patch proposes — but the sentence
@@ -1355,10 +1518,10 @@ export async function executeJob(
     const recorded = result.outcome ?? 'approved'
 
     /**
-     * Report first, then publish. Never the other way round, and this is the ordering the
-     * whole step hangs on.
+     * Report first, then record and decide. Never the other way round, and this is the
+     * ordering the whole step hangs on.
      *
-     * Publish-then-report fails in the one direction nothing can recover from: the push
+     * Record-then-report fails in the one direction nothing can recover from: the branch
      * and the pull request are on GitHub, and if the report call then fails — the control
      * plane is restarting, the token expired, the box lost its network — there is a live
      * pull request with no `changes` row, no run outcome, and nothing in the database that
@@ -1373,8 +1536,25 @@ export async function executeJob(
      * It also puts the gate in the right place. `result.outcome` is what the control plane
      * *recorded*, not what this runner proposed, and the two differ exactly when a gate
      * failed: `finalizeRun` derives a `dispatched` with a failed gate down to
-     * `changes-requested`. Publishing before reporting would mean deciding on the runner's
+     * `changes-requested`. Deciding before reporting would mean deciding on the runner's
      * own claim, which is the claim the gate exists to overrule.
+     *
+     * **A draft pull request now goes up before all of this, and that is not the thing
+     * the paragraphs above forbid.** The step that moved is in the round loop (see
+     * `publishDraft`) and it makes no claim: it pushes a branch and opens a draft, records
+     * nothing, and asks the control plane for nothing. Everything the ordering protects
+     * stays here — the `changes` row is written by the report, the branch is recorded
+     * after it, and whether the work is *ready for review* is decided from `recorded`,
+     * which is the control plane's answer and not this process's. The `/published` route
+     * enforces the half that matters from the other side: it refuses a run that has not
+     * reported, so a runner cannot record a publish it has not accounted for.
+     *
+     * What the draft costs is a window — between the push and this line, a pull request
+     * exists that the database has not heard of — and it is the price of the owner's
+     * decision that work in progress should be visible. The window is bounded by the
+     * review and any retry round rather than by milliseconds, the pull request carries
+     * this run's id in its body, and `fail` closes the crash case by reporting the patch
+     * and the branch together.
      */
     if (change?.patch) {
       await publishIfReady({
@@ -1389,6 +1569,14 @@ export async function executeJob(
         baseSha: change.baseSha,
         ...(policies ? { policies } : {}),
         tests: { run: verdict.tests?.ran, passed: verdict.tests?.passed },
+        remote: (config.publishRemote ?? githubCli)(),
+        /**
+         * The draft the rounds left behind, which is what this step has to finish rather
+         * than repeat. Absent on a revision — those publish from here as they always have
+         * — and absent when the loop never got to publish one, which the loop has already
+         * said on the timeline.
+         */
+        ...(draft ? { draft } : {}),
         /**
          * What the pull request has to say instead of "the project's suite passed on this
          * tree", and the step nothing else would ever tell whoever merges it: build the
@@ -1516,8 +1704,198 @@ const changeRecord = (
 })
 
 /**
- * The publisher, and everything it takes to keep a failure here from becoming a failure
- * of the run.
+ * The runner's own voice on the timeline, for the two publishers below.
+ *
+ * Extracted rather than copied a third time: both of them say something on every path,
+ * and a modifier that produced a patch and no pull request is the single most confusing
+ * thing this system can do — silence is what makes it confusing rather than merely
+ * disappointing.
+ */
+const timelineNote =
+  (flusher: EventFlusher, parser: ReturnType<typeof newParserState>) =>
+  (text: string, fields: Record<string, unknown> = {}): void => {
+    flusher.push([
+      {
+        type: 'runner.note',
+        ts: new Date().toISOString(),
+        seq: nextSeq(parser),
+        payload: { note: text, ...fields },
+      },
+    ])
+  }
+
+/**
+ * The draft, opened from inside the round loop, and the one publish that happens before
+ * the run has been reported.
+ *
+ * ### What it is allowed to be, and what it is not
+ *
+ * It pushes a branch and opens a draft pull request. It records nothing, it tells the
+ * control plane nothing, and it says nothing about whether the work is any good — see the
+ * call site for why that is what keeps ADR-0009's ordering intact. Everything that is a
+ * *claim* is still after the report: the `changes` row, and `markReady`.
+ *
+ * ### What it is gated on
+ *
+ * The tests lens, and only the tests lens, because at this point in the round that is the
+ * whole of what has judged the patch. `publishPatch` is handed `outcome: 'unreported'` and
+ * then applies every other gate it has always applied — the policy at the pinned base,
+ * the cap, the default-branch refusal, the collision rule — so what this changes is the
+ * question "has the control plane recorded a publishable outcome", which cannot be asked
+ * yet, and nothing else.
+ *
+ * ### A second round
+ *
+ * Called once per round, and from the second round on it is handed `alreadyPublished` and
+ * updates the pull request the first round opened instead of minting a second one. That is
+ * the whole reason the draft's identity is carried in the run's own memory: the record
+ * that would otherwise answer "is this branch mine" is written after the report, and the
+ * report is after the last round.
+ *
+ * ### A failure here cannot fail the run
+ *
+ * Wrapped for the reason `publishIfReady` is: a `gh` that is not installed, a remote that
+ * refused the push, or a bug in the publisher must end as a note on the timeline. Thrown
+ * from here it would unwind into the outer `catch` and report a *graded* round as an
+ * error, throwing away a patch that is on disk and a verdict that is in hand.
+ *
+ * `undefined` means there is no draft — refused, or it failed — and the caller keeps
+ * whatever a previous round left, because that is what is on the remote.
+ */
+async function publishDraft(input: {
+  cp: ControlPlane
+  flusher: EventFlusher
+  parser: ReturnType<typeof newParserState>
+  job: ClaimedJob
+  /** Absent when this runner has no checkout of the project — see below. */
+  localPath?: string
+  scratch: string
+  patchRef: string
+  baseSha: string
+  policies?: PinnedPolicies
+  /** What the tests lens said, which is the gate this publish answers to. */
+  tests: { run?: boolean; passed?: boolean }
+  bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
+  awaitingReview?: boolean
+  /** This run's own previous round, when it published one. */
+  alreadyPublished?: { branch: string; url: string; headSha: string }
+  remote: PublishRemote
+  /** For the timeline, so "pushed again" can be read as the round it was. */
+  round: number
+}): Promise<{ branch: string; url: string; headSha: string } | undefined> {
+  const note = timelineNote(input.flusher, input.parser)
+
+  if (!input.localPath) {
+    note(
+      `not published: this runner has no local checkout of "${input.job.projectSlug}", and a ` +
+        `branch is pushed from a worktree of one. The patch is kept at ${input.patchRef}.`,
+      { round: input.round },
+    )
+    return undefined
+  }
+
+  try {
+    const published = await publishPatch({
+      repo: input.localPath,
+      scratch: input.scratch,
+      runId: input.job.runId,
+      workerName: input.job.workerName,
+      defaultBranch: input.job.projectDefaultBranch,
+      // Names the branch, in front of the subject. Absent on a scheduled or manually
+      // triggered run, which answers to no ticket.
+      ...(input.job.ticket ? { ticket: input.job.ticket } : {}),
+      baseSha: input.baseSha,
+      patchRef: input.patchRef,
+      /**
+       * There is no outcome yet, which is the point of being here rather than after the
+       * report. See `publishPatch`'s own `outcome` for why that is a value rather than an
+       * absence.
+       */
+      outcome: 'unreported',
+      tests: input.tests,
+      ...(input.policies ? { policies: input.policies } : {}),
+      ...(input.bootstrap ? { bootstrap: input.bootstrap } : {}),
+      ...(input.awaitingReview ? { awaitingReview: true } : {}),
+      /**
+       * Which branch a second round pushes to, and the commit it must still be at. Never
+       * recomputed from the subject — see `alreadyPublished` in the publisher.
+       */
+      ...(input.alreadyPublished
+        ? {
+            alreadyPublished: {
+              branch: input.alreadyPublished.branch,
+              headSha: input.alreadyPublished.headSha,
+              prUrl: input.alreadyPublished.url,
+            },
+          }
+        : {}),
+      remote: input.remote,
+      /**
+       * The other half of the open pull request cap, and the reason it is wired here
+       * rather than inside the publisher: the join is between a live read of GitHub,
+       * which needs the credential, and `changes.branch`, which is in a database this
+       * process never opens (§3). This is the only place that holds both — the credential
+       * seam and the control-plane client — so this is where they meet.
+       *
+       * Scoped by `runId` rather than by project slug, because the control plane derives
+       * the project from the run and a runner should not be able to ask about a project
+       * it was given no work for.
+       */
+      recordedBranches: (branches) => input.cp.recordedBranches(input.job.runId, branches),
+      /**
+       * And the job-scoped half, for the branch this publish is about to mint. Branch
+       * names are named after the work now and are not unique, so a re-run of this job
+       * wants a ref that already exists — this is what says whether that ref is Ogun's
+       * own previous attempt or somebody else's work.
+       */
+      priorPublish: (branch) => input.cp.priorPublish(input.job.runId, branch),
+    })
+
+    if (!published.pr) {
+      note(`not published: ${published.refused ?? 'no reason recorded'}`, { round: input.round })
+      return undefined
+    }
+    if (published.warning) note(published.warning, { round: input.round })
+
+    /**
+     * Said as a draft, because that is what it is, and the difference matters to whoever
+     * is reading the timeline while the run is still going: a pull request that appears
+     * mid-run has not been cleared by anything except the suite.
+     */
+    note(
+      input.alreadyPublished
+        ? `the draft was updated: ${published.pr.url} on ${published.pr.branch}`
+        : `published a draft: ${published.pr.url} on ${published.pr.branch}. Nothing has read ` +
+          'it yet — it stays a draft until the gate is finished with it.',
+      { round: input.round, branch: published.pr.branch, prUrl: published.pr.url, draft: true },
+    )
+    return {
+      branch: published.pr.branch,
+      url: published.pr.url,
+      headSha: published.pr.headSha,
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    note(`publishing failed: ${detail}. The patch is kept at ${input.patchRef}.`, {
+      round: input.round,
+    })
+    console.error(`[runner] run=${input.job.runId} draft publish failed`, err)
+    return undefined
+  }
+}
+
+/**
+ * What happens to a modifier's work after the report, and everything it takes to keep a
+ * failure here from becoming a failure of the run.
+ *
+ * Two shapes, and they are two because the work arrives here in two states.
+ *
+ *  - **A draft the rounds already opened.** Nothing is pushed: the branch is recorded, and
+ *    then the pull request is either handed over or left as a draft, decided on the
+ *    outcome the control plane wrote down. This is the ordinary modifier path now.
+ *  - **A revision** (§4.13), which publishes from here exactly as it always did, because a
+ *    `changeRequest` run has a pull request already and nothing about it is invisible.
+ *    See the round loop for why early publishing would be worse than useless for it.
  *
  * Wrapped so that nothing this does can change what the run reported. The report is
  * already written and terminal; a `gh` that is not installed, a remote that rejected the
@@ -1526,9 +1904,7 @@ const changeRecord = (
  * would send a second report that `finalizeRun` correctly refuses and log a crash for a
  * run that succeeded.
  *
- * Every path says something. A modifier that produced a patch and no pull request is the
- * single most confusing thing this system can do, and silence is what makes it confusing
- * rather than merely disappointing.
+ * Every path says something, for the reason `timelineNote` gives.
  */
 async function publishIfReady(input: {
   cp: ControlPlane
@@ -1545,17 +1921,14 @@ async function publishIfReady(input: {
   tests: { run?: boolean; passed?: boolean }
   /** What a containerisation run proved, for the pull request body. See `bodyFor`. */
   bootstrap?: { image: string; command: string; buildSeconds: number; suiteSeconds: number }
+  /**
+   * The draft a round of this run opened, when one did. Its presence is what says this is
+   * a run whose work is already on the remote, so there is nothing left to push.
+   */
+  draft?: { branch: string; url: string; headSha: string }
+  remote: PublishRemote
 }): Promise<void> {
-  const note = (text: string, fields: Record<string, unknown> = {}): void => {
-    input.flusher.push([
-      {
-        type: 'runner.note',
-        ts: new Date().toISOString(),
-        seq: nextSeq(input.parser),
-        payload: { note: text, ...fields },
-      },
-    ])
-  }
+  const note = timelineNote(input.flusher, input.parser)
 
   /**
    * No local checkout, so nothing to make a worktree from.
@@ -1572,6 +1945,68 @@ async function publishIfReady(input: {
         'branch is pushed from a worktree of one. The patch is kept at ' +
         `${input.patchRef}.`,
     )
+    return
+  }
+
+  /**
+   * The draft the rounds left behind: recorded first, then either handed over or left as
+   * a draft. Nothing here pushes anything — the commits are on the branch already, and a
+   * second publish from here is the "do not open two pull requests" bug written out.
+   */
+  if (input.draft) {
+    const { branch, url, headSha } = input.draft
+    /**
+     * The record, after the report that made a row to put it in, and before the claim
+     * below it. A `changes` row that still says null is wrong but recoverable from
+     * GitHub, where the pull request body carries this run's id; a draft marked ready
+     * that nothing recorded would be a pull request the cap cannot count and a re-run
+     * cannot recognise, which is the worse way round.
+     */
+    try {
+      await input.cp.published(input.job.runId, branch, url, headSha)
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err)
+      note(
+        `${url} is open on ${branch} and the control plane did not record it: ${detail}. ` +
+          'The pull request body names this run.',
+        { branch, prUrl: url },
+      )
+    }
+
+    /**
+     * And the one claim in the whole publish, taken on the outcome the control plane
+     * *recorded* rather than on anything this process decided — which is the half of
+     * ADR-0009's ordering that moving the draft had to leave standing.
+     *
+     * Everything that is not `dispatched` stays a draft, and that covers the two refusals
+     * this reordering was designed around. A review that refused the patch derives the
+     * run to `changes-requested`, and a reviewer that never answered derives it to
+     * `unproved` — the second must not mark anything ready and must not be read as a
+     * complaint about the work either, which is exactly what leaving the draft alone
+     * says. In both the branch, the commits and the review's own words are on a pull
+     * request somebody can take over, where before this they were a sentence about a
+     * patch nobody could see.
+     */
+    if (input.outcome !== 'dispatched') {
+      note(
+        `${url} stays a draft: this run is recorded as "${input.outcome}", so the gate did ` +
+          'not clear this work to be read. The commits are on the branch and the run\'s own ' +
+          'detail says what stopped it — the draft is where somebody can pick it up.',
+        { branch, prUrl: url, draft: true },
+      )
+      return
+    }
+
+    const stillDraft = await markReady({
+      repo: input.localPath,
+      remote: input.remote,
+      prUrl: url,
+    })
+    note(stillDraft ?? `ready for review: ${url} on ${branch}`, {
+      branch,
+      prUrl: url,
+      ...(stillDraft ? { draft: true } : {}),
+    })
     return
   }
 
@@ -1595,9 +2030,9 @@ async function publishIfReady(input: {
       // pull request's own branch and the result is said there, rather than a new branch
       // and a second pull request answering the first (§4.13).
       ...(input.job.changeRequest ? { changeRequest: input.job.changeRequest } : {}),
-      // The only place a credential enters this pipeline. `publishPatch` takes it as a
-      // parameter so every gate above it can be tested without one (ADR-0009).
-      remote: githubCli(),
+      // The credential seam, made once per publish by the caller. `publishPatch` takes it
+      // as a parameter so every gate above it can be tested without one (ADR-0009).
+      remote: input.remote,
       /**
        * The other half of the open pull request cap, and the reason it is wired here
        * rather than inside the publisher: the join is between a live read of GitHub,
@@ -1631,9 +2066,9 @@ async function publishIfReady(input: {
 
     /**
      * After the line that says the work landed, because it is about the pull request
-     * rather than about the run — and the run succeeded. Today this is a revision whose
-     * label could not be removed: the commits are on the branch and the reviewer has been
-     * told, and the only thing wrong is that the pull request still looks like it is
+     * rather than about the run — and the run succeeded. On this path that is a revision
+     * whose label could not be removed: the commits are on the branch and the reviewer has
+     * been told, and the only thing wrong is that the pull request still looks like it is
      * waiting. The timeline is the one place that can be said.
      */
     if (published.warning) note(published.warning)

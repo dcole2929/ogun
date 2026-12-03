@@ -507,27 +507,65 @@ describe('a published patch fills in its branch and pull request', () => {
   })
 
   /**
-   * The gate the runner cannot be the judge of. `finalizeRun` derives a `dispatched` with
-   * a failed gate down to `changes-requested`, and a runner announcing a pull request for
-   * such a run is either confused or lying. Either way the row must not say the work was
-   * published — that row is what the run page shows and what any later query for "what did
-   * this factory ship" reads.
+   * A run the review refused, with a draft pull request on it — which this route used to
+   * refuse and now records, and the reversal is the whole of what moved.
+   *
+   * The old rule was that only `dispatched` may carry a pull request, on the grounds that
+   * a runner announcing one for a run this database calls failed is either confused or
+   * lying. That was true while a pull request only ever appeared after the whole gate had
+   * accepted the patch. The publisher now opens the draft as soon as the project's suite
+   * is green and the review of the diff runs after it (ADR-0009), so a refused review
+   * leaves a real draft carrying a real complaint — and refusing to record it would be
+   * refusing the one row that puts the link in front of a person, and the one row a re-run
+   * of the job reads to recognise its own branch rather than force-pushing over it.
+   *
+   * What the row must *not* say is that the work was cleared: nothing here marks anything
+   * ready, and the outcome beside it is still the gate's `changes-requested`.
    */
-  test('a run the gate rejected cannot be reported as published', async () => {
+  test('a run the review refused records the draft it left behind', async () => {
     const runId = await finish({
       ...dispatched,
-      gates: [{ name: 'tests', method: 'tool', passed: false, detail: '2 failing' }],
-      change: { ...dispatched.change, testsPassed: false },
+      gates: [{ name: 'review', method: 'agent', passed: false, ran: true, detail: '1 high' }],
     })
     const res = await send(`/api/runs/${runId}/published`, {
-      branch: 'ogun/fixer/deadbeef',
+      branch: 'correct-the-answer',
       prUrl: 'https://github.com/o/r/pull/8',
+      headSha: 'd'.repeat(40),
     })
-    assert.equal(res.status, 409)
+    assert.equal(res.status, 200)
 
     const [row] = await db.select().from(schema.changes).where(eq(schema.changes.runId, runId))
-    assert.equal(row?.branch, null)
-    assert.equal(row?.prUrl, null)
+    assert.equal(row?.branch, 'correct-the-answer')
+    assert.equal(row?.prUrl, 'https://github.com/o/r/pull/8')
+    const [run] = await db.select().from(schema.runs).where(eq(schema.runs.id, runId))
+    assert.equal(run?.outcome, 'changes-requested', 'recording a draft cleared the gate')
+  })
+
+  /**
+   * And the half of the old check that did not expire: a run that has not reported cannot
+   * record a publish.
+   *
+   * This is where "report before you record" is enforced rather than merely observed. The
+   * runner opens a draft mid-run, and the reason that is safe is that the row it would be
+   * filling in does not exist yet and this route will not invent one — so a crashed runner
+   * leaves a branch that is recoverable, never a `changes` row describing a run nothing
+   * has accounted for.
+   */
+  test('a run that has not reported cannot be reported as published', async () => {
+    const { cycleRunId } = await startCycleRun(db, { cycleId, trigger: 'test' })
+    const [job] = await db.select().from(schema.jobs).where(eq(schema.jobs.cycleRunId, cycleRunId))
+    const [run] = await db
+      .insert(schema.runs)
+      .values({ jobId: job!.id, runnerName: 'test' })
+      .returning()
+
+    const res = await send(`/api/runs/${run!.id}/published`, {
+      branch: 'correct-the-answer',
+      prUrl: 'https://github.com/o/r/pull/12',
+    })
+    assert.equal(res.status, 409)
+    const rows = await db.select().from(schema.changes).where(eq(schema.changes.runId, run!.id))
+    assert.equal(rows.length, 0)
   })
 
   /**

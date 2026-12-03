@@ -240,12 +240,13 @@ export const STATUS_HELP: Record<string, string> = {
   // Run outcomes (§5.2), in the order `RUN_OUTCOMES` declares them.
   approved: 'The worker ran, the verify gate passed, and its findings — possibly zero — were persisted.',
   'changes-requested':
-    'The worker ran and the verify gate rejected its output, so nothing was persisted. The gate’s word, not the worker’s: a finding that fails its own schema or cites a file that does not exist is worse than none.',
+    'The worker ran and the verify gate rejected its output, so nothing was persisted. The gate’s word, not the worker’s: a finding that fails its own schema or cites a file that does not exist is worse than none. For a modifier whose patch built and whose review refused it, this means a draft pull request is waiting with the complaint on it — not that nothing happened.',
   unproved:
-    'The worker ran and produced work, and the gate could not reach a verdict on it — the review of the diff never answered. Nothing is known to be wrong with the work and nothing proved it right either, so this is the one refusal that is not about the patch. Nothing was published; running the job again is usually the whole repair, and it does not count toward the worker’s failure breaker.',
+    'The worker ran and produced work, and the gate could not reach a verdict on it — the review of the diff never answered. Nothing is known to be wrong with the work and nothing proved it right either, so this is the one refusal that is not about the patch. A draft pull request may be open and was not handed over; running the job again is usually the whole repair, and it does not count toward the worker’s failure breaker.',
   skipped:
     'Admission refused the job before any agent ran — the failure breaker is open, or the worker is disabled. Nothing was looked at and nothing was spent.',
-  dispatched: 'A modifier ran and left a patch. Whether that patch was published is a separate fact.',
+  dispatched:
+    'A modifier ran, the whole gate accepted its patch, and the pull request for it — opened as a draft while the gate was still judging — has been marked ready for review. Whether it was published at all is still a separate fact: the cap, a branch collision or a missing checkout can leave the patch on disk.',
   declined:
     'The worker ran, the gate passed, and its answer was no — so the work it was asked about must not go ahead. A result, not a failure: nothing broke and nothing is wrong with the worker. Everything downstream of it in the cycle was skipped.',
   error: 'The harness or the agent failed. Somebody has to go and fix this one.',
