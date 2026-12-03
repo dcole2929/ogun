@@ -3,6 +3,7 @@ import { schema } from '@ogun/core/db'
 import type { Db } from '@ogun/core/db'
 import {
   admitsRequest,
+  admitsReview,
   admitsTicket,
   cycleDefinitionSchema,
   loopGuard,
@@ -11,13 +12,18 @@ import {
   requestFilterOf,
   requestKey,
   requestLabel,
+  reviewBrief,
+  reviewFilterOf,
+  reviewKey,
   sourceSchema,
   ticketBrief,
   ticketDigest,
   ticketFilterOf,
   type AdmittedRequest,
+  type AdmittedReview,
   type AdmittedTicket,
   type ChangeRequest,
+  type GithubReviewConditions,
   type GithubSourceConfig,
   type ProjectSecret,
   type SecretName,
@@ -41,6 +47,7 @@ import {
 import { projectGithubCredential } from '../integrations/github-credential.ts'
 import { fleetCredentials } from './admission.ts'
 import { recordedBranches } from './branches.ts'
+import { reviewRoundsSpent } from './review-rounds.ts'
 import { startCycleRun } from './cycles.ts'
 
 const { cycles, projects, sourceEmissions, sourcePolls, sources } = schema
@@ -882,6 +889,29 @@ async function pollChangeRequests(
   const guarded = seen.map((r) => ({ ...r, comments: loopGuard(r.comments, credential.login) }))
 
   /**
+   * The mode split, and it is here rather than beside the `kind` split above because
+   * everything above is genuinely shared: the credential, the client, the REST read of
+   * every open pull request, and the loop guard.
+   *
+   * Below this line the two have nothing in common. Review mode asks a different pure rule
+   * (`admitsReview`), establishes a different fact about each pull request (how much of its
+   * review budget is spent, rather than whether Ogun published its branch), keys the ledger
+   * differently, and hands the agent a different brief. Folding them into one function with
+   * two `if`s per step is how the provenance check comes to be skipped for the wrong one.
+   */
+  if (config.conditions.mode === 'review') {
+    return reviewPullRequests(db, {
+      row,
+      conditions: config.conditions,
+      maxPerPoll: config.maxPerPoll,
+      cycleId: input.cycleId,
+      nodeKeys: input.nodeKeys,
+      requests: guarded,
+      record,
+    })
+  }
+
+  /**
    * Which of the branches GitHub just showed us are branches Ogun recorded publishing.
    *
    * **This is new ordering and it is the point of the change.** The filter used to run
@@ -1055,6 +1085,252 @@ async function emitRequest(
       .where(eq(sourceEmissions.id, claim.id))
     return { emitted: true }
   } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    await db
+      .update(sourceEmissions)
+      .set({ outcome: 'failed', detail })
+      .where(eq(sourceEmissions.id, claim.id))
+    return { emitted: false, detail }
+  }
+}
+
+/**
+ * The review-mode half of a `github` poll: decide which open pull requests are still owed
+ * a review, and start a cycle for each.
+ *
+ * It is handed the pull requests already read and already loop-guarded, because that half
+ * is identical to revise mode and duplicating a REST read is how two arms come to disagree
+ * about what they can see. Everything from here down is this mode's own.
+ *
+ * **There is no `recordedBranches` call in this function and there must never be one.** A
+ * review is a comment, and reviewing code Ogun did not write is the reason this mode
+ * exists. The symmetrical statement is in `admitsReview`, which takes no provenance
+ * argument at all, so adding the check here would mean inventing a parameter to pass it to.
+ */
+async function reviewPullRequests(
+  db: Db,
+  input: {
+    row: typeof sources.$inferSelect
+    conditions: GithubReviewConditions
+    maxPerPoll: number
+    cycleId: string
+    nodeKeys: string[]
+    /** Open pull requests, loop-guarded. */
+    requests: ChangeRequest[]
+    record: (result: PollResult) => Promise<PollResult>
+  },
+): Promise<PollResult> {
+  const { row, conditions, requests, record } = input
+  const filter = reviewFilterOf(conditions)
+
+  /**
+   * The bound's counted half, read **before** the rule runs, for the whole list at once.
+   *
+   * Asked about every pull request GitHub returned rather than only the labelled ones.
+   * Narrowing first would be one fewer row in a `where` clause and would move the label
+   * check in front of the count, which puts two orderings of the same decision in the tree
+   * — and the one that matters is `admitsReview`'s, which wants the number whatever else
+   * it refuses on. The query costs nothing extra: it is one index scan either way.
+   */
+  const spent = await reviewRoundsSpent(db, {
+    projectId: row.projectId,
+    pullRequests: requests.map(requestLabel),
+  })
+
+  const verdicts = requests.map((request) => ({
+    request,
+    verdict: admitsReview(filter, request, {
+      spent: spent.get(requestLabel(request)) ?? 0,
+      max: filter.maxRounds,
+    }),
+  }))
+  const admitted = verdicts.flatMap((v) => (v.verdict.admitted ? [v] : []))
+
+  /**
+   * Already emitted, by `reviewKey` — the pull request at this commit. A push produces a
+   * key nothing has claimed and therefore a new round; a comment does not, because a
+   * review judges code. The bound above is what stops the pushes being unbounded.
+   */
+  const keys = admitted.map((v) => reviewKey(v.request))
+  const previously = keys.length
+    ? await db
+        .select()
+        .from(sourceEmissions)
+        .where(
+          and(eq(sourceEmissions.projectId, row.projectId), inArray(sourceEmissions.externalId, keys)),
+        )
+    : []
+  const done = new Set(previously.map((e) => e.externalId))
+  const fresh = admitted.filter((v) => !done.has(reviewKey(v.request)))
+
+  const taking = fresh.slice(0, input.maxPerPoll)
+  const trimmed = fresh.length - taking.length
+
+  const emitted: string[] = []
+  const failures: string[] = []
+  for (const v of taking) {
+    if (!v.verdict.admitted) continue
+    const outcome = await emitReview(db, {
+      row,
+      cycleId: input.cycleId,
+      nodeKeys: input.nodeKeys,
+      request: v.verdict.request,
+      round: v.verdict.round,
+      maxRounds: filter.maxRounds,
+      final: v.verdict.final,
+      credentials: await fleetCredentials(db),
+    })
+    if (outcome.emitted) emitted.push(`${requestLabel(v.request)} (round ${v.verdict.round})`)
+    else if (outcome.detail) failures.push(`${requestLabel(v.request)}: ${outcome.detail}`)
+  }
+
+  /**
+   * The refusals, in the poll's own detail, and **the bound's ones first**.
+   *
+   * This is the "somebody can see why the reviewer went quiet" half of the bound, and it is
+   * the half that is easy to lose. The last review Ogun posted said on the pull request
+   * that it was the last — but that comment is now buried under however many pushes came
+   * after it, and the person asking "why has it stopped" is looking at Ogun, not at GitHub.
+   * `source_polls` is where every other "it looked and did nothing" already lives, so the
+   * sentence `admitsReview` wrote goes there, every poll, for as long as the pull request
+   * stays open and labelled. A bound whose reason decays is a bound that looks like a bug.
+   *
+   * The unlabelled majority are counted and not named, because a repository with forty open
+   * pull requests would otherwise produce forty lines that say nothing.
+   */
+  const exhausted = verdicts.flatMap((v) =>
+    !v.verdict.admitted && v.verdict.reason.includes('its bound of') ? [v.verdict.reason] : [],
+  )
+  const detail = [
+    ...exhausted,
+    ...(emitted.length === 0 && exhausted.length === 0 && requests.length > 0
+      ? [
+          `${requests.length} open pull request(s) read across ${conditions.repos.join(', ')}; ` +
+            `none is waiting on a review. Looking for the label "${conditions.label}", at most ` +
+            `${filter.maxRounds} round(s) per pull request.`,
+        ]
+      : []),
+    ...failures,
+  ].join(' — ')
+
+  return record({
+    source: row.name,
+    outcome: 'ok',
+    seen: requests.length,
+    admitted: admitted.length,
+    emitted,
+    trimmed,
+    truncated: false,
+    ...(detail ? { detail } : {}),
+  })
+}
+
+/**
+ * One review round into a cycle run, at most once per pull request per commit.
+ *
+ * `emitRequest`'s sibling, separate for the same reason that one is separate from `emit`:
+ * the claim-then-start shape is all they share, and what differs is everything that
+ * matters. The key is a commit rather than a comment, the brief is a review rather than a
+ * revision, and the row carries `intent: 'review'` — which is the fact the bound counts and
+ * the fact that keeps a reviewer's job from reaching a runner as something to push to.
+ */
+async function emitReview(
+  db: Db,
+  input: {
+    row: typeof sources.$inferSelect
+    cycleId: string
+    nodeKeys: string[]
+    request: AdmittedReview
+    round: number
+    maxRounds: number
+    final: boolean
+    credentials: Awaited<ReturnType<typeof fleetCredentials>>
+  },
+): Promise<{ emitted: boolean; detail?: string }> {
+  const key = reviewKey(input.request)
+  const [claim] = await db
+    .insert(sourceEmissions)
+    .values({
+      projectId: input.row.projectId,
+      sourceId: input.row.id,
+      sourceName: input.row.name,
+      externalId: key,
+      /**
+       * `owner/repo#473`, the same handle a revision row carries — deliberately, because
+       * this is "the handle a person searches for" and a person searching for a pull
+       * request wants both. The two are told apart by `intent` below, which is what
+       * `reviewRoundsSpent` filters on; spelling it `review:owner/repo#473` here instead
+       * would hide half of a pull request's history from the obvious query.
+       */
+      externalKey: requestLabel(input.request),
+      /** Nothing to compare: anything that would change the digest has changed the key. */
+      digest: key,
+      changeRequest: {
+        repo: input.request.repo,
+        number: input.request.number,
+        /**
+         * Addressing and evidence, not a push target. The runner is handed `review`
+         * rather than `changeRequest` for a job with this intent (see the claim route), so
+         * there is no path from these two fields to a `git push` — they are here because
+         * "which commit was this review written against" is the first question anybody
+         * asks of a stale review.
+         */
+        branch: input.request.branch,
+        headSha: input.request.headSha,
+        /**
+         * **The discriminator the bound is counted on.** Absent on every revision row
+         * ever written, which is why absence means `revise`: the alternative, a migration
+         * stamping every existing row, would be a write across the ledger to record
+         * something its readers can already infer.
+         */
+        intent: 'review',
+        /**
+         * The round, and the bound it was judged against, written down at the moment they
+         * were decided.
+         *
+         * Carried rather than recomputed because the comment the runner posts has to name
+         * them, and by then the count has moved on — this row is itself part of it. It is
+         * also the only durable record of which bound was in force: raising `maxRounds`
+         * later must not rewrite what round 3 of 3 said when it said it.
+         */
+        round: input.round,
+        maxRounds: input.maxRounds,
+      },
+    })
+    .onConflictDoNothing({
+      target: [sourceEmissions.projectId, sourceEmissions.externalId],
+    })
+    .returning()
+
+  if (!claim) return { emitted: false }
+
+  try {
+    const { cycleRunId } = await startCycleRun(db, {
+      cycleId: input.cycleId,
+      trigger: `source:${input.row.name}`,
+      promptContext: Object.fromEntries(
+        input.nodeKeys.map((k) => [
+          k,
+          reviewBrief(input.request, {
+            round: input.round,
+            max: input.maxRounds,
+            final: input.final,
+          }),
+        ]),
+      ),
+      credentials: input.credentials,
+    })
+    await db
+      .update(sourceEmissions)
+      .set({ cycleRunId })
+      .where(eq(sourceEmissions.id, claim.id))
+    return { emitted: true }
+  } catch (err) {
+    /**
+     * The claim stays, at most once, for `emit`'s reasons — but this row is **not** charged
+     * against the bound, because `reviewRoundsSpent` counts only `emitted`. No agent ran,
+     * so no round was spent; and it cannot retry forever, because the key is claimed.
+     */
     const detail = err instanceof Error ? err.message : String(err)
     await db
       .update(sourceEmissions)

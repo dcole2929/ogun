@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import type { TicketFilter } from '../sources/ticket.ts'
-import type { RequestFilter } from '../sources/change-request.ts'
+import {
+  DEFAULT_MAX_REVIEW_ROUNDS,
+  type RequestFilter,
+  type ReviewFilter,
+} from '../sources/change-request.ts'
 
 /**
  * A **source**: the thing that turns the outside world into jobs (§4.2's `integration`
@@ -262,15 +266,15 @@ const linearShape = z.object({
 })
 
 /**
- * `kind: github` — pull requests Ogun opened that somebody has asked it to revise.
+ * `kind: github` — open pull requests, and one of two things done with them.
  *
  * The condition block is much smaller than Linear's and that is not an omission. A ticket
  * arrives from an open tracker where anybody may have written anything, so the filter
  * carries the whole burden of deciding what is work. A pull request here is one Ogun
- * itself opened: the narrowing is mostly structural, and what is left is one question —
- * has a person asked for this to be revised.
+ * either opened or has been asked to look at: the narrowing is mostly structural, and what
+ * is left is one question — has a person asked for this.
  */
-export const requestConditionsSchema = z.object({
+const requestConditionsShape = {
   /**
    * `owner/repo`, at least one. A list rather than one for the same reason
    * `conditions.team` became one: a project with three repositories should not need
@@ -309,7 +313,90 @@ export const requestConditionsSchema = z.object({
    */
   /** Ogun's own pull requests are opened as drafts, so this defaults on. */
   includeDrafts: z.boolean().default(true),
+}
+
+/**
+ * `mode: revise` — the original and the default. Ogun pushes commits to the pull
+ * request's own branch, which is why `admitsRequest` refuses one whose branch is not in
+ * `changes`.
+ */
+const reviseConditionsSchema = z.object({
+  ...requestConditionsShape,
+  mode: z.literal('revise'),
 })
+
+/**
+ * `mode: review` — Ogun reads the pull request and leaves a comment on it.
+ *
+ * ### Why a mode and not a second `kind:`
+ *
+ * `kind` names *which outside system*, and this is the same system: the credential, the
+ * client, the three REST collections, the paging and the `ChangeRequest` value are
+ * identical, and only the rule applied to the result and the brief handed to the agent
+ * differ. A `kind: github-review` would duplicate the credential resolution and the REST
+ * read, and the two copies would drift about which pull requests they can even see —
+ * which is the failure ADR-0013 names about pushing a filter onto a server: a source that
+ * stops seeing half its queue looks exactly like a quiet week.
+ *
+ * It is also not a worker, for all of ADR-0013's reasons. The thing that watches GitHub
+ * holds a credential on the host and emits jobs; the reviewer this points at *is* the
+ * worker, with its own runtime, model, egress and circuit breaker.
+ *
+ * ### What the mode changes
+ *
+ * Three things, and they only make sense together. The rule becomes `admitsReview`, which
+ * does **not** ask whether Ogun published the branch — reviewing code Ogun did not write
+ * is the point of this mode, and commenting is the weakest thing an account can do to a
+ * pull request. The brief becomes `reviewBrief`, because `requestBrief` tells an agent it
+ * is revising a pull request it opened and every clause of that would be wrong. And the
+ * job carries no `changeRequest`, so the publisher has nothing to push to even if the
+ * worker produced a patch.
+ */
+const reviewConditionsSchema = z.object({
+  ...requestConditionsShape,
+  mode: z.literal('review'),
+  /**
+   * The most reviews Ogun will post on one pull request, ever. **The termination bound.**
+   *
+   * Without it, `review → revise → review → revise` has no end: the reviewer comments, the
+   * revise-mode source acts on the comment, the push is genuinely new code, and "review it
+   * again" is defensible every single time. See `admitsReview` for why a bound on reviews
+   * is a bound on the whole cycle, and `ReviewBudget` for why a force-push cannot reset it.
+   *
+   * It has a default where `label` deliberately has none, and the two are not
+   * inconsistent. A missing label means "nobody chose which pull requests", which has no
+   * safe answer. A missing bound has one: the number that stops a runaway. The failure of
+   * defaulting it is three rounds where somebody wanted five; the failure of *not*
+   * defaulting it is a source somebody wrote without the key, which spins.
+   *
+   * Read only in this mode. Written under a `revise` source it is a key in the wrong
+   * block and zod drops it like any other typo — it is not a *retired* key, so it gets no
+   * entry in `RETIRED_CONDITIONS`, which exists for keys that used to work.
+   */
+  maxRounds: z.number().int().positive().default(DEFAULT_MAX_REVIEW_ROUNDS),
+})
+
+/**
+ * The two modes, with `revise` injected when nobody wrote one.
+ *
+ * Preprocessed rather than `.default()` on the discriminant, for the reason the whole file
+ * keeps coming back to: a stored source config this build cannot parse is **skipped** by
+ * `pollSources`, silently. Every github source written before this field existed means
+ * `revise`, and a union that refused them would turn each one into a poller that stopped
+ * without saying so. The lift is the same shape as `liftLegacy` and runs in the same place.
+ *
+ * `discriminatedUnion` rather than `union` for the reason `sourceSchema` is one: the error
+ * for a review source missing `repos` must name the arm it failed in, not complain about
+ * both.
+ */
+export const requestConditionsSchema = z.preprocess(
+  (raw) =>
+    typeof raw === 'object' && raw !== null && !('mode' in raw) ? { ...raw, mode: 'revise' } : raw,
+  z.discriminatedUnion('mode', [reviseConditionsSchema, reviewConditionsSchema]),
+)
+
+export type GithubReviseConditions = z.infer<typeof reviseConditionsSchema>
+export type GithubReviewConditions = z.infer<typeof reviewConditionsSchema>
 
 const githubShape = z.object({
   ...commonShape,
@@ -346,6 +433,25 @@ export const requestFilterOf = (source: GithubSourceConfig): RequestFilter => ({
   repos: source.conditions.repos,
   label: source.conditions.label,
   includeDrafts: source.conditions.includeDrafts,
+})
+
+/**
+ * `requestFilterOf`'s sibling for review mode, and it takes **the conditions** where that
+ * one takes the whole source.
+ *
+ * The asymmetry is deliberate rather than untidy. `requestFilterOf` reads only keys both
+ * modes have, so it stays total over the union and needs no narrowing; `maxRounds` exists
+ * in one arm only. A `GithubSourceConfig` parameter here would have to supply something
+ * for a mode that cannot legitimately reach this function, and a default for an
+ * unreachable case is a forged answer — the bound is the one number in this feature that
+ * must never be invented. So the parameter is the arm, and the narrowing happens at the
+ * call site where the mode has just been read.
+ */
+export const reviewFilterOf = (conditions: GithubReviewConditions): ReviewFilter => ({
+  repos: conditions.repos,
+  label: conditions.label,
+  includeDrafts: conditions.includeDrafts,
+  maxRounds: conditions.maxRounds,
 })
 
 export const ticketFilterOf = (source: LinearSourceConfig): TicketFilter => ({

@@ -41,6 +41,7 @@ import { dockerBuilder, type ImageBuilder } from './bootstrap.ts'
 import { checkDismissals, gatherEvidence } from './evidence.ts'
 import { extractPatch, type PatchExtraction } from './patch.ts'
 import { githubCli, markReady, publishPatch, type PublishRemote } from './publish.ts'
+import { publishReview } from './publish-review.ts'
 import { MAX_MODIFIER_ROUNDS, retryDecision, retryPrompt } from './retry.ts'
 import { REVIEW_LENS } from './review.ts'
 import {
@@ -374,6 +375,60 @@ export async function executeJob(
           `#${number} has moved since the review: "${branch}" is at ${tip.slice(0, 12)}, ` +
             `the review was written against ${headSha.slice(0, 12)}. Nothing was changed. ` +
             'The next poll sees the new head as a new round and will pick it up.',
+        )
+      }
+      baseSha = headSha
+    } else if (job.review) {
+      /**
+       * A review reads the pull request's own tree, at the commit the round was keyed to.
+       *
+       * The same argument as the revision above, with the failure one step worse: a
+       * reviewer handed a workspace pinned to `main` would read the default branch,
+       * review it competently, and post the result as a review of somebody's pull
+       * request. Nothing about that output looks wrong — it would be findings about real
+       * code, correctly cited, on the wrong diff.
+       *
+       * `refs/pull/<n>/head` rather than the branch name, which is what the revision path
+       * fetches. A revision only ever touches Ogun's own pull requests, so the branch is
+       * always on `origin`; a review is explicitly for pull requests Ogun did not open,
+       * and a pull request from a fork has no branch on `origin` at all. The ref is
+       * GitHub's own and this is a `github` source, so the specificity is honest.
+       */
+      const { number, headSha } = job.review
+      if (!localPath) {
+        return await fail(
+          `this runner has no local checkout of "${job.projectSlug}", and a pull request's ` +
+            'own commits are fetched from a checkout. Refusing rather than falling back to ' +
+            `"${job.projectDefaultBranch}": a review of the default branch posted on #` +
+            `${number} would look exactly like a review of the pull request. ` +
+            '`ogun project add` on this machine fixes it.',
+        )
+      }
+      try {
+        await gitIn(localPath, [
+          'fetch',
+          '--force',
+          'origin',
+          `refs/pull/${number}/head:refs/ogun/pull/${number}`,
+        ])
+      } catch (err) {
+        return await fail(
+          `could not fetch the head of #${number}: ` +
+            redactUrlCredentials(err instanceof Error ? err.message : String(err)),
+        )
+      }
+      /**
+       * `--verify … ^{commit}` rather than a plain `rev-parse`, which hands back any
+       * 40-character hex string it is given whether the object exists or not — so the
+       * check that the reviewed commit is actually here has to ask for the commit.
+       */
+      try {
+        await gitIn(localPath, ['rev-parse', '--verify', `${headSha}^{commit}`])
+      } catch {
+        return await fail(
+          `#${number} no longer contains ${headSha.slice(0, 12)}, the commit this review ` +
+            'round was keyed to — somebody force-pushed over it. Nothing was reviewed. The ' +
+            'next poll keys a fresh round on the new head, if the bound has rounds left.',
         )
       }
       baseSha = headSha
@@ -1614,6 +1669,31 @@ export async function executeJob(
               },
             }
           : {}),
+      })
+    }
+
+    /**
+     * A reviewer's answer goes on the pull request it reviewed (§4.13).
+     *
+     * After the report, for the same reason the publish is after the report and a
+     * stronger one: the comment is the only thing here that leaves this machine and lands
+     * somewhere a stranger can read it, and `publishReview` refuses to post unless the
+     * control plane *recorded* the run as approved. A reviewer whose findings the gate
+     * threw away must not have its prose on somebody's pull request.
+     *
+     * A sibling of the `change?.patch` branch above rather than a mode inside it: a review
+     * needs no checkout, no worktree, no branch and no cap, and the two paths share only
+     * the credential seam. See `publish-review.ts`.
+     */
+    if (job.review) {
+      await publishReview({
+        remote: githubCli(),
+        review: job.review,
+        document: output,
+        workerName: job.workerName,
+        runId: job.runId,
+        outcome: recorded,
+        note,
       })
     }
 

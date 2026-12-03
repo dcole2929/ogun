@@ -285,10 +285,30 @@ jobsRoutes.post('/claim', async (c) => {
         // it, and which lens grades its patch. A worker indexed before this field existed
         // has none, and none means the ordinary modifier path.
         ...(config.bootstrap === undefined ? {} : { bootstrap: config.bootstrap }),
-        // Parsed by `claimedJobSchema`, so a row written by a build that stored a
-        // different shape is refused at the claim rather than reaching a runner that
-        // would push somewhere on the strength of it.
-        ...(emission?.changeRequest ? { changeRequest: emission.changeRequest } : {}),
+        /**
+         * Parsed by `claimedJobSchema`, so a row written by a build that stored a
+         * different shape is refused at the claim rather than reaching a runner that
+         * would push somewhere on the strength of it.
+         *
+         * **Split on `intent`, and the split is a permission.** A review-mode emission
+         * records the same `repo` and `number` and also a `branch` and a `headSha`, which
+         * are there as evidence of what was reviewed. Handing that row over as
+         * `changeRequest` would tell the publisher to force-push to a branch on a pull
+         * request that is very often not Ogun's — the field means "push here", and a
+         * review row happens to have the shape to satisfy it.
+         *
+         * So the discriminator is read first and exactly one of the two fields is sent.
+         * Absence means `revise`, because every revision row written before this key
+         * existed has no `intent` and that is what they are.
+         */
+        ...(() => {
+          const cr = emission?.changeRequest as
+            | (Record<string, unknown> & { intent?: string })
+            | null
+            | undefined
+          if (!cr) return {}
+          return cr.intent === 'review' ? { review: cr } : { changeRequest: cr }
+        })(),
         // Absent on a scheduled or manually triggered run, which answers to no ticket —
         // and a branch for one of those is named after the worker instead.
         ...(emission?.externalKey ? { ticket: emission.externalKey } : {}),

@@ -74,6 +74,14 @@ Calibrate against consequence, not effort:
 If you are hesitating between two levels, pick the lower one. A reviewer that grades
 everything `high` has said nothing.
 
+> **One rubric, two copies.** This ladder and the evidence standard above are the same
+> words as `skills/review-a-pr/SKILL.md` and have to be changed together. A `high` must
+> mean the same thing on a nightly surface review and on a pull request, or the one
+> number a person sorts their inbox by stops meaning anything. A cross-reference would be
+> better and does not work — the runner materializes one skill directory per job, so a
+> path into a sibling skill reads as an empty file inside the sandbox. See
+> `skills/README.md`.
+
 ## Finishing
 
 Write your findings with the CLI — never by hand:
