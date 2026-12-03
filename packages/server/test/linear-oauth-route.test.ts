@@ -271,13 +271,15 @@ describe('a project can be connected to linear, and only through a flow it start
    * calls this path and is being reworked separately.
    */
   test('offering an application answers with the callback url and stores nothing', async () => {
-    const res = await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] })
+    const res = await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET })
     assert.equal(res.status, 200)
     const body = (await res.json()) as { redirectUri: string; scopes: string[]; actor: string }
     assert.equal(body.redirectUri, `${h.url}${LINEAR_CALLBACK_PATH}`)
-    // `read` and nothing else, and as the app — the two facts that make this different
-    // from a personal key, surfaced where the operator is deciding whether to approve it.
-    assert.deepEqual(body.scopes, ['read'])
+    // What will be asked for, and as the app — the two facts that make this different from
+    // a personal key, surfaced where the operator is deciding whether to approve it. It was
+    // `['read']` while write-back did not exist; the set is fixed either way, with no
+    // parameter on this route selecting it.
+    assert.deepEqual(body.scopes, ['read', 'comments:create', 'issues:create'])
     assert.equal(body.actor, 'app')
 
     assert.equal((await readApplication('linear:acme', store)).state, 'absent')
@@ -295,7 +297,7 @@ describe('a project can be connected to linear, and only through a flow it start
    * reason the secrets route does.
    */
   test('neither the response nor a parse failure quotes the client secret', async () => {
-    const ok = await (await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] })).text()
+    const ok = await (await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET })).text()
     assert.ok(!ok.includes(CLIENT_SECRET), 'the registration echoed the secret back')
 
     const broken = await registerApp(slug, `{"clientSecret": ${CLIENT_SECRET}}`)
@@ -448,7 +450,7 @@ describe('a project can be connected to linear, and only through a flow it start
    */
   test('starting from an address the application was not registered with is refused', async () => {
     // The offer records the callback URL as it was when the credentials were handed over.
-    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] })
+    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET })
     setEnv(PUBLIC_URL_ENV, 'http://somewhere-else:9999')
     const res = await h.fetch(`/api/oauth/linear/start/${slug}`, { method: 'POST' })
     assert.equal(res.status, 409)
@@ -467,7 +469,7 @@ describe('a project can be connected to linear, and only through a flow it start
    * knows which authorizations it started.
    */
   test('starting an authorization returns a url carrying a server-minted state', async () => {
-    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] })
+    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET })
     const res = await h.fetch(`/api/oauth/linear/start/${slug}`, { method: 'POST' })
     assert.equal(res.status, 200)
     const body = (await res.json()) as { authorizeUrl: string; redirectUri: string }
@@ -475,27 +477,24 @@ describe('a project can be connected to linear, and only through a flow it start
     assert.equal(url.host, 'linear.app')
     assert.equal(url.searchParams.get('client_id'), 'client-1')
     assert.equal(url.searchParams.get('actor'), 'app')
-    assert.equal(url.searchParams.get('scope'), 'read')
+    assert.equal(url.searchParams.get('scope'), 'read,comments:create,issues:create')
     assert.equal(url.searchParams.get('redirect_uri'), body.redirectUri)
     assert.match(url.searchParams.get('state') ?? '', /^[0-9a-f]{64}$/)
   })
 
   /**
-   * The property: `write` decides what the consent screen asks for, so a value that is
-   * neither true nor false is **refused** rather than coerced.
+   * The property: the consent screen asks for the whole set, with nothing in the body
+   * selecting it.
    *
-   * This is the one parameter on this route whose effect is a permission a workspace admin
-   * grants for thirty days. A truthiness check would read `"write": "no"` as a request for
-   * write scopes, and the operator approving the screen would be approving something nobody
-   * typed. Nothing downstream could tell afterwards: the grant would simply be wider than
-   * intended.
+   * There was a `write` parameter here for one release, and removing it removed a hazard
+   * along with the flag: a boolean on a request body decides what a workspace admin approves
+   * for thirty days, so it had to be refused rather than coerced in case `"write": "no"`
+   * arrived and was read as a request for write scopes by truthiness. A parameter that does
+   * not exist cannot be got wrong, which is the better version of that check.
    */
-  test('--write widens the scope on the authorization url, and a non-boolean is refused', async () => {
-    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] })
-    const asked = await h.fetch(`/api/oauth/linear/start/${slug}`, {
-      method: 'POST',
-      body: JSON.stringify({ write: true }),
-    })
+  test('the consent screen asks for the whole set, with nothing in the body', async () => {
+    await registerApp(slug, { clientId: 'client-1', clientSecret: CLIENT_SECRET })
+    const asked = await h.fetch(`/api/oauth/linear/start/${slug}`, { method: 'POST' })
     assert.equal(asked.status, 200)
     const body = (await asked.json()) as { authorizeUrl: string; scopes: string[] }
     // Comma-separated in the authorize request, which is Linear's own asymmetry with the
@@ -506,15 +505,6 @@ describe('a project can be connected to linear, and only through a flow it start
     )
     // Echoed so the CLI can print what it is about to ask for above the URL it opens.
     assert.deepEqual(body.scopes, ['read', 'comments:create', 'issues:create'])
-
-    for (const write of ['no', 'true', 1, {}]) {
-      const refused = await h.fetch(`/api/oauth/linear/start/${slug}`, {
-        method: 'POST',
-        body: JSON.stringify({ write }),
-      })
-      assert.equal(refused.status, 400, `write=${JSON.stringify(write)} was accepted`)
-      assert.match(await refused.text(), /must be true or false/)
-    }
   })
 
   /**
@@ -574,7 +564,7 @@ describe('a project can be connected to linear, and only through a flow it start
     const unknown = await h.fetch('/api/oauth/linear/connect/not-a-project', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] }),
+      body: JSON.stringify({ clientId: 'client-1', clientSecret: CLIENT_SECRET }),
     })
     assert.equal(unknown.status, 404)
     assert.ok(!(await unknown.text()).includes(CLIENT_SECRET))
@@ -583,7 +573,7 @@ describe('a project can be connected to linear, and only through a flow it start
     const refused = await h.fetch(`/api/oauth/linear/connect/${slug}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clientId: 'client-1', clientSecret: CLIENT_SECRET, scopes: ['read'] }),
+      body: JSON.stringify({ clientId: 'client-1', clientSecret: CLIENT_SECRET }),
     })
     assert.equal(refused.status, 403)
     assert.match(await refused.text(), /cleartext/)

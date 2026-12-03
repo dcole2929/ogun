@@ -325,7 +325,7 @@ test('a read-only grant refuses with the reconnect, before any request is sent',
     (err: unknown) =>
       err instanceof TicketWriteFailed &&
       err.kind === 'scope' &&
-      /ogun connect linear --write --project ogun/.test(err.message) &&
+      /ogun connect linear --project ogun/.test(err.message) &&
       /comments:create/.test(err.message),
   )
   assert.deepEqual(sent, [])
@@ -341,6 +341,35 @@ test('a read-only grant refuses with the reconnect, before any request is sent',
  * them to reconnect for a capability they never asked for and whose absence was never the
  * problem.
  */
+/**
+ * Reach and scope are different failures with unrelated remedies, and the one that reads
+ * wrong costs an evening.
+ *
+ * A `client_credentials` token reaches the workspace's public teams only. A project whose
+ * team is private holds every write scope, authenticates perfectly, and finds no issue at
+ * the key its own poll emitted — so a message naming a reconnect would send the operator to
+ * mint an identical token and get an identical silence. `--consent` is the only way out.
+ */
+test('a ticket the credential cannot see is reported as reach, not as a scope or a reconnect', async () => {
+  const { remote } = remoteFor({
+    OgunTicketTarget: { data: { issues: { nodes: [] } } },
+  })
+  await assert.rejects(
+    () => resolveTarget({ remote, projectSlug: 'ogun', ticket: 'HEI-35', needs: ['comment'] }),
+    (err: unknown) => {
+      if (!(err instanceof TicketWriteFailed)) return false
+      // Not `scope`: the credential worked. `locate` throws `scope` before the request when
+      // that is the problem, and the two carry different sentences on purpose.
+      assert.equal(err.kind, 'refused')
+      assert.match(err.message, /private team/)
+      assert.match(err.message, /--consent/)
+      // And it must not tell them to reconnect, which would mint the same token.
+      assert.equal(/ogun connect linear --project/.test(err.message), false)
+      return true
+    },
+  )
+})
+
 test('a grant that can only move cards is not refused for commenting it never asked to do', async () => {
   const { remote, sent } = remoteFor(
     {

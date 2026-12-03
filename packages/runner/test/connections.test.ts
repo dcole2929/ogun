@@ -308,9 +308,16 @@ test('a grant that can write is not injectable into a sandbox', () => {
     )
     assert.equal(lookup.ok, false, `${scopes.join(',')} was injected`)
     const reason = lookup.ok === false ? lookup.reason : ''
-    // The refusal says where the writes do happen, because "not injectable" on its own
-    // reads as a feature that is missing rather than as one that is somewhere else.
-    assert.match(reason, /host-side/)
+    /**
+     * The refusal has to read as a sentence about what happened, not as a scope mismatch.
+     * The operator asked for a worker to be able to read Linear and is being told it cannot,
+     * so the message has to say what the grant is, that an agent in a container is therefore
+     * not given it, and — because the thing they will otherwise conclude is that write-back
+     * is broken — that the writes happen on the runner instead.
+     */
+    assert.match(reason, /not given it/)
+    assert.match(reason, /after the container exits/)
+    assert.match(reason, /Write-back still works/)
     // And no part of the token is in it.
     assert.equal(reason.includes('lin_oauth_real_token'), false)
   }
@@ -331,12 +338,12 @@ test('a read-only grant is unaffected by the write refusal', () => {
 /**
  * A grant that *becomes* write-capable mid-job stops flowing immediately.
  *
- * `connectionReader` keeps the last good credential across an inconclusive read, which is
- * right for a control plane's write-and-rename. It must not be right for this: an operator
- * running `ogun connect linear --write` while a thirty-minute job is in flight would
- * otherwise leave that job carrying an injectable token for the rest of its run — and the
- * boundary this refusal draws would hold everywhere except the window somebody actually
- * changed something in.
+ * `connectionReader` keeps the last good credential across a read that told it nothing. It
+ * must not keep one across this: an operator running `ogun connect linear` to widen a grant
+ * from `read` — which is the upgrade path for every project connected before write-back —
+ * while a thirty-minute job is in flight would otherwise leave that job carrying an
+ * injectable token for the rest of its run. The boundary would hold everywhere except the
+ * window somebody actually changed something in, which is the window it matters in.
  */
 test('a grant that gains write scopes drops the credential it replaced', async () => {
   let now = 1_000_000

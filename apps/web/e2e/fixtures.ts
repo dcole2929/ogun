@@ -673,7 +673,10 @@ export const LINEAR_OAUTH = {
   apps: [],
   redirectUri: 'http://127.0.0.1:7777/api/oauth/linear/callback',
   registerUrl: 'https://linear.app/settings/api/applications/new',
-  scopes: ['read', 'write'],
+  // What `LINEAR_SCOPES` actually is. It said `['read', 'write']`, which Ogun has never
+  // asked for in either direction — `write` is the broad scope Linear's own advice steers
+  // off, and the two targeted ones are what a write-back needs.
+  scopes: ['read', 'comments:create', 'issues:create'],
   actor: 'the app',
   writesAllowed: true,
   failures: {},

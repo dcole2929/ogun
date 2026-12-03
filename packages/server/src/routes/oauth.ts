@@ -11,7 +11,6 @@ import {
   LinearOAuthError,
   LINEAR_ACTOR,
   LINEAR_SCOPES,
-  LINEAR_WRITE_SCOPES,
   scopesToRequest,
   isSecretName,
   linkApplication,
@@ -32,30 +31,6 @@ import type { Env } from '../context.ts'
 import { secretWriteTransport } from '../auth.ts'
 
 const { projects } = schema
-
-/**
- * `write` off a request body as a boolean, or `undefined` for a value that is neither true
- * nor false nor absent.
- *
- * `=== true` rather than truthiness, and refused rather than coerced, because this value
- * decides what a workspace admin is about to approve on a consent screen. A body saying
- * `"write": "no"` must not be read as a request for write scopes on the strength of a
- * non-empty string being truthy — the wrong answer here is a permission granted by a typo,
- * and it is granted for thirty days.
- *
- * It answers "was it asked for" rather than "which scopes", because the two routes that need
- * it resolve the scopes differently: the browserless connect hands the decision to
- * `connectWithAppToken`, which resolves it against the project's stored grant, while the
- * consent flow has to fix a set now because it goes into an authorization URL built here. A
- * helper that returned scopes would have to pick one of those for the caller that did not
- * want it.
- */
-const writeAsked = (write: unknown): boolean | undefined =>
-  write === undefined || write === false ? false : write === true ? true : undefined
-
-const SCOPE_FLAG_ERROR =
-  '"write" selects the scopes the authorization asks for and must be true or false. ' +
-  'Nothing was stored.'
 
 /**
  * Connecting a project to Linear as an application (ADR-0014, amended).
@@ -369,17 +344,8 @@ oauthRoutes.post('/linear/connect/:project', async (c) => {
     // The parser quotes a window of its source, and the source is a client secret.
     return c.json({ error: 'the request body was not valid JSON. Nothing was stored.' }, 400)
   }
-  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown; write?: unknown }
+  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown }
   const supplied = fields.clientId !== undefined || fields.clientSecret !== undefined
-
-  /**
-   * `write` is accepted here and not only on the consent flow, so that the two mechanisms
-   * reach the same scopes over HTTP. There is no control in the Settings page for it yet, so
-   * the UI simply does not send it and this project connects read-only exactly as before —
-   * which is the direction it is safe to default in.
-   */
-  const wantsWrite = writeAsked(fields.write)
-  if (wantsWrite === undefined) return c.json({ error: SCOPE_FLAG_ERROR }, 400)
 
   let credentials: { clientId: string; clientSecret: string; redirectUri: string }
   if (supplied) {
@@ -430,19 +396,11 @@ oauthRoutes.post('/linear/connect/:project', async (c) => {
   let connection: LinearConnection
   try {
     /**
-     * `scopes` only when `write` was asked for, and `{}` otherwise rather than the read set.
-     *
-     * Passing `LINEAR_SCOPES` explicitly would read as "no opinion" and mean the opposite:
-     * it would override `scopesToRequest`'s carry-forward and quietly narrow a project that
-     * had been connected with writes, which is the failure that function exists to stop.
-     * Absent is how a caller says it has no opinion.
+     * No `scopes`, which is how a caller says it has no opinion: `connectWithAppToken`
+     * resolves the set itself as the system's own plus whatever this project already held.
+     * Naming one here would be this route overriding that.
      */
-    connection = await connectWithAppToken(
-      project,
-      'linear',
-      credentials,
-      wantsWrite ? { scopes: LINEAR_WRITE_SCOPES } : {},
-    )
+    connection = await connectWithAppToken(project, 'linear', credentials)
   } catch (err) {
     if (!(err instanceof LinearOAuthError)) throw err
     /**
@@ -645,23 +603,19 @@ oauthRoutes.post('/linear/start/:project', async (c) => {
     // The parser quotes a window of its source, and the source is a client secret.
     return c.json({ error: 'the request body was not valid JSON. Nothing was stored.' }, 400)
   }
-  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown; write?: unknown }
+  const fields = (body ?? {}) as { clientId?: unknown; clientSecret?: unknown }
   const supplied = fields.clientId !== undefined || fields.clientSecret !== undefined
 
-  const wantsWrite = writeAsked(fields.write)
-  if (wantsWrite === undefined) return c.json({ error: SCOPE_FLAG_ERROR }, 400)
   /**
    * The scopes this authorization will ask for, fixed now because they go into the URL.
    *
-   * `write` widens; absent carries the project's existing scopes forward, which is the same
-   * rule `connectWithAppToken` applies and for the same reason — a re-consent run to renew a
-   * lapsed token must not quietly hand back a narrower grant than the one it replaced. The
-   * browserless path can defer this to core; this one cannot, because an authorization URL is
+   * The same answer `connectWithAppToken` resolves for the browserless path, from the same
+   * function — the system's own set, never narrower than what this project already holds, so
+   * a re-consent run to renew a lapsed token cannot hand back less than it replaced. The
+   * browserless path defers this to core; this one cannot, because an authorization URL is
    * built here and spent in a browser.
    */
-  const asked = wantsWrite
-    ? LINEAR_WRITE_SCOPES
-    : ((await scopesToRequest(project, 'linear', undefined)) ?? LINEAR_SCOPES)
+  const asked = await scopesToRequest(project, 'linear', undefined)
 
   let credentials: { clientId: string; clientSecret: string; redirectUri: string }
   if (supplied) {

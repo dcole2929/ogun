@@ -7,7 +7,6 @@ import {
   LINEAR_SCOPES,
   LINEAR_SCOPE_FOR_WRITE,
   LINEAR_WRITES,
-  LINEAR_WRITE_SCOPES,
   linearGrantIsReadOnly,
   linearScopeRefusal,
   linearWritesAllowed,
@@ -21,14 +20,17 @@ import { readProjectSecret } from '../src/config/secrets.ts'
 import { appTokenResponse, identityResponse, teamsResponse } from './linear-oauth-fixtures.ts'
 
 /**
- * What a grant is allowed to do, and the two directions that go wrong silently.
+ * What a grant is allowed to do, and the three things that go wrong silently.
  *
- * Widening is the easy half: somebody types `--write` and a different `scope` parameter goes
- * out. The hard halves are the ones nothing reports:
+ * There is one level of access and no flag selecting it, so asking is the easy part. What is
+ * left is everything that happens to a grant afterwards:
  *
  *  - **Narrowing.** A renewal preserves scopes and a reconnect used not to, so a project
- *    connected with writes and reconnected for an unrelated reason came back read-only — and
- *    the first evidence was a write-back refused at 3am.
+ *    reconnected for an unrelated reason came back narrower than it went in — and the first
+ *    evidence was a write refused at 3am.
+ *  - **Failing to widen.** Every project connected before write-back holds `read` alone, and
+ *    a reconnect is the only way out of that. A resolution that preferred the stored set
+ *    would make the upgrade path do nothing at all.
  *  - **Believing the request.** A scope is granted at authorization time by somebody reading
  *    a consent screen, and they may approve less than was asked for. A surface that reported
  *    what was *requested* would tell an operator they can move a card when they cannot.
@@ -96,32 +98,31 @@ test('moving a status needs issues:create, because linear has no update scope', 
 })
 
 /**
- * `write` is never requested. Linear's own advice is "If your application only needs to
- * create comments, use a more targeted scope", and the whole of what Ogun writes is a
- * comment, a status and a child issue — which the two targeted scopes cover.
+ * What every connect asks for: `read` plus two targeted scopes, and never `write`.
+ *
+ * Linear's own advice is "If your application only needs to create comments, use a more
+ * targeted scope", and the whole of what Ogun writes is a comment, a status and a child
+ * issue — which the two cover. There is no flag and no narrower variant: one level of
+ * access, decided by what the system needs.
  */
-test('the write set is read plus two targeted scopes, and never `write`', () => {
-  assert.deepEqual([...LINEAR_WRITE_SCOPES], ['read', 'comments:create', 'issues:create'])
-  assert.equal(LINEAR_WRITE_SCOPES.includes('write'), false)
+test('every connect asks for read plus two targeted scopes, and never `write`', () => {
+  assert.deepEqual([...LINEAR_SCOPES], ['read', 'comments:create', 'issues:create'])
+  assert.equal(LINEAR_SCOPES.includes('write'), false)
   // `read` is sent explicitly even though Linear says it "will always be present": a
   // request that leans on a default changes meaning when the default does.
-  assert.equal(LINEAR_WRITE_SCOPES[0], 'read')
-  // And the requested set covers every write there is, because it is derived from the table
-  // rather than written out beside it.
+  assert.equal(LINEAR_SCOPES[0], 'read')
+  // And it covers every write there is, because it is derived from the table rather than
+  // written out beside it — so a fourth write cannot be added without the request growing.
   for (const write of LINEAR_WRITES) {
-    assert.ok(LINEAR_WRITE_SCOPES.includes(LINEAR_SCOPE_FOR_WRITE[write]))
+    assert.ok(LINEAR_SCOPES.includes(LINEAR_SCOPE_FOR_WRITE[write]))
   }
-})
-
-test('the default is still read, and it permits no writes', () => {
-  assert.deepEqual([...LINEAR_SCOPES], ['read'])
-  assert.deepEqual(linearWritesAllowed(LINEAR_SCOPES), [])
+  assert.deepEqual(linearWritesAllowed(LINEAR_SCOPES), [...LINEAR_WRITES])
 })
 
 test('what a grant may do is read off the scopes it holds, one write at a time', () => {
   assert.deepEqual(linearWritesAllowed(['read', 'comments:create']), ['comment'])
   assert.deepEqual(linearWritesAllowed(['read', 'issues:create']), ['status', 'sub-issue'])
-  assert.deepEqual(linearWritesAllowed([...LINEAR_WRITE_SCOPES]), [...LINEAR_WRITES])
+  assert.deepEqual(linearWritesAllowed([...LINEAR_SCOPES]), [...LINEAR_WRITES])
   assert.deepEqual(linearWritesAllowed([]), [])
 })
 
@@ -181,28 +182,30 @@ test('read-only is an allowlist, so an unknown scope is not read-only', () => {
 test('the scope refusal names the reconnect and the scope that was missing', () => {
   const said = linearScopeRefusal({ write: 'status', scopes: ['read'], projectSlug: 'ogun' })
   assert.match(said, /issues:create/)
-  assert.match(said, /ogun connect linear --write --project ogun/)
+  assert.match(said, /ogun connect linear --project ogun/)
   assert.match(said, /authorization time/)
 })
 
 // ── widening ───────────────────────────────────────────────────────────────
 
-test('a connect asks for read unless writes were asked for', async () => {
-  const plain = wire()
-  await connectWithAppToken('ogun', 'linear', credentials, deps(plain.fn))
-  assert.deepEqual(plain.asked, ['read'])
+/**
+ * There is one level of access, so a first connect asks for all of it with nothing passed.
+ *
+ * The flag this replaces (`--write`) existed for a conflict nobody is in — a write-capable
+ * grant cannot be injected into a sandbox, and no worker declares that connection — and the
+ * cost of keeping it was a connect where everything looks right and a write fails months
+ * later because nobody typed it.
+ */
+test('a first connect asks for the whole set with nothing passed', async () => {
+  const { fn, asked } = wire('read comments:create issues:create')
+  const connection = await connectWithAppToken('ogun', 'linear', credentials, deps(fn))
 
-  const widened = wire('read comments:create issues:create')
-  const connection = await connectWithAppToken('other', 'linear', credentials, {
-    ...deps(widened.fn),
-    scopes: LINEAR_WRITE_SCOPES,
-  })
   // Comma-separated on the way out and space-separated on the way back, which is Linear's
   // asymmetry rather than a mistake here.
-  assert.deepEqual(widened.asked, ['read,comments:create,issues:create'])
+  assert.deepEqual(asked, ['read,comments:create,issues:create'])
   assert.deepEqual(connection.writes, ['comment', 'status', 'sub-issue'])
 
-  const read = await readProjectSecret('other', 'linear', store)
+  const read = await readProjectSecret('ogun', 'linear', store)
   assert.equal(read.state, 'granted')
   if (read.state !== 'granted') return
   assert.deepEqual(read.grant.scopes, ['read', 'comments:create', 'issues:create'])
@@ -218,7 +221,7 @@ test('a grant narrower than the request reports what it actually got', async () 
   const { fn } = wire('read comments:create')
   const connection = await connectWithAppToken('ogun', 'linear', credentials, {
     ...deps(fn),
-    scopes: LINEAR_WRITE_SCOPES,
+    scopes: LINEAR_SCOPES,
   })
   assert.deepEqual(connection.writes, ['comment'])
   assert.deepEqual(connection.scopes, ['read', 'comments:create'])
@@ -238,7 +241,7 @@ test('a reconnect with no flags keeps the scopes the project already had', async
   const first = wire('read comments:create issues:create')
   await connectWithAppToken('ogun', 'linear', credentials, {
     ...deps(first.fn),
-    scopes: LINEAR_WRITE_SCOPES,
+    scopes: LINEAR_SCOPES,
   })
 
   const again = wire('read comments:create issues:create')
@@ -252,7 +255,7 @@ test('a link reconnect keeps them too', async () => {
   const first = wire('read comments:create issues:create')
   await connectWithAppToken('ogun', 'linear', credentials, {
     ...deps(first.fn),
-    scopes: LINEAR_WRITE_SCOPES,
+    scopes: LINEAR_SCOPES,
   })
 
   const again = wire('read comments:create issues:create')
@@ -262,39 +265,77 @@ test('a link reconnect keeps them too', async () => {
 })
 
 /**
- * A *second* project pointed at the same application gets `read`, because it has no grant to
- * carry anything forward from. Carrying the first project's scopes across would be one
- * project's capability leaking into another's on the strength of a shared client secret.
+ * **The path every project already on this machine takes**, and the one the union exists
+ * for: a grant holding `read` alone — which is every grant minted before write-back — is
+ * *widened* by an ordinary reconnect with no flags.
+ *
+ * A resolution that preferred the stored set over the default would have been the natural
+ * reading of "never narrow a grant", and it would have made the upgrade path for every
+ * existing project do nothing at all, silently, with the operator seeing a successful
+ * reconnect either way.
  */
-test('a second project linking to the application starts read-only', async () => {
-  const first = wire('read comments:create issues:create')
-  await connectWithAppToken('ogun', 'linear', credentials, {
-    ...deps(first.fn),
-    scopes: LINEAR_WRITE_SCOPES,
+test('an existing read-only grant is widened by a reconnect with no flags', async () => {
+  // How every project on this machine looks today: connected before write-back existed.
+  const before = wire('read')
+  const legacy = await connectWithAppToken('ogun', 'linear', credentials, {
+    ...deps(before.fn),
+    scopes: ['read'],
   })
+  assert.deepEqual(before.asked, ['read'])
+  assert.deepEqual(legacy.writes, [])
 
-  const other = wire()
-  const linked = await linkApplication('other', 'linear', 'linear:acme', deps(other.fn))
-  assert.deepEqual(other.asked, ['read'])
-  assert.deepEqual(linked.writes, [])
+  const after = wire('read comments:create issues:create')
+  const upgraded = await connectWithAppToken('ogun', 'linear', credentials, deps(after.fn))
+  assert.deepEqual(after.asked, ['read,comments:create,issues:create'])
+  assert.deepEqual(upgraded.writes, ['comment', 'status', 'sub-issue'])
+
+  const read = await readProjectSecret('ogun', 'linear', store)
+  assert.equal(read.state, 'granted')
+  if (read.state !== 'granted') return
+  assert.deepEqual(read.grant.scopes, ['read', 'comments:create', 'issues:create'])
 })
 
-test('what to request is the asked set, else the stored one, else nothing', async () => {
-  // Nothing stored, nothing asked: `undefined`, which lets the caller send its own default
-  // rather than a literal empty `scope` on a parameter Linear requires.
-  assert.equal(await scopesToRequest('ogun', 'linear', undefined, store), undefined)
+/**
+ * A *second* project pointed at the same application asks for the standard set, like any
+ * other first connect. It has no grant of its own, and the first project's is not consulted:
+ * carrying one project's scopes across would be a capability leaking between projects on the
+ * strength of a shared client secret.
+ */
+test('a second project linking to the application asks for the standard set', async () => {
+  const first = wire('read comments:create issues:create')
+  await connectWithAppToken('ogun', 'linear', credentials, deps(first.fn))
 
-  const { fn } = wire('read comments:create')
-  await connectWithAppToken('ogun', 'linear', credentials, {
-    ...deps(fn),
-    scopes: LINEAR_WRITE_SCOPES,
-  })
+  const other = wire('read comments:create issues:create')
+  const linked = await linkApplication('other', 'linear', 'linear:acme', deps(other.fn))
+  assert.deepEqual(other.asked, ['read,comments:create,issues:create'])
+  assert.deepEqual(linked.writes, ['comment', 'status', 'sub-issue'])
+})
+
+test('what to request is the system set, unioned with whatever the project holds', async () => {
+  // Nothing stored: the system's own set, which is what a first connect sends.
   assert.deepEqual(await scopesToRequest('ogun', 'linear', undefined, store), [
     'read',
     'comments:create',
+    'issues:create',
   ])
-  // An explicit ask always wins — this is how narrowing stays possible, deliberately.
-  assert.deepEqual(await scopesToRequest('ogun', 'linear', ['read'], store), ['read'])
+
+  /**
+   * A grant holding something the default set does not — the broad `write`, which Ogun never
+   * asks for but a hand-edit or a ticked consent box produces. It is kept, because the rule
+   * is "never fewer than the project had" and dropping it would be a narrowing performed by
+   * an upgrade.
+   */
+  const { fn } = wire('read write')
+  await connectWithAppToken('ogun', 'linear', credentials, { ...deps(fn), scopes: ['read', 'write'] })
+  assert.deepEqual(await scopesToRequest('ogun', 'linear', undefined, store), [
+    'read',
+    'comments:create',
+    'issues:create',
+    'write',
+  ])
+
+  // An explicit ask replaces the base of the union but still cannot lose what is held.
+  assert.deepEqual(await scopesToRequest('ogun', 'linear', ['read'], store), ['read', 'write'])
 })
 
 /**
@@ -307,7 +348,7 @@ test('a workspace that reports no scopes records what was asked for', async () =
   const { fn } = wire('')
   const connection = await connectWithAppToken('ogun', 'linear', credentials, {
     ...deps(fn),
-    scopes: LINEAR_WRITE_SCOPES,
+    scopes: LINEAR_SCOPES,
   })
   assert.deepEqual(connection.scopes, ['read', 'comments:create', 'issues:create'])
   assert.deepEqual(connection.writes, ['comment', 'status', 'sub-issue'])

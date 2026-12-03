@@ -56,31 +56,6 @@ export const LINEAR_REVOKE_URL = 'https://api.linear.app/oauth/revoke'
 const GRAPHQL_URL = 'https://api.linear.app/graphql'
 
 /**
- * What Ogun asks for, and it is one scope.
- *
- * `read` only, deliberately, and not because more would be hard. Ogun polls today and
- * writes nothing back (ADR-0004), so `write`, `issues:create` and `comments:create` would
- * be permissions granted against a feature that does not exist — and a scope is granted at
- * authorization time by a workspace admin who is trusting the sentence on the consent
- * screen. Asking for what tonight's code cannot use spends that trust on nothing and makes
- * the *next* request, the one that is real, indistinguishable from this one.
- *
- * When write-back lands it adds `comments:create` here rather than `write`, which is
- * Linear's own advice ("If your application only needs to create comments, use a more
- * targeted scope"), and re-authorization is the honest cost of widening a grant.
- *
- * Linear notes that `read` "will always be present" whether or not it is asked for. It is
- * still sent explicitly: `scope` is a required parameter, and a request that relies on a
- * default is a request that changes meaning when the default does.
- *
- * **[amended]** Write-back has landed and this constant did not change. It is still what a
- * connect asks for unless somebody asks for more — see `LINEAR_WRITE_SCOPES` for the wider
- * set and for why widening is a thing an operator opts into rather than a thing that
- * happens to them.
- */
-export const LINEAR_SCOPES = ['read'] as const
-
-/**
  * The three writes a run can make to the ticket it came from, as the vocabulary the whole
  * system uses for them.
  *
@@ -88,6 +63,11 @@ export const LINEAR_SCOPES = ['read'] as const
  * needs a different Linear scope and a different mutation, and a fourth one somebody adds
  * should be a compile error in the places that map writes to scopes and to GraphQL rather
  * than a value that falls through a lookup and reaches nothing.
+ *
+ * Above `LINEAR_SCOPES` because that constant is derived from this one. The dependency runs
+ * this way round on purpose: the scopes Ogun asks for are a consequence of the writes it
+ * makes, so adding a write is what widens the request rather than two edits that can
+ * disagree.
  */
 export const LINEAR_WRITES = ['comment', 'status', 'sub-issue'] as const
 export type LinearWrite = (typeof LINEAR_WRITES)[number]
@@ -128,17 +108,40 @@ export const LINEAR_SCOPE_FOR_WRITE: Readonly<Record<LinearWrite, string>> = {
 }
 
 /**
- * What `ogun connect linear --write` asks for.
+ * What Ogun asks for. Every connect, with no way to ask for less.
  *
- * `read` first and explicitly, for the reason `LINEAR_SCOPES` sends it: Linear says it
- * "will always be present", and a request that leans on that is a request whose meaning
- * changes when the default does. Then exactly the two scopes the table above names, and
- * nothing else — this array is derived from `LINEAR_SCOPE_FOR_WRITE` rather than written
- * out beside it, so a fourth write cannot be added without the set that is requested
- * growing to cover it.
+ * ### It was `['read']`, and the reason it was is worth keeping
+ *
+ * > *"`read` only, deliberately, and not because more would be hard. Ogun polls today and
+ * > writes nothing back (ADR-0004), so `write`, `issues:create` and `comments:create` would
+ * > be permissions granted against a feature that does not exist — and a scope is granted at
+ * > authorization time by a workspace admin who is trusting the sentence on the consent
+ * > screen. Asking for what tonight's code cannot use spends that trust on nothing and makes
+ * > the next request, the one that is real, indistinguishable from this one."*
+ *
+ * That argument was right and it has **expired**, which is the only thing that changed:
+ * write-back is the feature, so these are no longer permissions granted against something
+ * that does not exist. The sentence on the consent screen now describes what the system
+ * actually does.
+ *
+ * ### Why there is no flag
+ *
+ * There was one — `--write` — for a conflict that is real and is not anybody's today: a
+ * write-capable grant cannot be injected into a sandbox (`linearConnection` in the runner),
+ * so a project wanting `connections: [linear]` *and* write-back needs two grants. No worker
+ * declares that connection, so the flag made every operator pay for a case nobody is in, in
+ * the currency this repository is most careful about: a connect where everything looks right
+ * and a write fails months later because nobody passed a flag. One level of access, decided
+ * by what the system needs rather than by what somebody remembered to type.
+ *
+ * `read` is still sent explicitly although Linear says it "will always be present": `scope`
+ * is a required parameter, and a request that relies on a default changes meaning when the
+ * default does. The two write scopes and the reason they are these two rather than `write`
+ * are in `LINEAR_SCOPE_FOR_WRITE`, which this is derived from — so a fourth write cannot be
+ * added without the requested set growing to cover it.
  */
-export const LINEAR_WRITE_SCOPES: readonly string[] = [
-  ...LINEAR_SCOPES,
+export const LINEAR_SCOPES: readonly string[] = [
+  'read',
   ...new Set(LINEAR_WRITES.map((write) => LINEAR_SCOPE_FOR_WRITE[write])),
 ]
 
@@ -232,8 +235,9 @@ export function linearScopeRefusal(input: {
     `this project's linear grant cannot ${input.write === 'sub-issue' ? 'create a sub-issue' : input.write === 'status' ? 'set a status' : 'comment'}: ` +
     `it was granted ${input.scopes.length === 0 ? 'no scopes' : input.scopes.join(' ')}, and ` +
     `that needs \`${LINEAR_SCOPE_FOR_WRITE[input.write]}\`. A scope is fixed at ` +
-    'authorization time, so nothing here can widen it — reconnect with ' +
-    `\`ogun connect linear --write --project ${input.projectSlug}\``
+    'authorization time, so nothing here can widen it — and a grant from before write-back ' +
+    'existed holds `read` alone. Reconnecting asks for the full set: ' +
+    `\`ogun connect linear --project ${input.projectSlug}\``
   )
 }
 

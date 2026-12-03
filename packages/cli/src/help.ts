@@ -585,6 +585,20 @@ const topics: Record<string, Topic> = {
         'skill is handed — is `ogun secret set <name> <key>`. That command and ' +
         '`connect --api-key` write the same row for the same name, through the same lock, ' +
         'so they cannot disagree about what is stored.',
+      'LINEAR ASKS FOR read,comments:create,issues:create, every time, with no flag ' +
+        'selecting it — one level of access, decided by what the system needs rather than ' +
+        'by what you remembered to type. A run writes back to the ticket it came from, and ' +
+        'MOVING A STATUS IS issues:create because Linear describes that scope as "creating ' +
+        'AND updating issues" and has no issues:update at all. A project connected before ' +
+        'write-back holds `read` alone and an ordinary reconnect widens it; a reconnect ' +
+        'also never comes back with FEWER scopes than the project had. What `connect` ' +
+        'prints is what Linear GRANTED, never what was asked for.',
+      'A grant that can write is never injected into a sandbox, so a worker with ' +
+        '`connections: [linear]` on a write-capable project gets no connection and is told ' +
+        'why: the gateway cannot tell a query from a mutation, so an agent reading an ' +
+        'attacker-authored ticket body could comment on any ticket in the workspace. Those ' +
+        "writes happen on the runner after the container exits, on the run's own ticket " +
+        'only. No worker declares that connection today, which is why this costs nothing.',
     ],
     where:
       'On the control-plane machine, because the control plane is what polls and that is ' +
@@ -614,8 +628,8 @@ const topics: Record<string, Topic> = {
             'one personal key, and no application. Everything Ogun READS, it reads AS ' +
               'YOU, and it will not write with one at all — Linear attributes every ' +
               'write to the key owner by name, so write-back refuses a key and needs ' +
-              '`--app --write`. The fallback for an account where you cannot register ' +
-              'an application at all',
+              '`--app`. The fallback for an account where you cannot register an ' +
+              'application at all',
           ],
         ],
       },
@@ -658,27 +672,6 @@ const topics: Record<string, Topic> = {
               'running. You do not also pass --app; --consent already means it. It is ' +
               'refused beside --api-key, which has nobody to approve anything, and beside ' +
               'github, where an App authenticating as itself has nobody to ask',
-          ],
-        ],
-      },
-      {
-        heading: 'what the grant may do (linear only)',
-        rows: [
-          [
-            '--write',
-            'ask for the scopes a run needs to write back to the ticket it came from: ' +
-              'read, comments:create, issues:create. Without it a connection is READ-ONLY, ' +
-              'which is what every connection is unless you ask. Three targeted scopes and ' +
-              'deliberately not `write` — and note the second one: MOVING A STATUS IS ' +
-              'issues:create, because Linear describes that scope as "creating AND ' +
-              'updating issues" and has no issues:update at all. IT TURNS OFF THE ' +
-              "SANDBOX'S LINEAR CONNECTION for this project: a worker with " +
-              '`connections: [linear]` gets the real token spliced into its requests, so a ' +
-              'write-capable one would let an agent reading an attacker-authored ticket ' +
-              'body comment on any ticket in the workspace. Ogun writes host-side after ' +
-              "the container exits, to the run's own ticket only. A reconnect with no " +
-              'flags KEEPS whatever scopes the project already had, so nothing narrows a ' +
-              'grant by accident; narrowing is `disconnect` then `connect`',
           ],
         ],
       },

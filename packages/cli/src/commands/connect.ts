@@ -7,7 +7,6 @@ import {
   disconnectProject,
   GithubAppError,
   isSecretName,
-  LINEAR_WRITE_SCOPES,
   LinearOAuthError,
   linearWritesAllowed,
   linkApplication,
@@ -143,10 +142,10 @@ import { readFile } from 'node:fs/promises'
  * one is a warning rather than the refusal it briefly was.
  */
 const USAGE_APP =
-  'ogun connect <integration> --app [--as <name>] [--write] [--project <slug>] [field=value …]'
+  'ogun connect <integration> --app [--as <name>] [--project <slug>] [field=value …]'
 const USAGE_LINK =
-  'ogun connect <integration> --app --link <name> [--write] [--project <slug>]'
-const USAGE_CONSENT = 'ogun connect <integration> --consent [--write] [field=value …]'
+  'ogun connect <integration> --app --link <name> [--project <slug>]'
+const USAGE_CONSENT = 'ogun connect <integration> --consent [field=value …]'
 const USAGE_KEY =
   'ogun connect <integration> --api-key [<key>] [--replace] [--project <slug>]'
 const USAGE_LIST = 'ogun connect list [--project <slug>]'
@@ -219,35 +218,6 @@ const CONNECT_FLAGS = {
   ...KIND_FLAGS,
   '--consent': 'boolean',
   /**
-   * Ask Linear for the scopes a run needs to write back to its own ticket.
-   *
-   * ### Why it is a flag rather than the default
-   *
-   * Because a scope is granted at authorization time by somebody reading a consent screen,
-   * and `LINEAR_SCOPES`' own doc comment makes the argument this flag is built on: asking
-   * for what tonight's code cannot use "spends that trust on nothing and makes the *next*
-   * request, the one that is real, indistinguishable from this one". Write-back is now real,
-   * and it is still not what every project wants — a project Ogun only reads from should
-   * keep a credential that can only read, because that is the whole value of a scope.
-   *
-   * ### What it costs, said at the point of typing
-   *
-   * A write-capable grant cannot be injected into a sandbox: `linearConnection` in the
-   * runner refuses it, because a worker with `connections: [linear]` can issue arbitrary
-   * GraphQL against the whole workspace and the token's scopes cannot be narrowed after it
-   * is minted. So this flag turns one capability on and another off, and the only honest
-   * place to say that is where somebody chooses.
-   *
-   * ### Why there is no `--read-only` to undo it
-   *
-   * A reconnect carries the project's existing scopes forward (`linkApplication`), so the
-   * narrowing nobody asked for cannot happen by accident — which is the failure that
-   * matters. Deliberate narrowing is `ogun disconnect linear && ogun connect linear`, and it
-   * is two commands on purpose: it ends a capability, and ending one through a flag on a
-   * command whose name is "connect" is how somebody does it without meaning to.
-   */
-  '--write': 'boolean',
-  /**
    * The name to store the application under, overriding the derived one.
    *
    * The default is derived from the account the credential **proved** it reaches —
@@ -301,7 +271,6 @@ type ConnectFlags = {
   app?: boolean
   'api-key'?: string
   consent?: boolean
-  write?: boolean
   as?: string
   link?: string
   project?: string
@@ -452,23 +421,6 @@ export async function connect(args: string[], serverUrl: string): Promise<void> 
     return connectApiKey(integration, project, flags['api-key'] ?? '', flags.replace === true)
   }
 
-  /**
-   * `--write` is Linear's vocabulary and nothing else's.
-   *
-   * A GitHub App's reach is its *installation permissions*, chosen in GitHub's own UI when
-   * the App is created and reported back by `announceGithub` — there is no scope parameter
-   * on any request Ogun sends it, so a flag here could only lie. Refused rather than
-   * ignored, because an operator who typed it believes they have granted something.
-   */
-  if (integration !== 'linear' && flags.write === true) {
-    fail(
-      `--write asks linear for the oauth scopes a run needs to write back to a ticket, and\n` +
-        `  ${integration} has no such parameter: a github app's reach is the installation\n` +
-        "  permissions you chose when you created it, and `ogun connect list` reports them.\n" +
-        '  Nothing was stored.',
-    )
-  }
-
   const fields = parseFields(integration, positionals.slice(1))
 
   if (flags.link !== undefined) {
@@ -503,9 +455,7 @@ export async function connect(args: string[], serverUrl: string): Promise<void> 
     return connectLink(integration, project, flags)
   }
 
-  if (flags.consent === true) {
-    return connectConsent(integration, project, fields, serverUrl, flags.write === true)
-  }
+  if (flags.consent === true) return connectConsent(integration, project, fields, serverUrl)
   return connectApp(integration, project, fields, flags)
 }
 
@@ -571,27 +521,6 @@ function chooseKind(flags: ConnectFlags): Kind {
         '  the token it replaces was going to expire on its own. Nothing was changed.\n' +
         `    replace a stored key:  ${USAGE_KEY}\n` +
         `    reconnect:             ${USAGE_APP}`,
-    )
-  }
-  /**
-   * `--api-key --write` is refused, and not because the combination is meaningless — a
-   * personal key can already write everything its owner can, which is the problem.
-   *
-   * There is no scope to widen: the key is unscoped and permanent. So the flag would either
-   * do nothing while implying it had turned something on, or imply that Ogun will write with
-   * it. It will not: `linearTickets` refuses a personal key, because Linear attributes every
-   * write to its owner by name and ADR-0014 exists for that sentence. Saying so here is
-   * cheaper than finding out from a run that declined to comment.
-   */
-  if (key && flags.write === true) {
-    fail(
-      '--write asks linear for the scopes a run needs to write back to its ticket, and an\n' +
-        '  api key has no scopes to ask for: it can already do everything its owner can, and\n' +
-        '  ogun still will not write with it — linear attributes every write to its owner by\n' +
-        '  name, so a comment would appear as yours on a board other people read. Nothing was\n' +
-        '  stored.\n' +
-        `    write back as the app:  ogun connect linear --write\n` +
-        `    use a personal key:     ${USAGE_KEY}`,
     )
   }
   return key ? 'api-key' : 'app'
@@ -890,7 +819,7 @@ async function connectApp(
            */
           redirectUri: '',
         },
-        { ...(as === undefined ? {} : { as }), ...scopesAsked(flags) },
+        as === undefined ? {} : { as },
       ),
     ),
     integration,
@@ -955,7 +884,7 @@ async function reuseLinked(
         project.slug,
         integration,
         linked.name,
-        { ...(name === undefined ? {} : { as: name }), ...scopesAsked(flags) },
+        name === undefined ? {} : { as: name },
       ),
     true,
   )
@@ -1063,28 +992,18 @@ async function connectLink(
       integration,
       project,
       () =>
-        linkApplication(project.slug, integration, name, {
-          ...(flags.as === undefined ? {} : { as: flags.as }),
-          ...scopesAsked(flags),
-        }),
+        linkApplication(
+          project.slug,
+          integration,
+          name,
+          flags.as === undefined ? {} : { as: flags.as },
+        ),
       true,
     ),
     integration,
     project,
   )
 }
-
-/**
- * The scopes a connect asks for, as the `ConnectDeps` fragment every call site spreads.
- *
- * A fragment rather than a value because absent and `['read']` are not the same request:
- * absent lets `linkApplication` carry the project's existing scopes forward, which is the
- * thing that stops a reconnect quietly narrowing a grant. Passing `LINEAR_SCOPES`
- * explicitly here would be this command overriding that with the narrower set every time
- * somebody reconnected for an unrelated reason — which is exactly the bug.
- */
-const scopesAsked = (flags: ConnectFlags): { scopes?: readonly string[] } =>
-  flags.write === true ? { scopes: LINEAR_WRITE_SCOPES } : {}
 
 const usedBySuffix = (a: ApplicationListing): string =>
   a.usedBy.length === 0 ? dim(' — used by nothing yet') : dim(` — used by ${a.usedBy.join(', ')}`)
@@ -1121,16 +1040,6 @@ async function connectConsent(
   project: ResolvedProject,
   fields: Record<string, string>,
   serverUrl: string,
-  /**
-   * `--write`, carried to the control plane rather than applied here.
-   *
-   * The authorization URL is built in the server, because the `state` nonce it carries is
-   * minted there and cannot leave that process — so the scopes have to travel with the
-   * request that asks for the URL. There is nothing this side can do with the flag except
-   * send it, and the consent screen the operator is about to read is the authoritative
-   * statement of what was asked for.
-   */
-  write: boolean,
 ): Promise<void> {
   if (integration !== 'linear') {
     fail(
@@ -1151,7 +1060,7 @@ async function connectConsent(
   const linked = await linkedApplication(project.slug, integration)
   const reuse = Object.keys(fields).length === 0 && linked !== undefined
 
-  let body: Record<string, string | boolean> = write ? { write: true } : {}
+  let body: Record<string, string> = {}
   if (!reuse) {
     console.log(bold(`\nConnect ${cyan(project.slug)} to ${cyan(integration)}, with consent\n`))
     if (project.from !== 'flag') console.log(dim(`  project taken from ${project.from}\n`))
@@ -1174,7 +1083,6 @@ async function connectConsent(
         : { clientId: linked.clientId, clientSecret: linked.clientSecret },
     )
     body = {
-      ...body,
       clientId: collected.clientId as string,
       clientSecret: collected.clientSecret as string,
     }
@@ -1286,7 +1194,7 @@ async function connectApiKey(
       dim(
         '\n  Linear attributes every write to the key\u2019s owner by name, so a run cannot ' +
           'comment,\n  move a card or file a sub-issue with it. ' +
-          `\`ogun connect ${integration} --app --write\`\n  connects as an application ` +
+          `\`ogun connect ${integration} --app\`\n  connects as an application ` +
           'instead, and needs no approval when your teams are public.',
       ),
   )
@@ -1411,18 +1319,14 @@ function announce(
   }
 
   /**
-   * What this grant can write back, printed on every connect rather than only when `--write`
-   * was typed — and the two silences are different sentences.
+   * What this grant can write back, derived from what Linear **granted** rather than from
+   * what was asked for — and the silence is the case this exists for.
    *
-   * A connect that asked for writes and did not get them is the case this exists for: a
-   * workspace admin can approve a narrower install than was requested, and
-   * `connection.writes` is derived from what Linear *granted*. Exiting zero on a command
-   * whose whole purpose was a capability it did not obtain is the failure shape every other
-   * line here is written against.
-   *
-   * The read-only case says what it does *not* have, in one line, because the operator
-   * reading it is as likely to be checking as choosing — and the sandbox consequence is said
-   * beside the capability, since that is the only place the trade is visible.
+   * Every connect now asks for the full set, so a connection that reports no writes is one
+   * where a workspace admin approved a narrower install. Exiting zero on that would promise
+   * a capability the grant does not have, and the first evidence would be a write refused
+   * at 3am. The sandbox consequence is said beside the capability, because that is the only
+   * place the trade is visible.
    */
   if (connection.writes.length > 0) {
     console.log(
@@ -1438,8 +1342,11 @@ function announce(
     )
   } else if (connection.scopes.length > 0) {
     console.log(
-      dim('  read-only — a run cannot comment, move a card or file a sub-issue.') +
-        dim(`\n  \`ogun connect ${integration} --write${projectFlag(project)}\` asks for that.`),
+      yellow('  read-only — a run cannot comment, move a card or file a sub-issue.') +
+        dim(
+          '\n  The full set was asked for, so linear granted less than that: a workspace\n' +
+            '  admin approved a narrower install. Nothing here can widen it.',
+        ),
     )
   }
   announceTail(connection, project)

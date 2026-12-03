@@ -283,12 +283,15 @@ function ProjectSecrets({
         the control-plane machine, never in the repository and never in the database.
       </p>
       <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
-        For Linear this is the <em>fallback</em>. A personal key makes everything Ogun does
-        appear as you — and once write-back lands, every comment it posts carries your name
-        on a board other people make decisions from. Connecting an application above is
-        preferred and, since it needs nobody&rsquo;s approval, is no longer harder. A
-        project that connects has any key stored here removed with it; one that was left
-        behind by an older build is shown below as not being used.
+        For Linear this is the <em>fallback</em>. A personal key makes everything Ogun
+        <em> reads</em> appear as you, and Ogun will not <em>write</em> with one at all:
+        Linear attributes every write to the key&rsquo;s owner by name, so a comment would
+        carry your name on a board other people make decisions from. A run on a project
+        that authenticates this way cannot comment, move a card or file a sub-issue.
+        Connecting an application above is preferred and, since it needs nobody&rsquo;s
+        approval, is no longer harder. A project that connects has any key stored here
+        removed with it; one that was left behind by an older build is shown below as not
+        being used.
       </p>
 
       {secrets.length === 0 ? (
@@ -1228,8 +1231,11 @@ function LinearConnection() {
           <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
             as <span className="mono">actor={data.actor}</span> — implicit on the plain
             Connect, and a workspace-level install on the consent flow, where Linear needs a
-            workspace admin to approve it. Write scopes are added when the code that needs
-            them lands, not before.
+            workspace admin to approve it. The two create scopes are what lets a run comment
+            on the ticket it came from, move it, and file the work a plan carved off; moving
+            a card needs <span className="mono">issues:create</span> because Linear has no
+            update scope. A grant that can write is never handed to a container — those
+            writes happen on the runner once it has exited.
           </span>
         </dd>
       </dl>

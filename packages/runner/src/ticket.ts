@@ -308,11 +308,30 @@ export async function resolveTarget(input: {
     needs: input.needs,
   })
   if (!found) {
+    /**
+     * **Reach, not scope** — and the two have to read differently, because the remedies have
+     * nothing to do with each other.
+     *
+     * A `client_credentials` token reaches the workspace's *public* teams and no others, so
+     * a project whose team is private authenticates perfectly, holds every write scope, and
+     * finds no issue at the key its own poll emitted. That is the failure shape ADR-0014
+     * names as the worst there is: nothing errors, nothing looks wrong, and the fix is a
+     * different *grant* rather than a wider one. Reconnecting with the same command would
+     * produce an identical token and an identical silence, so the sentence must not point
+     * there — `--consent` is the only way to a token that sees a private team.
+     *
+     * The scope case cannot arrive here at all: `locate` checks the writes first and throws
+     * `scope`, which is a separate kind carrying a separate sentence. This branch means the
+     * credential worked and the issue was not visible to it.
+     */
     throw new TicketWriteFailed(
       'refused',
-      `linear has no issue ${key.team}-${key.number} that this project's credential can ` +
-        'see. The ticket may have been archived or deleted, or moved to a team a ' +
-        'client-credentials token cannot reach — it sees public teams only',
+      `linear answered with no issue ${key.team}-${key.number} for this project's ` +
+        'credential — the credential worked, so this is about what it can *see* rather ' +
+        'than what it may do. Either the ticket has been archived or deleted, or ' +
+        `${key.team} is a private team: a client-credentials token reaches public teams ` +
+        'only, and reconnecting would mint the same one. `ogun connect linear --consent` ' +
+        'is the flow whose token sees what the person approving it sees',
     )
   }
 
@@ -735,7 +754,7 @@ export function linearTickets(options: TicketRemoteOptions = {}): TicketRemote {
             'write with one: linear attributes every write to its owner by name, so a ' +
             'comment ogun posts would appear as theirs on a board other people make ' +
             'decisions from (ADR-0014). Connect an application with ' +
-            `\`ogun connect linear --write --project ${projectSlug}\``,
+            `\`ogun connect linear --project ${projectSlug}\``,
         )
       case 'absent':
         throw new TicketWriteFailed(

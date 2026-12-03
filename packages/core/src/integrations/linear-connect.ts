@@ -227,7 +227,7 @@ export async function connectWithAppToken(
   const tokens = await appTokenGrant({
     clientId: credentials.clientId,
     clientSecret: credentials.clientSecret,
-    ...(scopes ? { scopes } : {}),
+    scopes,
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.tokenUrl ? { tokenUrl: deps.tokenUrl } : {}),
   })
@@ -239,7 +239,7 @@ export async function connectWithAppToken(
     tokens,
     // The resolved set, so `finishConnection`'s fallback for a workspace that reports no
     // scopes records what was actually asked for rather than the default.
-    { ...deps, ...(scopes ? { scopes } : {}) },
+    { ...deps, scopes },
   )
 }
 
@@ -308,24 +308,32 @@ export async function linkApplication(
 }
 
 /**
- * The scopes a connect should ask Linear for: what the caller asked for, else what this
- * project already has.
+ * The scopes a connect should ask Linear for: everything the system needs, plus anything
+ * this project already had.
  *
- * ### The silent narrowing this exists to stop
+ * ### A union, and that is the whole of it
  *
- * A renewal preserves scopes — `usableGrant` re-mints with `grant.scopes`. A *reconnect* did
- * not: it had no grant to read them from and fell through to `LINEAR_SCOPES`. So a project
- * connected with `--write` and then reconnected for any unrelated reason — a rotated client
- * secret, an operator proving the connection still works, the Settings page's reuse button —
- * came back read-only, and the first evidence would be a write-back refused at 3am against a
- * grant that was fine yesterday. Nothing in either command's output mentioned a scope.
+ * The property being protected is **a reconnect never comes back with fewer scopes than the
+ * project had**, and it was a real bug rather than a precaution. A renewal preserves scopes
+ * — `usableGrant` re-mints with `grant.scopes` — while a reconnect had no grant to read them
+ * from and fell through to the default set. So a project reconnected for any unrelated
+ * reason (a rotated client secret, the Settings page's reuse button, an operator proving the
+ * connection still works) came back narrower than it went in, and the first evidence was a
+ * write refused at 3am against a grant that was fine yesterday. Nothing in either command's
+ * output mentioned a scope.
  *
  * It is the same failure `reuseLinked` refuses one layer out, in the same direction: a
  * reconnect that looks like a renewal and is quietly a reduction in reach. There it is a
  * refusal, because switching a consent grant to client credentials is a choice only a person
- * can make. Here it is carried forward, because there is no choice to make — the caller said
- * nothing about scopes, so the answer that surprises nobody is the one they already had.
- * Narrowing stays available and stays deliberate: `ogun disconnect` and connect again.
+ * can make. Here there is no choice to make, so it is simply not lost.
+ *
+ * **A union rather than "the stored set when there is one", which is the version that would
+ * be wrong now.** Carrying the stored set forward *instead of* the default was right while
+ * the default was `read` and the wide set was opt-in. With one fixed level of access it
+ * inverts: every project connected before write-back holds `read` alone, and preferring what
+ * is stored would mean a reconnect could never widen one — the upgrade path for every
+ * existing project would silently do nothing. So the answer is at least the default, never
+ * less than what is there, and a grant holding the broad `write` keeps it.
  *
  * ### An empty set is never what is asked for
  *
@@ -333,15 +341,8 @@ export async function linkApplication(
  * provider reports none" — which happens when a token response carries no `scope` field at
  * all. (Not, as this comment first said, because of Linear's pre-Dec-2023 applications:
  * `scopesFrom` accepts both the space-delimited string and the array those return, so
- * neither yields an empty set.) So an empty array is an absence of evidence rather than a
- * grant of nothing, and `scope` is a parameter Linear requires — asking for nothing would
- * send a literal empty one.
- *
- * It is therefore refused in **both** directions: an empty stored set is not carried
- * forward, and an empty `asked` is not honoured either. `asked` is a caller's array, and
- * `[]` is truthy — so `if (asked)` would have let one through to `appTokenGrant`'s
- * `(input.scopes ?? LINEAR_SCOPES)`, where the `??` cannot catch it. No caller can produce
- * one today; the length check is what keeps that true of the next one.
+ * neither yields an empty set.) An empty array is therefore an absence of evidence rather
+ * than a grant of nothing, and it contributes nothing to the union instead of emptying it.
  *
  * Exported because the consent flow needs the same answer and cannot get it from here: its
  * scopes are fixed in the authorization URL, which is built in the control plane.
@@ -349,13 +350,16 @@ export async function linkApplication(
 export async function scopesToRequest(
   projectSlug: string,
   provider: SecretName,
+  /** An override, for a caller that genuinely knows better. Nothing passes one today. */
   asked: readonly string[] | undefined,
   path?: string,
-): Promise<readonly string[] | undefined> {
-  if (asked?.length) return asked
+): Promise<readonly string[]> {
+  const base = asked?.length ? asked : LINEAR_SCOPES
   const current = await readGrant(projectSlug, provider, path ?? localConfigPath())
-  if (current.state !== 'present' || current.grant.scopes.length === 0) return undefined
-  return current.grant.scopes
+  const held = current.state === 'present' ? current.grant.scopes : []
+  // Insertion-ordered, so the requested string reads as the default set with anything extra
+  // appended rather than in whatever order a store happened to hold.
+  return [...new Set([...base, ...held.filter((s) => s.trim() !== '')])]
 }
 
 /**

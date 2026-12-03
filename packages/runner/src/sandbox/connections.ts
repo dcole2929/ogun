@@ -257,19 +257,29 @@ export function linearConnection(secret: ProjectSecret, now = Date.now()): Conne
           // Conclusive: the store says what this grant is, and a job already running must
           // stop carrying it rather than finish on a token it is no longer allowed.
           drop: true,
+          /**
+           * Written as a sentence about what is happening, not as a scope mismatch.
+           *
+           * The reader is an operator at a terminal who asked for a worker to be able to
+           * read Linear and is being told it cannot. "scopes [read, comments:create] do not
+           * satisfy [read]" would be true and would tell them nothing about why, so the
+           * first clause says what the grant is, the second says what was therefore not
+           * done, and the third says where the writes happen instead — because the thing
+           * they are most likely to conclude from a refusal is that write-back is broken.
+           */
           reason:
             (writes.length > 0
-              ? `this project's linear grant can write (${writes.join(', ')}), and a `
-              : `this project's linear grant holds scopes this build cannot judge ` +
-                `(${secret.grant.scopes.join(' ') || 'none recorded'}), and only a grant ` +
-                'proved read-only is injectable — a ') +
-            'write-capable token is not injectable into a sandbox: the connection carries ' +
-            'arbitrary GraphQL against the whole workspace, so an agent reading an ' +
-            'attacker-authored ticket body could comment on any ticket and move any card. ' +
-            "Ogun writes back host-side after the container exits, to the run's own ticket " +
-            "only (`runner/src/ticket.ts`). A token's scopes cannot be narrowed after it is " +
-            'minted, so a project that needs both a sandbox connection and write-back needs ' +
-            'two grants, which does not exist yet',
+              ? `this project's linear grant can write (${writes.join(', ')})`
+              : "this build cannot prove this project's linear grant is read-only " +
+                `(scopes: ${secret.grant.scopes.join(' ') || 'none recorded'})`) +
+            ', so an agent in a container is not given it. A sandbox connection carries ' +
+            'arbitrary GraphQL against the whole workspace, and a ticket body is text an ' +
+            'attacker may have written — so a token that can write would let an agent ' +
+            'comment on any ticket and move any card. Write-back still works: it happens ' +
+            "on the runner after the container exits, on the run's own ticket only " +
+            '(`runner/src/ticket.ts`). What this worker loses is its *read* connection, ' +
+            "because a token's scopes cannot be narrowed once minted — a project that needs " +
+            'both would need two grants, which does not exist yet',
         }
       }
       return {
