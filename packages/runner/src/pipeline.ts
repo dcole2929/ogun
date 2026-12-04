@@ -1701,6 +1701,13 @@ export async function executeJob(
         document: output,
         workerName: job.workerName,
         runId: job.runId,
+        // Resolved, not declared: the footer names what actually read the diff, which
+        // differs from the config whenever it names an alias or something the account
+        // cannot serve.
+        ...(resolveModel(job.runtime, job.model)
+          ? { model: resolveModel(job.runtime, job.model) as string }
+          : {}),
+        runtime: job.runtime,
         outcome: recorded,
         note,
       })
@@ -1909,6 +1916,10 @@ async function publishDraft(input: {
       scratch: input.scratch,
       runId: input.job.runId,
       workerName: input.job.workerName,
+      ...(resolveModel(input.job.runtime, input.job.model)
+        ? { model: resolveModel(input.job.runtime, input.job.model) as string }
+        : {}),
+      runtime: input.job.runtime,
       defaultBranch: input.job.projectDefaultBranch,
       // Names the branch, in front of the subject. Absent on a scheduled or manually
       // triggered run, which answers to no ticket.
@@ -2131,6 +2142,10 @@ async function publishIfReady(input: {
       scratch: input.scratch,
       runId: input.job.runId,
       workerName: input.job.workerName,
+      ...(resolveModel(input.job.runtime, input.job.model)
+        ? { model: resolveModel(input.job.runtime, input.job.model) as string }
+        : {}),
+      runtime: input.job.runtime,
       defaultBranch: input.job.projectDefaultBranch,
       // Names the branch, in front of the subject. Absent on a scheduled or manually
       // triggered run, which answers to no ticket.

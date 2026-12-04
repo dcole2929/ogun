@@ -298,30 +298,61 @@ export const REVIEW_MARKER = '<!-- ogun:review -->'
 export const isOgunReview = (body: string): boolean => body.includes(REVIEW_MARKER)
 
 /**
- * Comments that are not Ogun talking to itself.
+ * Comments that are a *receipt* rather than an instruction.
  *
- * A revision pushes a commit and GitHub may say so on the thread; Ogun's own pull request
- * body is its own report. Feed either back as an instruction and the source has built a
- * loop whose every iteration costs a container.
+ * ### What this used to be, and why it is not that any more
  *
- * **Except its reviews.** `REVIEW_MARKER` above is the whole of the exception and the
- * reason it is safe: a review is the one thing Ogun writes that is *addressed* to the next
- * revision, so stripping it would leave the reviewer worker shouting into a thread nobody
- * reads. The receipt the publisher writes carries no marker and is still removed, which is
- * the invariant to test first when this file changes.
+ * It was `loopGuard`: drop every comment written by the account Ogun publishes as,
+ * except its reviews. The axis was identity, and identity is the wrong axis for this
+ * system.
  *
- * It follows that a review alone is now enough to re-key a revision round — see
- * `requestKey` — and that is the point: the product owner wants humans out of this loop,
- * so the thing that bounds it is the bound in `admitsReview`, not a person's absence.
+ * Ogun orchestrates several models. An opus reviewer writing a comment that a sonnet
+ * implementer should act on is the arrangement, not a malfunction — and a filter asking
+ * *who wrote this* cannot tell that case from a runaway, because they look identical to
+ * it. The rule had already been patched once toward that conclusion (`REVIEW_MARKER`
+ * carved an exception for reviews) and its own comment recorded the remaining defect:
+ * while the credential is a human's account, the guard also filtered out *that human's*
+ * comments. An operator reviewing their own agent's work, ignored by design.
  *
- * `self` is the login the credential publishes as. While that is a human's account this
- * also filters out that human's own comments, which is wrong — and is the strongest
- * argument for giving Ogun an identity of its own, more than the review-state question.
- * Stated here rather than hidden because the day it stops being true, this comment is
- * where somebody will look.
+ * ### What stops the loop now
+ *
+ * Not this function, and not an author check. Three things that were already there:
+ *
+ *  - `requestKey` is a hash of the repo, the number and the **newest comment id**, so a
+ *    thread with nothing new on it produces the same key as last poll;
+ *  - `source_emissions` is unique on `(projectId, externalId)`, so that key emits at most
+ *    once, ever;
+ *  - `admitsReview` caps the rounds.
+ *
+ * None of those asks who typed anything, and all three bound the loop on *work* — which
+ * is the thing that costs a container.
+ *
+ * ### What is still removed, and why it is a different rule
+ *
+ * A publisher's own receipt — "pushed 3 commits", the pull request body Ogun wrote about
+ * its own run — is nobody's instruction. It is Ogun stating what it just did, and feeding
+ * a statement of what was done back in as a request to do something is a category error
+ * rather than a loop risk.
+ *
+ * So the test is **content**, not authorship: a comment carrying `RECEIPT_MARKER` is a
+ * receipt whoever posted it, and a comment without one is an instruction whoever posted
+ * it — including Ogun, including a different model, including the person holding the
+ * credential.
  */
-export const loopGuard = (comments: ChangeComment[], self: string): ChangeComment[] =>
-  comments.filter((c) => fold(c.author) !== fold(self) || isOgunReview(c.body))
+export const RECEIPT_MARKER = '<!-- ogun:receipt -->'
+
+/** Whether a body is one of Ogun's own receipts. One implementation, like `isOgunReview`. */
+export const isReceipt = (body: string): boolean => body.includes(RECEIPT_MARKER)
+
+/**
+ * Drops receipts and keeps everything else.
+ *
+ * `self` is gone from the signature on purpose. There is no longer a caller that needs to
+ * know which login Ogun publishes as in order to decide what to act on, and leaving the
+ * parameter in place would invite the old rule back one `||` at a time.
+ */
+export const instructionsOnly = (comments: ChangeComment[]): ChangeComment[] =>
+  comments.filter((c) => !isReceipt(c.body))
 
 /**
  * Stays pure, and the third argument is how.

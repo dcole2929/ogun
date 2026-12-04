@@ -98,6 +98,24 @@ export function reviewComment(input: {
   workerName: string
   /** For the footer, so a review can be traced back to the run that wrote it. */
   runId: string
+  /**
+   * Which model read the diff, and on which harness.
+   *
+   * In the footer because it is the weight of the opinion above it. "An agent found
+   * nothing" and "opus found nothing" are different evidence, and the whole point of the
+   * arrangement — a cheap model writing, a strong one reviewing — is invisible on the
+   * thread unless the thread says so. A reader deciding whether to act on a review of
+   * their own code is weighing exactly this.
+   *
+   * It matters more here than on the pull request body, because a review is the comment
+   * another *model* may act on: a revision reading this is reading an instruction, and
+   * the authority behind it is a fact about the author, not the prose.
+   *
+   * Optional for `bodyFor`'s reason: a run whose model resolved to nothing is real, and
+   * no line is honest where a guess would not be.
+   */
+  model?: string
+  runtime?: string
 }): string {
   const findings = [...input.document.findings].sort(bySeverity)
   const notes = input.document.notes?.trim()
@@ -163,7 +181,10 @@ export function reviewComment(input: {
     ...(notes ? ['', '---', '', clean(notes)] : []),
     ...footer,
     '',
-    `<sub>run ${input.runId}</sub>`,
+    input.model
+      ? `<sub>run ${input.runId} · reviewed by <code>${clean(input.model)}</code>` +
+        `${input.runtime ? ` on <code>${clean(input.runtime)}</code>` : ''}</sub>`
+      : `<sub>run ${input.runId}</sub>`,
     '',
     /**
      * Last, and this is the line that makes the comment an instruction to whatever revises

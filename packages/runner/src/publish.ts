@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { GateResult, PinnedPolicies, RunOutcome } from '@ogun/core'
+import { RECEIPT_MARKER } from '@ogun/core'
 import { GIT_HARDENING, RUNNER_IDENTITY, gitIn } from './workspace.ts'
 
 const run = promisify(execFile)
@@ -424,6 +425,16 @@ export async function publishPatch(input: {
   scratch: string
   runId: string
   workerName: string
+  /**
+   * The model and runtime that wrote these commits, for the pull request body.
+   *
+   * Carried rather than resolved here: `resolveModel` lives in the runner's runtimes
+   * module and answers for *this* process's environment, which is the right answer only
+   * because the process that ran the agent is the one publishing. Passing it keeps that
+   * coincidence from becoming a dependency the day publishing moves.
+   */
+  model?: string
+  runtime?: string
   /** What the pull request targets, and what must never be pushed to. */
   defaultBranch: string
   /**
@@ -841,6 +852,8 @@ export async function publishPatch(input: {
         title: titleFor(subjects, input.workerName),
         body: bodyFor({
           workerName: input.workerName,
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.runtime ? { runtime: input.runtime } : {}),
           runId: input.runId,
           baseSha: input.baseSha,
           branch,
@@ -1534,6 +1547,21 @@ function revisionComment(input: {
     '</details>',
     '',
     `<sub>run ${input.runId}</sub>`,
+    '',
+    /**
+     * This comment is a statement of what was done, not a request to do anything, so it
+     * is marked as a receipt and the source skips it.
+     *
+     * Marked by *content* rather than recognised by author. The rule this replaced
+     * dropped everything written by the account Ogun publishes as, which also dropped the
+     * reviews of other models in a system built for models to answer each other — and,
+     * while that account is a person's, dropped that person's own comments too.
+     *
+     * The marker claims nothing about who wrote it and does not need to: a stranger who
+     * types it suppresses one comment of their own, which is a thing they could have
+     * achieved by not commenting.
+     */
+    RECEIPT_MARKER,
   ].join('\n')
 }
 
@@ -1590,11 +1618,52 @@ function reviewComment(detail: string): string {
     fence,
     '',
     '<sub>An agent lens, not a person, and not a merge decision.</sub>',
+    '',
+    /**
+     * A receipt, and this is the one of the three that is genuinely arguable.
+     *
+     * It is a review by content — findings, severities, a judgement — so the new rule
+     * would hear it, and a poll would turn it into a revision round.
+     *
+     * What makes it a receipt is what is left in it. `BLOCKING` in `review.ts` now
+     * includes `medium`, so everything an agent could usefully act on refused the patch
+     * and was fixed in the round that was already open, before any pull request existed.
+     * What reaches this comment is `low` and `info`: taste, naming, things somebody might
+     * reasonably disagree about. An agent re-reading a note about a variable name, in a
+     * fresh container, is not agents talking to agents — it is a loop with a rationale.
+     *
+     * This was briefly the other way round, and the error is worth recording because it
+     * was invisible: a `medium` used to pass the gate, reach this comment, and be acted
+     * on by nobody, because no retry fires on a passing review. "Not worth stopping for"
+     * had quietly become "not worth doing". The fix was to move the cut, not to make
+     * this comment actionable.
+     *
+     * Note what this is *not*: it is not the old rule returning. The old rule silenced
+     * this comment because of who wrote it, and silenced a human's comments with it. This
+     * silences one comment because of what it is, and nothing else Ogun writes is
+     * affected.
+     */
+    RECEIPT_MARKER,
   ].join('\n')
 }
 
 function bodyFor(input: {
   workerName: string
+  /**
+   * The runtime and model that wrote these commits, when the run recorded them.
+   *
+   * On the pull request because this is where somebody decides whether to trust the
+   * patch, and "which model wrote this" is a thing they weigh — the same question the
+   * review comment answers about the reader. A run on sonnet and a run on opus are
+   * different evidence, and until now the only place that distinction survived was a run
+   * detail page nobody opens from a diff.
+   *
+   * Optional because a run whose model resolved to nothing is real: `model: ""` sends no
+   * `-m` and lets the account default decide, and the honest line for that is no line
+   * rather than a guess at what the harness picked.
+   */
+  model?: string
+  runtime?: string
   runId: string
   baseSha: string
   branch: string
@@ -1641,6 +1710,9 @@ function bodyFor(input: {
     `Opened by the ogun modifier worker \`${clean(input.workerName).slice(0, 60)}\`.`,
     '',
     `- run \`${input.runId}\``,
+    ...(input.model
+      ? [`- written by \`${clean(input.model).slice(0, 60)}\`${input.runtime ? ` on \`${clean(input.runtime).slice(0, 20)}\`` : ''}`]
+      : []),
     `- base \`${input.baseSha.slice(0, 12)}\` on \`${input.branch}\``,
     input.bootstrap
       ? `- ${input.commits} commit(s); \`${clean(input.bootstrap.command).slice(0, 200)}\` ` +
