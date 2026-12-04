@@ -146,27 +146,30 @@ export function SettingsPage() {
         the per-worker knob, is editable on the Workers page, and is where "this worker
         should use opus" belongs.
       */}
-      <h2>Model router</h2>
+      <h2>Default models</h2>
       <div className="card">
         <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
-          What a worker's <span className="mono">model:</span> resolves to when it names a role
-          rather than a model. A worker may also name a concrete model, which is sent as
-          written and does not pass through this table.
+          What a worker runs on when it names no model of its own. A worker that does name
+          one is sent as written and does not pass through this table.
+          <br />
+          These were two rows per runtime — a <span className="mono">worker</span> role and a{' '}
+          <span className="mono">reviewer</span> role — until the roles were removed:{' '}
+          <span className="mono">reviewer</span> was also a value of a worker&apos;s{' '}
+          <span className="mono">permissions:</span>, so a config said the word twice, one
+          field apart, meaning two unrelated things.
         </p>
         <table>
           <thead>
             <tr>
               <th>Runtime</th>
-              <th>Role</th>
               <th>Model</th>
               <th>Set by</th>
             </tr>
           </thead>
           <tbody>
             {modelRouter.map((pin) => (
-              <tr key={`${pin.runtime}:${pin.role}`}>
+              <tr key={pin.runtime}>
                 <td>{pin.runtime}</td>
-                <td>{pin.role}</td>
                 <td className="mono">
                   {pin.model === '' ? (
                     <span className="muted">

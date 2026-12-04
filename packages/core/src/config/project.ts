@@ -5,6 +5,7 @@ import { sourceSchema } from './source.ts'
 import { egressSchema } from './egress.ts'
 import { envSchema, type EnvConfig } from './env.ts'
 import { servicesSchema, type ServicesConfig } from './services.ts'
+import { EFFORT_LEVELS, effortsFor } from './models.ts'
 import { CONNECTED_APPS } from '../connections.ts'
 import { needsProjectImage, projectImageLabel } from '../image.ts'
 /**
@@ -208,7 +209,41 @@ export const workerSchema = z.object({
    * let the harness pick. That is the portable answer when a pin turns out to be wrong on
    * a new machine, and it is the one spelling that cannot be confused with a model id.
    */
-  model: z.string().default('worker'),
+  model: z.string().optional(),
+  /**
+   * How hard this worker's model is asked to think.
+   *
+   * A closed set, unlike `model:` — `claude --effort` takes exactly these five words and
+   * refuses anything else, so a typo here is a run that dies at the harness rather than a
+   * value worth passing through. Codex spells it `-c model_reasoning_effort=<level>`;
+   * both translations live in the runner's presets.
+   *
+   * Omitted means Ogun sends no effort flag at all, which is not the same as `medium`: it
+   * leaves the harness and the account's own default in charge, and that is the right
+   * answer for a worker nobody has tuned.
+   */
+  effort: z.enum(EFFORT_LEVELS).optional(),
+  /**
+   * Whether this worker's container starts the project's own stack (`services.start`).
+   *
+   * **Omitted means derive it**, which is the behaviour every existing worker has and
+   * keeps: a job that works in the project's image gets the stack, and one reading a
+   * ticket in `ogun/base` does not. Stating `true` or `false` overrides that.
+   *
+   * It is a field rather than a derivation alone because the two questions came apart.
+   * "Does this worker edit the repository" and "does this worker need the app running"
+   * were the same answer for every worker that existed when the derivation was written,
+   * and they are not the same question: a modifier changing a README needs no database,
+   * and a read-only worker that has to query one needs the stack it is not getting.
+   * Deriving it was right while nothing could tell the two apart; a worker that can say
+   * is better than a worker that is guessed at.
+   *
+   * There was a `services: false` in a config in the field for weeks doing nothing at
+   * all, because the key did not exist here and the parse dropped it — the right thing
+   * happened anyway, for an unrelated reason, which is the worst way for a setting to
+   * appear to work. This is that key, and it now means what it looked like it meant.
+   */
+  services: z.boolean().optional(),
   permissions: z.enum(PERMISSION_PROFILES).default('reviewer'),
   sandbox: z.enum(SANDBOX_KINDS).default('container'),
   /** Overrides the skill's own default_prompt. Usually absent. */
@@ -285,6 +320,72 @@ export const workerSchema = z.object({
   bootstrap: z.enum(BOOTSTRAP_KINDS).optional(),
   verify: verifySchema.optional(),
 })
+  /**
+   * `services: true` on a worker whose container has no stack in it, refused here.
+   *
+   * `services.start` is baked into the *project's* image, and only a modifier runs there
+   * — everything else runs in `ogun/base`, which contains no project and therefore no
+   * script to run. So an opt-in from a reviewer or observer is not a preference this
+   * build has yet to honour; it is a request that cannot be met, and the honest moment
+   * to say so is while somebody is editing the file.
+   *
+   * `services: false` is accepted from anybody, because turning something off that was
+   * never going to happen is harmless and reads as intent.
+   *
+   * A `bootstrap:` worker is also refused: its whole job is to produce the image that
+   * would contain the stack, so by definition it has no stack to start.
+   */
+  .check((ctx) => {
+    const { services, permissions, bootstrap } = ctx.value
+    if (services !== true) return
+    if (permissions === 'modifier' && !bootstrap) return
+    ctx.issues.push({
+      code: 'custom',
+      input: services,
+      path: ['services'],
+      message: bootstrap
+        ? 'a `bootstrap:` worker builds the image that would hold the stack, so there is ' +
+          'no stack for it to start. Remove `services: true`.'
+        : `\`services: true\` needs the project's image, and a \`${permissions}\` worker runs ` +
+          'in ogun/base, which holds no project and no `services.start` to run. Only a ' +
+          'modifier can start the stack; remove the line, or make this worker a modifier ' +
+          'if it genuinely has to talk to the app.',
+    })
+  })
+  /**
+   * An effort level the chosen runtime and model will not honour, refused here.
+   *
+   * `ultra` is the whole of this: codex has it, claude does not, and three of codex's own
+   * five models stop at `max`. Caught at parse rather than at the harness because the two
+   * runtimes fail differently and one of them does not fail at all — `claude --effort`
+   * refuses a word outside its five, while codex takes `-c model_reasoning_effort=`
+   * anything and ignores what it does not recognise. Probed: codex accepts a nonsense key
+   * and a nonsense value and still reports `config loaded`.
+   *
+   * So on codex this is the only place a wrong level can be noticed. Without it, a worker
+   * set to `ultra` on `gpt-5.6-luna` runs at the model's default for weeks and reports an
+   * effort it never applied, which is the exact shape of silent failure this file exists
+   * to prevent.
+   */
+  .check((ctx) => {
+    const { effort, runtime, model } = ctx.value
+    if (effort === undefined) return
+    const allowed = effortsFor(runtime, model)
+    if (allowed.includes(effort)) return
+    ctx.issues.push({
+      code: 'custom',
+      input: effort,
+      path: ['effort'],
+      message:
+        `\`${effort}\` is not an effort level ${model ?? runtime} accepts — ` +
+        `${runtime === 'claude' ? 'claude' : (model ?? 'this codex model')} takes ` +
+        `${allowed.join(', ')}. ${
+          effort === 'ultra'
+            ? '`ultra` is codex-only, and only on gpt-5.6-sol and gpt-5.6-terra.'
+            : ''
+        }`.trim(),
+    })
+  })
   /**
    * Two ways of declaring a connection that cannot work, refused where they are written.
    *

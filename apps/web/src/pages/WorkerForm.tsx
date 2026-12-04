@@ -4,12 +4,9 @@ import { api, type LensPolicy, type VerifyBlock, type WorkerRow } from '../api.t
 import { ScheduleField, type ScheduleValue } from '../ScheduleField.tsx'
 
 const RUNTIMES = ['claude', 'codex']
-const MODEL_ROLES = ['worker', 'reviewer']
 const PERMISSIONS = ['observer', 'reviewer', 'modifier']
 const SANDBOXES = ['container', 'worktree']
 
-/** The sentinel the model select uses for "I am going to type one". Never submitted. */
-const CUSTOM = '\u0000custom'
 
 const HELP: Record<string, string> = {
   observer: 'reads the code and nothing else',
@@ -75,8 +72,9 @@ export function WorkerForm({
   })
   const skills = skillData?.skills ?? []
   /**
-   * The model router, so the form can say what a role resolves to instead of leaving
-   * `worker` as a word.
+   * The build's model catalogue, the effort vocabulary, and what each runtime resolves
+   * to when a worker names nothing — so every control on this form can say what it will
+   * actually do rather than printing a word.
    *
    * The same query key the Settings page uses, so opening this form after that page costs
    * nothing. Its answer is the *control plane's* environment — see `SystemInfo.modelRouter`
@@ -87,7 +85,16 @@ export function WorkerForm({
   const [name, setName] = useState(existing?.name ?? '')
   const [skill, setSkill] = useState(existing?.skillRef ?? '')
   const [runtime, setRuntime] = useState(existing?.runtime ?? 'claude')
-  const [model, setModel] = useState(existing?.modelRole ?? 'worker')
+  // Empty is a real value here and the form's default: it means "take the runtime's
+  // default", which is what a worker with no `model:` line does.
+  const [model, setModel] = useState(existing?.model ?? '')
+  const [effort, setEffort] = useState(existing?.effort ?? '')
+  // Three states, so a string: '' is "nobody has said", which is not the same as 'no'.
+  const [services, setServices] = useState(
+    existing?.services === null || existing?.services === undefined
+      ? ''
+      : String(existing.services),
+  )
   const [permissions, setPermissions] = useState(existing?.permissions ?? 'reviewer')
   const [sandbox, setSandbox] = useState(existing?.sandbox ?? 'container')
   const [prompt, setPrompt] = useState(String(existing?.config?.prompt ?? ''))
@@ -117,6 +124,23 @@ export function WorkerForm({
     if (!existing && skill && !name) setName(skill)
   }, [skill, existing, name])
 
+  /**
+   * An effort the newly-chosen model cannot take is cleared rather than carried.
+   *
+   * `ultra` is the case: valid on `gpt-5.6-sol`, invalid the moment somebody switches
+   * that worker to `gpt-5.6-luna` or to claude. The schema refuses the combination on
+   * save, so the alternative is a form that looks settled and fails when submitted —
+   * and on codex it would be worse if it did not refuse, because codex takes any value
+   * for this key and ignores what it does not recognise.
+   *
+   * Cleared to "harness default" rather than silently downgraded to `max`: a level
+   * nobody chose is a worse answer than no level at all, and the field says what absent
+   * means right beneath it.
+   */
+  useEffect(() => {
+    if (effort && !effortsFor(runtime, model, system).includes(effort)) setEffort('')
+  }, [runtime, model, effort, system])
+
   const [written, setWritten] = useState<{ path: string; text: string } | null>(null)
 
   const save = useMutation({
@@ -127,6 +151,8 @@ export function WorkerForm({
         skill,
         runtime,
         model,
+        effort,
+        services: services === '' ? null : services === 'true',
         permissions,
         sandbox,
         enabled,
@@ -212,74 +238,146 @@ export function WorkerForm({
         </label>
 
         {/*
-          A role or a concrete model, in one field, because they are one decision.
+          A list, which this form used to argue against having.
 
-          The select offers the two roles and the models this machine's router actually
-          resolves to; "another model…" reveals a text input. It is deliberately not a
-          catalogue of model names — Ogun has no list of what exists, a hardcoded one is
-          wrong the week after it is written, and the way it is wrong is refusing the model
-          somebody is paying for. So the free-text path is a first-class option rather than
-          an escape hatch, and the help text says what the roles resolve to instead of
-          leaving `worker` as a word.
+          What stood here was a dropdown of two role names beside a free-text box, on the
+          reasoning that Ogun has no catalogue of models and a hardcoded one is wrong the
+          week after it is written. The list is still wrong that fast. What made it
+          survivable is `--fallback-model`: being on this list is no longer what makes a
+          model usable, so a name that has aged out falls through to its family instead of
+          failing a run, and the free-text box — which told nobody what a model id looks
+          like and accepted a typo straight through to a container — is gone.
         */}
         <label>
           <span>Model</span>
-          <select
-            value={isOffered(model, runtime, system?.modelRouter) ? model : CUSTOM}
-            onChange={(e) => setModel(e.target.value === CUSTOM ? '' : e.target.value)}
-          >
-            <optgroup label="roles">
-              {MODEL_ROLES.map((m) => (
-                <option key={m} value={m}>
-                  {/* One text node rather than two, so the label reads as one phrase in
-                      the markup as well as on screen. */}
-                  {resolved(m, runtime, system?.modelRouter)
-                    ? `${m} → ${resolved(m, runtime, system?.modelRouter)}`
-                    : m}
-                </option>
-              ))}
-            </optgroup>
-            <optgroup label="models">
-              {knownModels(runtime, system?.modelRouter).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </optgroup>
-            <option value={CUSTOM}>another model…</option>
+          <select value={model} onChange={(e) => setModel(e.target.value)}>
+            <option value="">{runtimeDefaultLabel(runtime, system)}</option>
+            {knownModels(runtime, system).map((m) => (
+              <option key={m} value={m}>
+                {m}
+                {ALIASES.includes(m) ? ' — newest of that family' : ''}
+                {fleetEntry(runtime, m, system)?.hidden ? ' — hidden in codex' : ''}
+                {(() => {
+                  // "2 of 3 runners" only when the fleet actually disagrees. On one box,
+                  // or where every machine has it, the count is noise on every row.
+                  const have = fleetEntry(runtime, m, system)?.runners.length ?? 0
+                  const all = fleetSize(system)
+                  return all > 1 && have > 0 && have < all ? ` — on ${have} of ${all} runners` : ''
+                })()}
+              </option>
+            ))}
           </select>
-          {!isOffered(model, runtime, system?.modelRouter) && (
-            <input
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="claude-opus-5"
-            />
-          )}
           <small className="muted">
-            {MODEL_ROLES.includes(model) ? (
-              <>
-                {model === 'worker' ? HELP.worker : HELP.reviewer_model}.{' '}
-                {resolved(model, runtime, system?.modelRouter) ? (
+            {(() => {
+              // Where this list came from, because the answer differs by runtime and an
+              // operator reading a dropdown cannot otherwise tell a measured list from a
+              // compiled one.
+              const entry = fleetEntry(runtime, model || runtimeDefault(runtime, system), system)
+              if (entry === undefined) {
+                return (
                   <>
-                    On this control-plane host that is{' '}
-                    <span className="mono">{resolved(model, runtime, system?.modelRouter)}</span> —
-                    a runner elsewhere resolves it from its own environment.
+                    No runner has reported its models, so this is the list this build ships
+                    with. A runner says what it can run on its next claim.
+                    <br />
                   </>
-                ) : (
-                  <>This host sends no model and lets the harness pick its account default.</>
-                )}
-              </>
-            ) : model === '' ? (
+                )
+              }
+              return entry.probed ? null : (
+                <>
+                  {runtime === 'claude'
+                    ? 'claude has no model-listing command, so this list is the one this build ships with rather than one the machine reported.'
+                    : 'This runner could not be asked for its models, so this is the list this build ships with.'}
+                  <br />
+                </>
+              )
+            })()}
+            {model === '' ? (
               <>
-                Empty sends no <span className="mono">--model</span> at all and lets the harness
-                pick its account default — the portable answer when a pin turns out to be wrong
-                on a new machine.
+                This worker takes <span className="mono">{runtime}</span>&apos;s default, so it
+                moves when the default moves — one place to change instead of one per worker.
+              </>
+            ) : ALIASES.includes(model) ? (
+              <>
+                An alias: <span className="mono">{runtime}</span> reads it as the newest model of
+                that family, so this worker follows new releases rather than ageing onto a
+                version somebody picked once.
               </>
             ) : (
               <>
-                Sent verbatim to <span className="mono">{runtime}</span>. Nothing here checks it
-                against a catalogue, so a name this account cannot serve fails at the API with
-                the vendor's own sentence rather than being silently ignored.
+                Pinned, so it does not move when a new model ships. If this account cannot serve
+                it, the harness falls through{' '}
+                <span className="mono">{fallbackChain(runtime, model, system).slice(1).join(' → ') || '—'}</span>{' '}
+                rather than failing the run.
+              </>
+            )}
+          </small>
+        </label>
+
+        <label>
+          <span>Effort</span>
+          <select value={effort} onChange={(e) => setEffort(e.target.value)}>
+            <option value="">harness default</option>
+            {effortsFor(runtime, model, system).map((e) => (
+              <option key={e} value={e}>
+                {e}
+              </option>
+            ))}
+          </select>
+          <small className="muted">
+            {effort === '' ? (
+              <>
+                Nothing is sent, which is not the same as <span className="mono">medium</span> — it
+                leaves the harness and the account&apos;s own default in charge.
+              </>
+            ) : (
+              <>
+                How hard the model is asked to think before it answers. Higher costs more and
+                takes longer;{' '}
+                {runtime === 'claude' ? (
+                  <>
+                    sent as <span className="mono">--effort {effort}</span>.
+                  </>
+                ) : (
+                  <>
+                    sent as <span className="mono">-c model_reasoning_effort={effort}</span>.
+                  </>
+                )}
+              </>
+            )}
+          </small>
+        </label>
+
+        {/*
+          Three options rather than a checkbox, because there are three states and the
+          middle one is the default. A checkbox would have to pick a side for every
+          worker that has never been edited, and the side it picked would be a decision
+          nobody made.
+        */}
+        <label>
+          <span>Start the app</span>
+          <select value={services} onChange={(e) => setServices(e.target.value)}>
+            <option value="">when the job needs it (derived)</option>
+            <option value="true">always</option>
+            <option value="false">never</option>
+          </select>
+          <small className="muted">
+            {services === '' ? (
+              <>
+                A job that works in the project&apos;s image gets the stack; one reading a
+                ticket or a diff in <span className="mono">ogun/base</span> does not. This is
+                what every worker did before the setting existed.
+              </>
+            ) : services === 'true' ? (
+              <>
+                Runs <span className="mono">services.start</span> before the agent. Only
+                possible for a <span className="mono">modifier</span> — nothing else runs in
+                the project&apos;s image, so there would be no script in the container to run.
+              </>
+            ) : (
+              <>
+                Never starts it, even for a modifier. Saves the whole startup for a worker that
+                changes code but never opens a connection — measured at about 3.5s per agent
+                invocation on heirchive, paid per <span className="mono">docker run</span>.
               </>
             )}
           </small>
@@ -359,7 +457,7 @@ export function WorkerForm({
           workerModel={model}
           bootstrap={existing?.config?.bootstrap as string | undefined}
           policy={lensPolicy}
-          router={system?.modelRouter}
+          sys={system}
           value={verify}
           onChange={setVerify}
         />
@@ -407,29 +505,79 @@ export function WorkerForm({
   )
 }
 
-type Router = NonNullable<Awaited<ReturnType<typeof api.system>>>['modelRouter']
+type System = NonNullable<Awaited<ReturnType<typeof api.system>>>
 
-/** What one role resolves to on the host that answered `/api/system`, if anything. */
-const resolved = (role: string, runtime: string, router?: Router): string =>
-  router?.find((p) => p.runtime === runtime && p.role === role)?.model ?? ''
-
-/** The concrete models this build can name for a runtime — the router's pins, deduped. */
-const knownModels = (runtime: string, router?: Router): string[] => [
-  ...new Set(
-    (router ?? []).filter((p) => p.runtime === runtime && p.model !== '').map((p) => p.model),
-  ),
-]
+/** What this runtime sends when a worker names no model, on the host that answered. */
+const runtimeDefault = (runtime: string, sys?: System): string =>
+  sys?.modelRouter.find((p) => p.runtime === runtime)?.model ?? ''
 
 /**
- * Whether the select already has an option for this value, so the text input only appears
- * when it is needed.
+ * The label for the "say nothing" option, which has to name what saying nothing gets you.
  *
- * The empty string is deliberately *not* offered: "send no model" is a real and documented
- * choice, but it is one for an operator diagnosing a bad pin rather than a thing to put in
- * a dropdown, and it is reachable by clearing the text field. The help text says so.
+ * A bare "default" would be the least useful word on the page: the whole question a
+ * reader has at this control is *which model will actually run*, and the answer is
+ * knowable here.
  */
-const isOffered = (model: string, runtime: string, router?: Router): boolean =>
-  MODEL_ROLES.includes(model) || knownModels(runtime, router).includes(model)
+const runtimeDefaultLabel = (runtime: string, sys?: System): string => {
+  const m = runtimeDefault(runtime, sys)
+  return m === ''
+    ? `${runtime}'s default — this host sends no model at all`
+    : `${runtime}'s default (${m})`
+}
+
+/**
+ * What the form offers for a runtime: the build's catalogue, with this machine's pin in
+ * front of it when that pin is something the catalogue has never heard of.
+ *
+ * That second half is the concession the old free-text box was making badly. A machine
+ * pinned to a model this build predates is a machine where that model is the most
+ * relevant option on the page.
+ */
+const knownModels = (runtime: string, sys?: System): string[] => {
+  const fleet = sys?.modelFleet?.[runtime] ?? []
+  const list = fleet.length > 0 ? fleet.map((m) => m.id) : [...(sys?.modelCatalogue?.[runtime] ?? [])]
+  const pinned = runtimeDefault(runtime, sys)
+  if (pinned !== '' && !list.includes(pinned)) list.unshift(pinned)
+  return list
+}
+
+/** One model as the fleet reports it, for the notes beside an option. */
+const fleetEntry = (runtime: string, model: string, sys?: System) =>
+  sys?.modelFleet?.[runtime]?.find((m) => m.id === model)
+
+/** How many live runners reported anything for this runtime. */
+const fleetSize = (sys?: System): number =>
+  new Set(Object.values(sys?.modelFleet ?? {}).flatMap((ms) => ms.flatMap((m) => m.runners))).size
+
+/**
+ * Which efforts this runtime and model accept, from the matrix the server resolved.
+ *
+ * Falls back to the common five rather than to everything when the pair is not in the
+ * map — a model this build predates should not be offered `ultra` on the strength of a
+ * guess, because codex would accept the flag and ignore it.
+ */
+const effortsFor = (runtime: string, model: string, sys?: System): readonly string[] =>
+  fleetEntry(runtime, model || runtimeDefault(runtime, sys), sys)?.efforts ??
+  sys?.modelEfforts?.[`${runtime}:${model || runtimeDefault(runtime, sys)}`] ??
+  ['low', 'medium', 'high', 'xhigh', 'max']
+
+/** Aliases mean "newest of that family" to the harness, and are labelled as such. */
+const ALIASES = ['opus', 'sonnet', 'haiku', 'fable']
+
+/**
+ * What the harness will try if the pinned model cannot be served, for the sentence under
+ * the field.
+ *
+ * Mirrors `fallbackChain` in core — same family first, then the runtime default — and is
+ * duplicated here rather than served because it is derived from two things the page
+ * already has. The property worth keeping true is the *order*; core's tests own that.
+ */
+const fallbackChain = (runtime: string, model: string, sys?: System): string[] => {
+  const fam = ALIASES.find((f) => model === f || model.includes(`-${f}-`) || model.includes(`${f}-`))
+  const catalogue = sys?.modelCatalogue?.[runtime] ?? []
+  const sameFamily = fam === undefined ? [] : catalogue.filter((m) => m.includes(fam))
+  return [...new Set([model, ...sameFamily, runtimeDefault(runtime, sys)].filter((m) => m !== ''))]
+}
 
 /** A worker's stored `verify:` as the form's shape, with the schema's defaults filled in. */
 function verifyFrom(raw: unknown): VerifyBlock | null {
@@ -494,7 +642,7 @@ function VerifyGateField({
   workerModel,
   bootstrap,
   policy,
-  router,
+  sys,
   value,
   onChange,
 }: {
@@ -503,7 +651,7 @@ function VerifyGateField({
   workerModel: string
   bootstrap?: string
   policy?: LensPolicy
-  router?: Router
+  sys?: System
   value: VerifyBlock | null
   onChange: (next: VerifyBlock | null) => void
 }) {
@@ -531,16 +679,35 @@ function VerifyGateField({
   const setExpectation = (i: number, next: Partial<VerifyBlock['expectations'][number]>) =>
     patch({ expectations: v.expectations.map((e, j) => (i === j ? { ...e, ...next } : e)) })
 
-  const reviewerDefault = resolved('reviewer', runtime, router)
+  const reviewerDefault = runtimeDefault(runtime, sys)
   const declaredReviewerModel = v.reviewer?.model ?? ''
-  const reviewerIsWorkers =
-    (declaredReviewerModel || reviewerDefault) !== '' &&
-    (declaredReviewerModel || reviewerDefault) ===
-      (MODEL_ROLES.includes(workerModel) ? resolved(workerModel, runtime, router) : workerModel)
+  const effectiveReviewer = declaredReviewerModel || reviewerDefault
+  const effectiveWorker = workerModel || reviewerDefault
+  const reviewerIsWorkers = effectiveReviewer !== '' && effectiveReviewer === effectiveWorker
 
   return (
     <div className="wide gate">
       <span className="field-label">Verify gate</span>
+      {/*
+        What the gate is, on the page, because nothing here said.
+
+        Three origins and only the third is editable, which is the fact a reader most
+        needs and could least infer: `always` and `default` rows arrive from the build,
+        and a form that showed only the custom rows would read as though they were the
+        whole gate.
+      */}
+      <p className="muted" style={{ marginTop: 0, fontSize: 12 }}>
+        Every check this worker&apos;s output must pass before anything is published. Each one
+        reports separately, so a failed run always names which check failed.
+        <br />
+        <span className="pill">always</span> comes with the job and cannot be removed.{' '}
+        <span className="pill">default</span> applies unless switched off below. The rest are
+        this worker&apos;s own, added here.
+        <br />A <span className="mono">tool</span> lens runs a command and reads its exit code
+        — deterministic, seconds, no model. An <span className="mono">agent</span> lens starts a
+        second agent that reads the diff and judges it — it costs a model call and catches what
+        no command can.
+      </p>
       <ul className="gate-lenses">
         {mandatory.map((lens) => (
           <li key={lens.name}>
@@ -569,19 +736,34 @@ function VerifyGateField({
         ))}
         {v.expectations.map((lens, i) => (
           <li key={i}>
-            <input
-              value={lens.name}
-              onChange={(e) => setExpectation(i, { name: e.target.value })}
-              placeholder="review"
-              style={{ width: 160 }}
-            />
-            <select
-              value={lens.method}
-              onChange={(e) => setExpectation(i, { method: e.target.value as 'tool' | 'agent' })}
-            >
-              <option value="tool">tool</option>
-              <option value="agent">agent</option>
-            </select>
+            {/*
+              Labelled per row rather than as column headers: the rows above are not a
+              table — they are `always` and `default` lenses with prose beside them — so a
+              header would sit over the wrong thing and describe rows it does not apply to.
+            */}
+            <label className="inline">
+              <span className="muted" style={{ fontSize: 12 }}>
+                name
+              </span>
+              <input
+                value={lens.name}
+                onChange={(e) => setExpectation(i, { name: e.target.value })}
+                placeholder="review"
+                style={{ width: 160 }}
+              />
+            </label>
+            <label className="inline">
+              <span className="muted" style={{ fontSize: 12 }}>
+                checked by
+              </span>
+              <select
+                value={lens.method}
+                onChange={(e) => setExpectation(i, { method: e.target.value as 'tool' | 'agent' })}
+              >
+                <option value="tool">a command</option>
+                <option value="agent">an agent reading the diff</option>
+              </select>
+            </label>
             <button
               onClick={() => patch({ expectations: v.expectations.filter((_, j) => j !== i) })}
             >
@@ -656,27 +838,33 @@ function VerifyGateField({
 
       {permissions === 'modifier' && (
         <label>
-          <span>Reviewer model</span>
-          <input
+          <span>Which model reads the diff</span>
+          <select
             value={declaredReviewerModel}
             onChange={(e) =>
-              patch({
-                reviewer: e.target.value.trim() === '' ? undefined : { model: e.target.value },
-              })
+              patch({ reviewer: e.target.value === '' ? undefined : { model: e.target.value } })
             }
-            placeholder={reviewerDefault || 'the reviewer role for this runtime'}
-          />
+          >
+            <option value="">{runtimeDefaultLabel(runtime, sys)}</option>
+            {knownModels(runtime, sys).map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
           <small className={reviewerIsWorkers ? 'error' : 'muted'}>
-            Which model reads the diff, for an <span className="mono">agent</span> lens named{' '}
-            <span className="mono">review</span>. Blank means the{' '}
-            <span className="mono">reviewer</span> role
+            Used by the <span className="mono">agent</span> lens named{' '}
+            <span className="mono">review</span> above: after this worker writes its patch, this
+            model reads the diff and judges it. Unset takes{' '}
+            <span className="mono">{runtime}</span>&apos;s default
             {reviewerDefault ? (
               <>
                 {' '}
-                — <span className="mono">{reviewerDefault}</span> on this host
+                (<span className="mono">{reviewerDefault}</span>)
               </>
             ) : null}
-            , deliberately never this worker's own model.
+            . The point is that it is a <em>second</em> reader, so it is worth setting when this
+            worker runs on something cheap.
             {reviewerIsWorkers && (
               <>
                 {' '}

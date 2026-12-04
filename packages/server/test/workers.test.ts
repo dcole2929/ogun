@@ -27,10 +27,11 @@ policies:
   directPush: false
 `
 
+// No `model` and no `effort`: both are optional with no schema default now, so their
+// absence IS the default and a value here would be a field the writer is right to emit.
 const defaults: WorkerConfig = {
   skill: 'review',
   runtime: 'claude',
-  model: 'worker',
   permissions: 'reviewer',
   sandbox: 'container',
   onMissed: 'skip',
@@ -100,9 +101,9 @@ describe('config store', () => {
   })
 
   test('fields that differ from the default are written', async () => {
-    const yaml = workerToYamlBlock('busy', { ...defaults, runtime: 'codex', model: 'reviewer' })
+    const yaml = workerToYamlBlock('busy', { ...defaults, runtime: 'codex', model: 'claude-opus-5-5' })
     assert.match(yaml, /runtime: codex/)
-    assert.match(yaml, /model: reviewer/)
+    assert.match(yaml, /model: claude-opus-5-5/)
   })
 
 })
@@ -264,7 +265,9 @@ describe('worker api', () => {
   const state = async (name: string) => {
     const res = await h.fetch(`/api/workers?project=${slug}`)
     const body = (await res.json()) as {
-      workers: Array<{ worker: { id: string; name: string; runtime: string; modelRole: string } }>
+      workers: Array<{
+        worker: { id: string; name: string; runtime: string; model: string | null }
+      }>
       editable: Record<string, boolean>
       hashes: Record<string, string>
     }
@@ -285,7 +288,7 @@ describe('worker api', () => {
       name: 'from-ui',
       skill: 'review',
       runtime: 'codex',
-      model: 'reviewer',
+      model: 'claude-opus-5-5',
       prompt: 'Look at the auth boundary.',
     })
     assert.equal(res.status, 201)
@@ -304,7 +307,7 @@ describe('worker api', () => {
 
     const after = (await state('from-ui')).worker
     assert.equal(after?.runtime, 'codex', 'runtime was reset')
-    assert.equal(after?.modelRole, 'reviewer', 'model role was reset')
+    assert.equal(after?.model, 'claude-opus-5-5', 'model was reset')
     assert.match(await readFile(configPath, 'utf8'), /prompt: Look at the auth boundary\./)
   })
 

@@ -82,6 +82,9 @@ const worker = (
     sandbox?: string
     skillOrigin?: string | null
     model?: string
+    effort?: string
+    services?: boolean
+    verify?: Record<string, unknown>
   } = {},
 ) => ({
   worker: {
@@ -89,12 +92,14 @@ const worker = (
     name,
     skillRef: name,
     runtime: 'claude',
-    modelRole: over.model ?? 'worker',
+    model: over.model ?? null,
+    services: over.services ?? null,
+    effort: over.effort ?? null,
     permissions: over.permissions ?? 'reviewer',
     sandbox: over.sandbox ?? 'container',
     enabled: true,
     versionHash: 'h',
-    config: {},
+    config: over.verify ? { verify: over.verify } : {},
   },
   project: { slug: project },
   skillOrigin: over.skillOrigin === undefined ? 'builtin' : over.skillOrigin,
@@ -149,7 +154,12 @@ export const WORKERS = {
     worker('scope-a-ticket', 'ogun', { permissions: 'observer' }),
     // The modifier, naming its model outright rather than as a role — which is the whole
     // of what this change made possible, and the row whose gate has lenses it cannot drop.
-    worker('implement', 'ogun', { permissions: 'modifier', model: 'claude-opus-5' }),
+    worker('implement', 'ogun', {
+      permissions: 'modifier',
+      model: 'claude-opus-5',
+      effort: 'high',
+      verify: { expectations: [{ name: 'review', method: 'agent' }] },
+    }),
     worker('local-thing', 'ogun', { sandbox: 'worktree', skillOrigin: 'project' }),
     worker('security-review', 'heirchive-api'),
     worker('plan-a-ticket', 'heirchive-api'),
@@ -866,33 +876,86 @@ export const SYSTEM = {
   modelRouter: [
     {
       runtime: 'claude',
-      role: 'worker',
-      model: 'claude-sonnet-5',
+      model: 'opus',
       source: 'default' as const,
-      env: 'OGUN_CLAUDE_WORKER_MODEL',
-    },
-    {
-      runtime: 'claude',
-      role: 'reviewer',
-      model: 'claude-opus-5',
-      source: 'default' as const,
-      env: 'OGUN_CLAUDE_REVIEWER_MODEL',
+      env: 'OGUN_CLAUDE_MODEL',
     },
     {
       runtime: 'codex',
-      role: 'worker',
       model: 'gpt-5.6-sol',
       source: 'env' as const,
-      env: 'OGUN_CODEX_WORKER_MODEL',
-    },
-    {
-      runtime: 'codex',
-      role: 'reviewer',
-      model: 'gpt-5.6-sol',
-      source: 'env' as const,
-      env: 'OGUN_CODEX_REVIEWER_MODEL',
+      env: 'OGUN_CODEX_MODEL',
     },
   ],
+  /**
+   * The catalogue the form offers, which the server sends rather than the browser holding
+   * a copy. Two runtimes so a screenshot shows the list changing with the runtime select.
+   */
+  modelCatalogue: {
+    claude: [
+      'opus',
+      'sonnet',
+      'haiku',
+      'claude-opus-5-5',
+      'claude-opus-5',
+      'claude-sonnet-5-5',
+      'claude-sonnet-5',
+      'claude-haiku-5-5',
+    ],
+    codex: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-reserve', 'codex-auto-review'],
+  },
+  hiddenModels: ['gpt-reserve', 'codex-auto-review'],
+  /**
+   * The fleet's own report, which is what the form reads. Taken from a real
+   * `codex debug models` on a machine with codex-cli 0.148.0 — including that four of
+   * the five are hidden, and that `ultra` is on exactly two.
+   *
+   * `probed: false` on claude is not a gap in the fixture: claude has no model-listing
+   * command, so that is the true answer and the form says so.
+   */
+  modelFleet: {
+    claude: [
+      'opus',
+      'sonnet',
+      'haiku',
+      'claude-opus-5-5',
+      'claude-opus-5',
+      'claude-sonnet-5-5',
+      'claude-sonnet-5',
+      'claude-haiku-5-5',
+    ].map((id) => ({
+      id,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      runners: ['this-machine'],
+      probed: false,
+    })),
+    codex: [
+      { id: 'gpt-reserve', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], hidden: true },
+      { id: 'gpt-5.6-sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hidden: true },
+      { id: 'gpt-5.6-terra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hidden: true },
+      { id: 'gpt-5.6-luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+      { id: 'codex-auto-review', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], hidden: true },
+    ].map((m) => ({ ...m, runners: ['this-machine'], probed: true })),
+  },
+  /**
+   * The compatibility matrix, with the one asymmetry that matters in it: `ultra` on
+   * `gpt-5.6-sol` and `gpt-5.6-terra`, nowhere else, and never on claude.
+   */
+  modelEfforts: {
+    'claude:opus': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:sonnet': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:haiku': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:claude-opus-5-5': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:claude-opus-5': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:claude-sonnet-5-5': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:claude-sonnet-5': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'claude:claude-haiku-5-5': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'codex:gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'codex:gpt-5.6-terra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'codex:gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'codex:gpt-reserve': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'codex:codex-auto-review': ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
   projectSecrets: [{ project: 'heirchive-api', name: 'linear', state: 'present' as const }],
   projectSecretWrites: {
     allowed: true,

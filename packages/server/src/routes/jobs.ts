@@ -108,6 +108,10 @@ jobsRoutes.post('/claim', async (c) => {
        * minute rather than being quoted forever on what it used to hold.
        */
       ...(body.credentials ? { credentials: body.credentials, credentialsAt: seenAt } : {}),
+      // Same rule, same reason: absent is "did not tell us", never "has none". A models
+      // report that stops arriving fades out of the merge on its own clock rather than
+      // being quoted forever.
+      ...(body.models ? { models: body.models, modelsAt: seenAt } : {}),
     })
     .where(eq(runners.id, runner.id))
 
@@ -225,7 +229,9 @@ jobsRoutes.post('/claim', async (c) => {
         runnerId: runner.id,
         runnerName: runner.name,
         runtime: found.worker.runtime,
-        model: found.worker.modelRole,
+        model: found.worker.model ?? undefined,
+        ...(found.worker.effort ? { effort: found.worker.effort } : {}),
+        ...(found.worker.services === null ? {} : { services: found.worker.services }),
         workerVersion: found.worker.versionHash,
       })
       .returning()
@@ -269,7 +275,9 @@ jobsRoutes.post('/claim', async (c) => {
         nodeKey: found.job.nodeKey,
         prompt: found.job.prompt,
         runtime: found.worker.runtime,
-        model: found.worker.modelRole,
+        model: found.worker.model ?? undefined,
+        ...(found.worker.effort ? { effort: found.worker.effort } : {}),
+        ...(found.worker.services === null ? {} : { services: found.worker.services }),
         permissions: found.worker.permissions,
         sandbox: found.worker.sandbox,
         // Out of the stored worker config rather than a column: `workers.config` is the

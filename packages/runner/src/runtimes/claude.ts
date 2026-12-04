@@ -17,6 +17,19 @@ export const claudeRuntime: RuntimeSpec = {
     '--verbose',
     ...(ctx.model ? ['--model', ctx.model] : []),
     /**
+     * `--fallback-model` is the harness's own retry: "comma-separated, in order" and the
+     * main model is tried again at the start of each turn. Ogun decides what goes in the
+     * list (`fallbackChain`) and does not reimplement the trying.
+     *
+     * Omitted when there is nothing to fall back to, rather than sent with one entry.
+     */
+    ...(ctx.fallbacks && ctx.fallbacks.length > 0
+      ? ['--fallback-model', ctx.fallbacks.join(',')]
+      : []),
+    // Read off `claude --help` of 2.1.332 rather than assumed: `--effort <level>`, one of
+    // low, medium, high, xhigh, max. `EFFORT_LEVELS` is the same five words.
+    ...(ctx.effort ? ['--effort', ctx.effort] : []),
+    /**
      * The container is the boundary (§4.6), so in-agent permission prompts are both
      * unanswerable and redundant.
      *

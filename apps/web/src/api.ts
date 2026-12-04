@@ -30,12 +30,50 @@ export type SystemInfo = {
    */
   modelRouter: Array<{
     runtime: string
-    role: string
     /** Empty string means "send no `-m`" — the harness picks its account default. */
     model: string
     source: 'default' | 'env'
     env: string
   }>
+  /**
+   * What each runtime may be set to, best first, as *this build* knows it.
+   *
+   * Served rather than duplicated here: a second copy of this list in the browser bundle
+   * is a list that goes stale on its own schedule, and the form's job is to offer what
+   * the build knows rather than what it was written believing.
+   */
+  modelCatalogue: Record<string, readonly string[]>
+  /**
+   * What the fleet can actually run, merged from each live runner's own report.
+   *
+   * This is the list the form offers. `probed` says whether a machine was *asked* —
+   * codex can be (`codex debug models`), claude cannot — and `runners` names which
+   * machines have it, so the form can say "2 of 3" rather than silently offering a model
+   * one runner will refuse.
+   *
+   * Empty when no runner has reported, and the server falls back to `modelCatalogue`.
+   */
+  modelFleet: Record<
+    string,
+    Array<{
+      id: string
+      efforts: readonly string[]
+      hidden?: boolean
+      defaultEffort?: string
+      runners: string[]
+      probed: boolean
+    }>
+  >
+  /** The models codex hides from its own picker, for a note beside them. */
+  hiddenModels: readonly string[]
+  /**
+   * Which effort levels each model accepts, keyed `runtime:model`.
+   *
+   * A map rather than one list because the runtimes disagree and codex disagrees with
+   * itself: `ultra` exists on codex and not claude, and not on three of codex's five
+   * models. Resolved on the server so the browser holds no copy of that rule.
+   */
+  modelEfforts: Record<string, readonly string[]>
   /**
    * Which projects have an API key on the control-plane machine, by name.
    *
@@ -422,7 +460,9 @@ export type WorkerRow = {
     name: string
     skillRef: string
     runtime: string
-    modelRole: string
+    model: string | null
+    effort: string | null
+    services: boolean | null
     permissions: string
     sandbox: string
     enabled: boolean

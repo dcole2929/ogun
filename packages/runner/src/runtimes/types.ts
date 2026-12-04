@@ -3,6 +3,22 @@ import type { RunEvent } from '@ogun/core'
 export type JobCtx = {
   prompt: string
   model?: string
+  /**
+   * Models to try if `model` cannot be served, best first and not including it.
+   *
+   * Empty means "nothing to fall back to", and the preset omits the flag rather than
+   * sending it with a copy of `-m` — a one-item chain and no chain are the same request,
+   * and only one of them reads that way in a process list.
+   */
+  fallbacks?: readonly string[]
+  /**
+   * How hard to ask the model to think: `low` | `medium` | `high` | `xhigh` | `max`.
+   *
+   * Absent means "say nothing" rather than `medium`, which lets the harness and the
+   * account's own default decide — the right behaviour for a worker nobody has tuned.
+   * Each preset spells it differently; see their `start`.
+   */
+  effort?: string
   /** Absolute path inside the sandbox, not on the host. */
   workspace: string
   /** Where the runtime must write its final answer, if it supports doing so. */

@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util'
 import { heldProjectImages, imageState, loadLocalConfig, LocalConfigError } from '@ogun/core'
 import { credentialOutlook, defaultSocketPath, startGateway } from '@ogun/gateway'
+import { currentModels } from './model-probe.ts'
 import { labelReporter, unbuiltProjectImages } from './advertise.ts'
 import { ControlPlane } from './client.ts'
 import { executeJob } from './pipeline.ts'
@@ -234,6 +235,10 @@ const tick = async (): Promise<void> => {
     await labels(),
     capacity,
     credentialOutlook(gateway.credentials()),
+    // Memoised with its own TTL — see `currentModels`. Called every claim, probed every
+    // ten minutes, and never allowed to hold up a heartbeat that also carries credential
+    // freshness.
+    await currentModels(),
   )
   for (const job of jobs) {
     inFlight.add(job.runId)
