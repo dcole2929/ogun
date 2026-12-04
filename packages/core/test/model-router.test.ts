@@ -12,6 +12,7 @@ import {
   knownModels,
   MODEL_CATALOGUE,
   MODEL_ENV,
+  mergeRuntimeModels,
   modelRouter,
 } from '../src/index.ts'
 
@@ -245,4 +246,75 @@ test('saying nothing about services stays distinguishable from saying no', () =>
   )
   assert.equal(said.workers.w?.services, false)
   assert.equal(unsaid.workers.w?.services, undefined)
+})
+
+/**
+ * Merging what each machine reported about itself.
+ *
+ * This exists because the catalogue was being resolved on the control plane, which
+ * cannot see a runner's CLI version or its account — the same mistake
+ * `runners.credentials` was created to stop, made again from the other end.
+ */
+const report = (runner: string, codexModels: Array<{ id: string; efforts: string[] }>) => ({
+  runner,
+  models: {
+    claude: { probed: false, models: [{ id: 'opus', efforts: ['low', 'max'] }] },
+    codex: { probed: true, models: codexModels },
+  },
+})
+
+test('a model one runner has is offered, with which runners have it', () => {
+  const merged = mergeRuntimeModels([
+    report('alpha', [{ id: 'gpt-5.6-sol', efforts: ['low', 'ultra'] }]),
+    report('beta', [{ id: 'gpt-5.6-luna', efforts: ['low'] }]),
+  ])
+  const sol = merged.codex?.find((m) => m.id === 'gpt-5.6-sol')
+  const luna = merged.codex?.find((m) => m.id === 'gpt-5.6-luna')
+  assert.deepEqual(sol?.runners, ['alpha'])
+  assert.deepEqual(luna?.runners, ['beta'])
+  // A union, not an intersection: hiding a model one machine serves perfectly well would
+  // be offering less and explaining nothing. `labels:` is how a job reaches that machine.
+  assert.equal(merged.codex?.length, 2)
+})
+
+/**
+ * Where two machines disagree about a model's efforts, the agreed set wins. The
+ * conservative direction, because of how the two runtimes fail: an effort sent to a
+ * machine that cannot take it is refused by claude and *silently ignored* by codex.
+ */
+test('two runners with the same model agree on the efforts they share', () => {
+  const merged = mergeRuntimeModels([
+    report('alpha', [{ id: 'gpt-5.6-sol', efforts: ['low', 'medium', 'ultra'] }]),
+    report('beta', [{ id: 'gpt-5.6-sol', efforts: ['low', 'medium'] }]),
+  ])
+  const sol = merged.codex?.find((m) => m.id === 'gpt-5.6-sol')
+  assert.deepEqual([...(sol?.efforts ?? [])], ['low', 'medium'])
+  assert.deepEqual(sol?.runners, ['alpha', 'beta'])
+})
+
+test('probed is only true when every runner offering it was actually asked', () => {
+  const unprobed = {
+    runner: 'gamma',
+    models: {
+      claude: { probed: false, models: [] },
+      codex: { probed: false, models: [{ id: 'gpt-5.6-sol', efforts: ['low'] }] },
+    },
+  }
+  const merged = mergeRuntimeModels([report('alpha', [{ id: 'gpt-5.6-sol', efforts: ['low'] }]), unprobed])
+  assert.equal(merged.codex?.find((m) => m.id === 'gpt-5.6-sol')?.probed, false)
+})
+
+/**
+ * A fresh install with nothing connected still gets a usable form. An empty fleet must
+ * not produce an empty dropdown: "no runner has told us" and "there are no models" are
+ * different facts and only one of them is ever true.
+ */
+test('no reports falls back to the build catalogue, marked unprobed', () => {
+  const merged = mergeRuntimeModels([])
+  assert.ok((merged.claude?.length ?? 0) > 0)
+  assert.ok((merged.codex?.length ?? 0) > 0)
+  for (const m of merged.codex ?? []) {
+    assert.equal(m.probed, false, 'a compiled list must never claim to have been measured')
+    assert.deepEqual(m.runners, [], 'and must not claim a machine offers it')
+  }
 })

@@ -256,11 +256,41 @@ export function WorkerForm({
               <option key={m} value={m}>
                 {m}
                 {ALIASES.includes(m) ? ' — newest of that family' : ''}
-                {(system?.hiddenModels ?? []).includes(m) ? ' — hidden in codex' : ''}
+                {fleetEntry(runtime, m, system)?.hidden ? ' — hidden in codex' : ''}
+                {(() => {
+                  // "2 of 3 runners" only when the fleet actually disagrees. On one box,
+                  // or where every machine has it, the count is noise on every row.
+                  const have = fleetEntry(runtime, m, system)?.runners.length ?? 0
+                  const all = fleetSize(system)
+                  return all > 1 && have > 0 && have < all ? ` — on ${have} of ${all} runners` : ''
+                })()}
               </option>
             ))}
           </select>
           <small className="muted">
+            {(() => {
+              // Where this list came from, because the answer differs by runtime and an
+              // operator reading a dropdown cannot otherwise tell a measured list from a
+              // compiled one.
+              const entry = fleetEntry(runtime, model || runtimeDefault(runtime, system), system)
+              if (entry === undefined) {
+                return (
+                  <>
+                    No runner has reported its models, so this is the list this build ships
+                    with. A runner says what it can run on its next claim.
+                    <br />
+                  </>
+                )
+              }
+              return entry.probed ? null : (
+                <>
+                  {runtime === 'claude'
+                    ? 'claude has no model-listing command, so this list is the one this build ships with rather than one the machine reported.'
+                    : 'This runner could not be asked for its models, so this is the list this build ships with.'}
+                  <br />
+                </>
+              )
+            })()}
             {model === '' ? (
               <>
                 This worker takes <span className="mono">{runtime}</span>&apos;s default, so it
@@ -504,11 +534,20 @@ const runtimeDefaultLabel = (runtime: string, sys?: System): string => {
  * relevant option on the page.
  */
 const knownModels = (runtime: string, sys?: System): string[] => {
-  const list = [...(sys?.modelCatalogue?.[runtime] ?? [])]
+  const fleet = sys?.modelFleet?.[runtime] ?? []
+  const list = fleet.length > 0 ? fleet.map((m) => m.id) : [...(sys?.modelCatalogue?.[runtime] ?? [])]
   const pinned = runtimeDefault(runtime, sys)
   if (pinned !== '' && !list.includes(pinned)) list.unshift(pinned)
   return list
 }
+
+/** One model as the fleet reports it, for the notes beside an option. */
+const fleetEntry = (runtime: string, model: string, sys?: System) =>
+  sys?.modelFleet?.[runtime]?.find((m) => m.id === model)
+
+/** How many live runners reported anything for this runtime. */
+const fleetSize = (sys?: System): number =>
+  new Set(Object.values(sys?.modelFleet ?? {}).flatMap((ms) => ms.flatMap((m) => m.runners))).size
 
 /**
  * Which efforts this runtime and model accept, from the matrix the server resolved.
@@ -518,6 +557,7 @@ const knownModels = (runtime: string, sys?: System): string[] => {
  * guess, because codex would accept the flag and ignore it.
  */
 const effortsFor = (runtime: string, model: string, sys?: System): readonly string[] =>
+  fleetEntry(runtime, model || runtimeDefault(runtime, sys), sys)?.efforts ??
   sys?.modelEfforts?.[`${runtime}:${model || runtimeDefault(runtime, sys)}`] ??
   ['low', 'medium', 'high', 'xhigh', 'max']
 

@@ -599,6 +599,28 @@ export const runners = pgTable('runners', {
    */
   credentialsAt: timestamp('credentials_at', { withTimezone: true }),
   /**
+   * What this machine's harnesses said they can run — a `RuntimeModels`.
+   *
+   * Here for `credentials`' reason, which the comment above states plainly: a machine is
+   * the only thing that can answer for its own disk. A model catalogue resolved on the
+   * control plane describes accounts and CLI versions it cannot see, and two runners can
+   * legitimately disagree — one with codex 0.148 and a plan offering `ultra`, another
+   * with neither.
+   *
+   * Null means never reported, not "no models". A runner predating this column sends
+   * nothing, and the control plane falls back to the build's static catalogue, which is
+   * what every surface used before any of this existed.
+   */
+  models: jsonb('models'),
+  /**
+   * When that report arrived, with its own clock for `credentialsAt`'s reason.
+   *
+   * The window is longer here and deliberately not shared. A stale credential makes
+   * admission refuse jobs; a stale catalogue makes a dropdown briefly out of date. One
+   * of those is worth being twitchy about.
+   */
+  modelsAt: timestamp('models_at', { withTimezone: true }),
+  /**
    * sha256 of the enrollment token. Per-runner rather than one shared secret so a lost
    * laptop is one revocation rather than a rotation across every machine.
    *

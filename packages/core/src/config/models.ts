@@ -257,3 +257,86 @@ export function fallbackChain(
 const FAMILIES = ['opus', 'sonnet', 'haiku', 'fable'] as const
 const family = (model: string): string | undefined =>
   FAMILIES.find((f) => model === f || model.includes(`-${f}-`) || model.includes(`${f}-`))
+
+/**
+ * One model, as a machine reports it.
+ *
+ * `efforts` is per model rather than per runtime because codex's are: `gpt-5.6-sol`
+ * takes `ultra` and `gpt-5.6-luna` does not, and `codex debug models` is the only
+ * authority on which. Claude's five are the same for every model, which is a property of
+ * `--effort` being one flag, not a coincidence worth flattening the shape for.
+ */
+export type ProbedModel = {
+  id: string
+  efforts: readonly string[]
+  /** Codex hides some from its own picker. Reported for a note, never to filter. */
+  hidden?: boolean
+  defaultEffort?: string
+}
+
+/**
+ * What one runtime on one machine offers.
+ *
+ * `probed` is the field that must never be faked. False means "this is the list the
+ * build was written with" — true for claude always, since it has no model-listing
+ * command, and for codex when the probe failed. Every surface that shows a catalogue
+ * says which it is, because a compiled list presented as a measured one is exactly the
+ * mistake `runners.credentials` was created to stop.
+ */
+export type ProbedRuntime = {
+  probed: boolean
+  models: readonly ProbedModel[]
+  /** Why it is not probed, when it is not. Shown to an operator, never parsed. */
+  reason?: string
+}
+
+export type RuntimeModels = { claude: ProbedRuntime; codex: ProbedRuntime }
+
+/**
+ * The models a job could actually run on, given what every live runner reports.
+ *
+ * A **union**, not an intersection, and that is the choice worth defending. An
+ * intersection would hide a model that one machine serves perfectly well, and the job
+ * that wants it can be steered with `labels:` — which is the mechanism that already
+ * exists for "this work needs that machine". A union with provenance lets a form say
+ * "two of three runners have this", which is a thing an operator can act on; an
+ * intersection silently offers less and explains nothing.
+ *
+ * Falls back to the build's static catalogue when no runner has reported, so a fresh
+ * install with nothing connected still shows a usable form.
+ */
+export function mergeRuntimeModels(
+  reports: ReadonlyArray<{ runner: string; models: RuntimeModels }>,
+): Record<string, Array<ProbedModel & { runners: string[]; probed: boolean }>> {
+  const out: Record<string, Array<ProbedModel & { runners: string[]; probed: boolean }>> = {}
+  for (const runtime of Object.keys(MODEL_CATALOGUE)) {
+    const byId = new Map<string, ProbedModel & { runners: string[]; probed: boolean }>()
+    for (const { runner, models } of reports) {
+      const rt = models[runtime as keyof RuntimeModels]
+      if (!rt) continue
+      for (const m of rt.models) {
+        const prior = byId.get(m.id)
+        if (prior === undefined) {
+          byId.set(m.id, { ...m, runners: [runner], probed: rt.probed })
+          continue
+        }
+        prior.runners.push(runner)
+        // A model two machines both offer is offered at the efforts they agree on. The
+        // conservative direction: an effort one runner cannot take is one that, sent
+        // there, would be refused by claude and silently ignored by codex.
+        prior.efforts = prior.efforts.filter((e) => m.efforts.includes(e))
+        prior.probed = prior.probed && rt.probed
+      }
+    }
+    out[runtime] =
+      byId.size > 0
+        ? [...byId.values()]
+        : (MODEL_CATALOGUE[runtime] ?? []).map((id) => ({
+            id,
+            efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+            runners: [],
+            probed: false,
+          }))
+  }
+  return out
+}

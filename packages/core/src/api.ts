@@ -15,6 +15,32 @@ import { COVERAGE_OUTCOMES } from './outcomes.ts'
  * change rather than a rewrite. Validated on both ends.
  */
 
+/**
+ * One runtime's models as a machine reports them.
+ *
+ * `.catch()` on the runtime entries rather than a hard parse: a runner on a newer build
+ * that adds a field must not have its whole claim refused, because the claim is also the
+ * heartbeat and also carries credential freshness. A malformed models report degrades to
+ * "did not tell us"; it does not take the heartbeat down with it.
+ */
+const probedModelSchema = z.object({
+  id: z.string().min(1),
+  efforts: z.array(z.string()),
+  hidden: z.boolean().optional(),
+  defaultEffort: z.string().optional(),
+})
+
+const probedRuntimeSchema = z.object({
+  probed: z.boolean(),
+  models: z.array(probedModelSchema),
+  reason: z.string().optional(),
+})
+
+export const runtimeModelsSchema = z.object({
+  claude: probedRuntimeSchema,
+  codex: probedRuntimeSchema,
+})
+
 export const runnerHeartbeatSchema = z.object({
   runnerName: z.string().min(1),
   labels: z.array(z.string()),
@@ -71,6 +97,18 @@ export const claimRequestSchema = z.object({
    * silence; see its doc comment for why that direction and not the other.
    */
   credentials: credentialOutlookSchema.optional(),
+  /**
+   * What this machine's harnesses say they can run, probed on this machine.
+   *
+   * Rides the claim for the reason `credentials` does: it is a capability fact about a
+   * host, the claim is already the heartbeat, and a report arriving with it can never be
+   * more than one poll old.
+   *
+   * Absent is "this runner has not told us", never "this machine has no models" — the
+   * same absence-of-evidence rule credentials follows. The control plane falls back to
+   * the build's static catalogue, which is what it used before any of this existed.
+   */
+  models: runtimeModelsSchema.optional(),
 })
 
 /** Everything the runner needs to execute without a second round trip. */

@@ -14,6 +14,8 @@ import {
   effortsFor,
   HIDDEN_MODELS,
   MODEL_CATALOGUE,
+  mergeRuntimeModels,
+  runtimeModelsSchema,
   modelRouter,
   normalizeSecretInput,
   sealSecret,
@@ -109,6 +111,32 @@ systemRoutes.get('/', async (c) => {
   const { db, adminTokenConfigured } = c.var.ctx
   const local = await loadLocalConfig().catch(() => null)
 
+  /**
+   * Each live runner's own report about its harnesses.
+   *
+   * The same liveness test `online` uses above, written the same way rather than shared,
+   * because the two answer different questions and one of them is about to stop being a
+   * count. A report from a machine that has gone quiet is not evidence about the fleet
+   * now; the merge below falls back to the build's catalogue when nothing is live, so an
+   * empty fleet still produces a usable form rather than an empty one.
+   */
+  const fleetRows = await db
+    .select({ name: runners.name, models: runners.models })
+    .from(runners)
+    .where(
+      sql`${runners.revokedAt} is null and ${runners.pending} = false
+          and ${runners.modelsAt} is not null
+          and ${runners.lastSeenAt} > now() - interval '60 seconds'`,
+    )
+  const fleetModels = fleetRows.flatMap((r) => {
+    const parsed = runtimeModelsSchema.safeParse(r.models)
+    // A report this build cannot read is dropped rather than failing the page: it means
+    // a runner is newer than this server, which is a thing that happens during a rollout
+    // and must not take Settings down.
+    return parsed.success ? [{ runner: r.name, models: parsed.data }] : []
+  })
+
+
   const [git, docker, claude, codex] = await Promise.all([
     version('git', ['--version']),
     version('docker', ['--version']),
@@ -179,6 +207,25 @@ systemRoutes.get('/', async (c) => {
      * which is a column and a heartbeat change rather than a line here.
      */
     modelRouter: modelRouter(),
+    /**
+     * What the fleet can actually run, merged from what each live runner reported about
+     * its own harnesses — not a list compiled into this server.
+     *
+     * The distinction is `runners.credentials`' one, which this surface was getting
+     * wrong in the other direction: the control plane cannot see a runner's CLI version
+     * or its account, so a catalogue resolved here is right by luck on one box and wrong
+     * the moment there are two.
+     *
+     * A union with provenance rather than an intersection — `runners` on each entry says
+     * which machines have it, so a form can show "2 of 3" and an operator can steer a job
+     * with `labels:`. An intersection would silently offer less and explain nothing.
+     *
+     * Only runners seen within `RUNNER_STALE_MS` count. A machine that stopped reporting
+     * fades out of this within a minute rather than being quoted forever on what it used
+     * to hold, which is the same rule `fleetCredentials` follows and for the same reason.
+     */
+    modelFleet: mergeRuntimeModels(fleetModels),
+    /** The build's list, for a page that wants to say what is known versus measured. */
     modelCatalogue: MODEL_CATALOGUE,
     hiddenModels: HIDDEN_MODELS,
     /**

@@ -1,4 +1,10 @@
-import type { ClaimedJob, CredentialOutlook, RunEvent, RunReport } from '@ogun/core'
+import type {
+  ClaimedJob,
+  CredentialOutlook,
+  RunEvent,
+  RunReport,
+  RuntimeModels,
+} from '@ogun/core'
 import {
   branchLookupResponseSchema,
   claimResponseSchema,
@@ -72,12 +78,14 @@ export class ControlPlane {
     labels: string[],
     capacity: number,
     credentials?: CredentialOutlook,
+    models?: RuntimeModels,
   ): Promise<ClaimedJob[]> {
     const res = await this.post('/api/jobs/claim', {
       runnerName,
       labels,
       capacity,
       ...(credentials ? { credentials } : {}),
+      ...(models ? { models } : {}),
     })
     return claimResponseSchema.parse(res).jobs
   }

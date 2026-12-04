@@ -108,6 +108,10 @@ jobsRoutes.post('/claim', async (c) => {
        * minute rather than being quoted forever on what it used to hold.
        */
       ...(body.credentials ? { credentials: body.credentials, credentialsAt: seenAt } : {}),
+      // Same rule, same reason: absent is "did not tell us", never "has none". A models
+      // report that stops arriving fades out of the merge on its own clock rather than
+      // being quoted forever.
+      ...(body.models ? { models: body.models, modelsAt: seenAt } : {}),
     })
     .where(eq(runners.id, runner.id))
 

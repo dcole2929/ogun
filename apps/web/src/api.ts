@@ -43,6 +43,27 @@ export type SystemInfo = {
    * the build knows rather than what it was written believing.
    */
   modelCatalogue: Record<string, readonly string[]>
+  /**
+   * What the fleet can actually run, merged from each live runner's own report.
+   *
+   * This is the list the form offers. `probed` says whether a machine was *asked* —
+   * codex can be (`codex debug models`), claude cannot — and `runners` names which
+   * machines have it, so the form can say "2 of 3" rather than silently offering a model
+   * one runner will refuse.
+   *
+   * Empty when no runner has reported, and the server falls back to `modelCatalogue`.
+   */
+  modelFleet: Record<
+    string,
+    Array<{
+      id: string
+      efforts: readonly string[]
+      hidden?: boolean
+      defaultEffort?: string
+      runners: string[]
+      probed: boolean
+    }>
+  >
   /** The models codex hides from its own picker, for a note beside them. */
   hiddenModels: readonly string[]
   /**

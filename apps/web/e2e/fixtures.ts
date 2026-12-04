@@ -906,6 +906,38 @@ export const SYSTEM = {
   },
   hiddenModels: ['gpt-reserve', 'codex-auto-review'],
   /**
+   * The fleet's own report, which is what the form reads. Taken from a real
+   * `codex debug models` on a machine with codex-cli 0.148.0 — including that four of
+   * the five are hidden, and that `ultra` is on exactly two.
+   *
+   * `probed: false` on claude is not a gap in the fixture: claude has no model-listing
+   * command, so that is the true answer and the form says so.
+   */
+  modelFleet: {
+    claude: [
+      'opus',
+      'sonnet',
+      'haiku',
+      'claude-opus-5-5',
+      'claude-opus-5',
+      'claude-sonnet-5-5',
+      'claude-sonnet-5',
+      'claude-haiku-5-5',
+    ].map((id) => ({
+      id,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      runners: ['this-machine'],
+      probed: false,
+    })),
+    codex: [
+      { id: 'gpt-reserve', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], hidden: true },
+      { id: 'gpt-5.6-sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hidden: true },
+      { id: 'gpt-5.6-terra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], hidden: true },
+      { id: 'gpt-5.6-luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+      { id: 'codex-auto-review', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], hidden: true },
+    ].map((m) => ({ ...m, runners: ['this-machine'], probed: true })),
+  },
+  /**
    * The compatibility matrix, with the one asymmetry that matters in it: `ultra` on
    * `gpt-5.6-sol` and `gpt-5.6-terra`, nowhere else, and never on claude.
    */

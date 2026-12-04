@@ -155,6 +155,13 @@
       "when": 1796400000000,
       "tag": "0021_worker_model_and_effort",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796400100000,
+      "tag": "0022_runner_models",
+      "breakpoints": true
     }
   ]
 }
