@@ -19,6 +19,7 @@ import {
   LINEAR_CALLBACK_PATH,
   PUBLIC_URL_ENV,
 } from '../src/routes/oauth.ts'
+import { LINEAR_SCOPES } from '@ogun/core'
 
 /**
  * Connecting a project to Linear over HTTP (ADR-0014).
@@ -251,9 +252,14 @@ describe('a project can be connected to linear, and only through a flow it start
     assert.equal(res.status, 200)
     const body = (await res.json()) as { redirectUri: string; scopes: string[]; actor: string }
     assert.equal(body.redirectUri, `${h.url}${LINEAR_CALLBACK_PATH}`)
-    // `read` and nothing else, and as the app — the two facts that make this different
-    // from a personal key, surfaced where the operator is deciding whether to approve it.
-    assert.deepEqual(body.scopes, ['read'])
+    // The scopes and the actor, surfaced where the operator is deciding whether to approve
+    // the install — the two facts that make this different from a personal key, which is
+    // everything that person can do in the workspace, forever, attributed to them by name.
+    //
+    // Asserted against the constant rather than a literal: the route's job is to show what
+    // Ogun will ask for, and a copy of the list here would keep passing while the request
+    // changed underneath it.
+    assert.deepEqual(body.scopes, [...LINEAR_SCOPES])
     assert.equal(body.actor, 'app')
 
     assert.equal((await readApplication('linear:acme', store)).state, 'absent')
@@ -451,7 +457,7 @@ describe('a project can be connected to linear, and only through a flow it start
     assert.equal(url.host, 'linear.app')
     assert.equal(url.searchParams.get('client_id'), 'client-1')
     assert.equal(url.searchParams.get('actor'), 'app')
-    assert.equal(url.searchParams.get('scope'), 'read')
+    assert.equal(url.searchParams.get('scope'), LINEAR_SCOPES.join(','))
     assert.equal(url.searchParams.get('redirect_uri'), body.redirectUri)
     assert.match(url.searchParams.get('state') ?? '', /^[0-9a-f]{64}$/)
   })

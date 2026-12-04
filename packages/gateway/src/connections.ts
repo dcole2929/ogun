@@ -45,10 +45,23 @@ import type { Injection } from './inject.ts'
  * ### What a prompt-injected agent can do with this, stated plainly
  *
  * It can issue arbitrary GraphQL **against the whole workspace the grant covers**, with
- * the granted scopes. Today that is `read`, and `read` in Linear is not one ticket: it is
- * every issue, comment, document and attachment in every team the grant can see, plus the
- * member list. There is no per-ticket scope and no per-team scope on an access token, so
- * this layer cannot narrow it and does not pretend to. And because `api.anthropic.com` is
+ * the granted scopes — which now include `comments:create` and `issues:create`, so the
+ * writes are part of this. A worker that declares a connection can comment on any ticket
+ * and move any card in any team the grant reaches.
+ *
+ * That is deliberate, and it is worth saying why rather than leaving it to look like an
+ * oversight. The earlier reading was that read is safe and write is not, which does not
+ * survive stating what `read` already is: every issue, comment, document and attachment
+ * in every team the grant can see, plus the member list, with no per-ticket or per-team
+ * scope available on an access token for this layer to narrow. And because
+ * `api.anthropic.com` is on every allowlist, anything readable is also exfiltratable. So
+ * the exposure already accepted is total disclosure, silent and permanent; what the write
+ * scopes add is mutation, which is visible in Linear's own history and reversible there.
+ * Ranked honestly, the capability that was already permitted is the worse one.
+ *
+ * Ogun orchestrates agents, and an agent that can answer on a tracker the way a person
+ * does is the point of the thing. Withholding that while handing over full read would
+ * have been a boundary that felt like security and bought none. And because `api.anthropic.com` is
  * on every allowlist, anything the agent can read it can also put in a prompt and send
  * out — ADR-0005 and ADR-0010 both say exfiltration through the model API is a different
  * and harder problem, and it is still open.

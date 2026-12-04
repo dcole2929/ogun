@@ -597,6 +597,34 @@ a workspace admin to approve it, and it is the one shape that needs the control 
 --consent` is refused: an api key has nobody to approve anything. So is `github --consent`: an
 App authenticating as itself has nobody to ask.
 
+#### what a connect asks Linear for, and why there is no flag for it
+
+Every `ogun connect linear` asks for the same three scopes:
+`read`, `comments:create`, `issues:create`.
+
+There is **no `--write`**, and that is the point. A flag here would mint grants that work
+until the first write months later, because somebody did not pass something — and the fix
+for one of those is not a code change, it is finding a workspace admin to re-approve an
+installation. Asking once, for the set the system actually uses, means the consent screen
+somebody reads is the truth about what Ogun does.
+
+**`issues:create` is the scope that moves a card.** Linear describes it as "creating *and
+updating* issues", and there is no `issues:update` or `issues:write` in their set, so do
+not go looking for one. `write` is deliberately not requested: it is every mutation in the
+API, and Linear's own advice is to use a targeted scope.
+
+A scope is fixed when the token is minted, so **a grant from before these scopes existed
+cannot be widened in place.** `ogun connect list` shows what each one holds; reconnecting
+is how you upgrade:
+
+```
+ogun connect linear --project heirchive-api
+```
+
+No fields and no flags — it reuses the application already on this machine. If what comes
+back is narrower than what was asked for, a workspace admin approved a narrower install,
+and the connect says so rather than reporting success.
+
 #### the fields are `key=value`, and there are no per-provider flags
 
 ```
