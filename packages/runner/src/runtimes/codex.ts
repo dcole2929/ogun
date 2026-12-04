@@ -20,6 +20,30 @@ export const codexRuntime: RuntimeSpec = {
     ctx.outputFile,
     ...(ctx.model ? ['-m', ctx.model] : []),
     /**
+     * Effort, which codex expresses as config rather than a flag: `-c key=value`
+     * "overrides a configuration value that would otherwise be loaded from
+     * ~/.codex/config.toml", and `model_reasoning_effort` is the key.
+     *
+     * **The key cannot be verified from the CLI**, which is worth saying precisely
+     * because it looks verifiable. Probed against codex-cli 0.148.0: `-c` accepts
+     * `model_reasoning_effort=high`, and it accepts `definitely_not_a_real_key=x` and
+     * `model_reasoning_effort=bogus-level` just as happily — `codex doctor` reports
+     * `config loaded` for all three. Codex validates neither the key nor the value at
+     * load, so nothing short of a real session distinguishes a working setting from a
+     * typo.
+     *
+     * The name is codex's documented configuration key. The failure mode if that ever
+     * changes is silent: a worker that reports an effort it did not apply. The claude
+     * side is not like this — `--effort` is a flag with a closed set and refuses a word
+     * outside it — which is why `EFFORT_LEVELS` is validated at the schema rather than
+     * trusted to the runtime.
+     *
+     * No fallback chain here: codex has no `--fallback-model`, and a ChatGPT account
+     * resolves to exactly one model anyway, so there is nothing to fall back to. The
+     * chain is built per-runtime for this reason.
+     */
+    ...(ctx.effort ? ['-c', `model_reasoning_effort="${ctx.effort}"`] : []),
+    /**
      * Codex ships its own sandbox, and it cannot run inside ours — so the container is
      * the boundary and this bypasses it. §10 recorded that as a guess ("probably right
      * *because* the container is the boundary. Untested under Docker"); it is now tested.

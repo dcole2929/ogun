@@ -128,8 +128,26 @@ export const workers = pgTable(
     skillId: uuid('skill_id').references(() => skills.id, { onDelete: 'set null' }),
     skillRef: text('skill_ref').notNull(),
     runtime: text('runtime').notNull(),
-    /** A role, not a tier — `worker` | `reviewer`, resolved by the model router (§4.7). */
-    modelRole: text('model_role').notNull().default('worker'),
+    /**
+     * The model this worker runs on, as the config wrote it — an alias (`opus`), a pinned
+     * id (`claude-opus-5-5`), or null to take the runtime's default.
+     *
+     * Was `model_role`, holding `worker` or `reviewer` for a router to resolve. The roles
+     * are gone: `reviewer` already meant something else one field away in `permissions`,
+     * so a config said the word twice meaning two unrelated things.
+     */
+    model: text('model'),
+    /** `low` | `medium` | `high` | `xhigh` | `max` | `ultra`, or null to send no flag. */
+    effort: text('effort'),
+    /**
+     * Whether this worker's container starts the project's stack.
+     *
+     * Null means derive it — from whether the job runs in the project's image, which is
+     * what every worker did before this column. Not a boolean defaulting to false: the
+     * three states are "yes", "no" and "nobody has said", and collapsing the third into
+     * either of the first two would change behaviour for every existing worker.
+     */
+    services: boolean('services'),
     permissions: text('permissions').notNull().default('reviewer'),
     sandbox: text('sandbox').notNull().default('container'),
     /**

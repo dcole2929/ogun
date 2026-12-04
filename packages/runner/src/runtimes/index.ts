@@ -1,4 +1,4 @@
-import { isModelRole, modelRouter, type ModelPin } from '@ogun/core'
+import { fallbackChain, modelRouter } from '@ogun/core'
 import { claudeRuntime } from './claude.ts'
 import { codexRuntime } from './codex.ts'
 import type { RuntimeSpec } from './types.ts'
@@ -28,38 +28,54 @@ export const resolveRuntime = (name: string): RuntimeSpec => {
  * events expects to be able to look up, and because the per-process environment is read
  * once here rather than on every job.
  */
-export const MODEL_ROUTER: Record<string, Record<string, string>> = router(modelRouter())
-
-function router(pins: ModelPin[]): Record<string, Record<string, string>> {
-  const table: Record<string, Record<string, string>> = {}
-  for (const pin of pins) {
-    const runtime = (table[pin.runtime] ??= {})
-    runtime[pin.role] = pin.model
-  }
-  return table
-}
+/**
+ * Each runtime's default model, read once from this process's environment.
+ *
+ * Kept as a derived shape rather than deleted because it is what a reader of a run's
+ * events expects to be able to look up, and because the per-process environment is read
+ * once here rather than on every job. One entry per runtime now: the `worker`/`reviewer`
+ * roles are gone, so there is no second slot to key on.
+ */
+export const MODEL_ROUTER: Record<string, string> = Object.fromEntries(
+  modelRouter().map((pin) => [pin.runtime, pin.model]),
+)
 
 /**
  * The concrete model to send, given a runtime and whatever the worker wrote in `model:`.
  *
- * Three cases, and the third is the one that changed:
+ * Two cases now that roles are gone:
  *
- *  - a role (`worker`, `reviewer`) resolves through the router;
- *  - the empty string resolves to `undefined`, which every preset's argv builder reads as
- *    "omit `-m` and let the harness choose its account default";
- *  - **anything else is a concrete model id and is sent verbatim.**
+ *  - nothing, or the empty string, resolves to this runtime's default — and an empty
+ *    *default* resolves to `undefined`, which every preset's argv builder reads as "omit
+ *    `-m` and let the harness choose its account default";
+ *  - anything else is a model id and is sent verbatim.
  *
- * That last line used to read `role.includes('-') ? role : undefined`. The hyphen was
- * doing the work of a decision nobody had made, and it was wrong in the silent direction:
- * `model: opus` is not a role, has no hyphen, and resolved to *no model at all* — so a run
- * that was asked for a specific model used the harness's default and reported the name
- * somebody typed as though it had been honoured. A string that is not a role is now a
- * model id, which is what a person writing one means, and a model id this account cannot
- * serve fails at the API with the vendor's own sentence rather than silently not applying.
+ * This used to read `role.includes('-') ? role : undefined`, where a hyphen was doing the
+ * work of a decision nobody had made — and wrong in the silent direction, since
+ * `model: opus` has no hyphen and resolved to *no model at all*, so a run asked for a
+ * specific model used the harness's default while reporting the name somebody typed as
+ * though it had been honoured. The roles that heuristic existed to protect are now gone
+ * too, and a model id this account cannot serve is handled by `fallbackChain` rather than
+ * by failing the run.
  */
-export const resolveModel = (runtime: string, model: string): string | undefined => {
-  if (isModelRole(model)) return MODEL_ROUTER[runtime]?.[model] || undefined
-  return model === '' ? undefined : model
+export const resolveModel = (runtime: string, model?: string): string | undefined => {
+  if (model === undefined || model === '') return MODEL_ROUTER[runtime] || undefined
+  return model
+}
+
+/**
+ * The models to try, in order, for a job — the requested one and what to do if the
+ * harness cannot serve it.
+ *
+ * Separate from `resolveModel` because they answer different questions and one of them
+ * can be empty: `resolveModel` says what `-m` carries, this says what `--fallback-model`
+ * carries, and a chain of length one means there is nothing to fall back to and the flag
+ * is omitted entirely rather than sent with a copy of `-m`.
+ */
+export const modelFallbacks = (runtime: string, model?: string): string[] => {
+  const resolved = resolveModel(runtime, model)
+  if (resolved === undefined) return []
+  return fallbackChain(runtime, resolved).slice(1)
 }
 
 export * from './types.ts'

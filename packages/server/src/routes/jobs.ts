@@ -225,7 +225,9 @@ jobsRoutes.post('/claim', async (c) => {
         runnerId: runner.id,
         runnerName: runner.name,
         runtime: found.worker.runtime,
-        model: found.worker.modelRole,
+        model: found.worker.model ?? undefined,
+        ...(found.worker.effort ? { effort: found.worker.effort } : {}),
+        ...(found.worker.services === null ? {} : { services: found.worker.services }),
         workerVersion: found.worker.versionHash,
       })
       .returning()
@@ -269,7 +271,9 @@ jobsRoutes.post('/claim', async (c) => {
         nodeKey: found.job.nodeKey,
         prompt: found.job.prompt,
         runtime: found.worker.runtime,
-        model: found.worker.modelRole,
+        model: found.worker.model ?? undefined,
+        ...(found.worker.effort ? { effort: found.worker.effort } : {}),
+        ...(found.worker.services === null ? {} : { services: found.worker.services }),
         permissions: found.worker.permissions,
         sandbox: found.worker.sandbox,
         // Out of the stored worker config rather than a column: `workers.config` is the

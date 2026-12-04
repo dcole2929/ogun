@@ -6,19 +6,19 @@ workers:
   adversarial-review:
     skill: adversarial-review
     runtime: claude
-    model: worker
+    model: sonnet
     permissions: reviewer
     sandbox: container
   security-review:
     skill: adversarial-review
     runtime: codex
-    model: reviewer
+    model: opus
     prompt: Use the adversarial-review skill. Focus on authorization boundaries,
       trust boundaries, and anything that handles credentials.
   triage:
     skill: triage
     runtime: claude
-    model: reviewer
+    model: opus
     permissions: reviewer
     sandbox: container
 
@@ -50,7 +50,7 @@ workers:
     # that looks right — and the hardest thing the skill asks for is declining, which is
     # judgement rather than throughput. If this later grows a schedule and the cost shows,
     # `worker` is the one-word change.
-    model: reviewer
+    model: opus
     permissions: modifier
     # `container`, and `policies.allowSandboxDowngrade: false` means it could not be
     # anything else — a modifier on `worktree` is an agent editing files directly in the
@@ -101,7 +101,7 @@ workers:
     # and a wrong decline is *permanent*, because Ogun writes nothing back to the tracker
     # and the emission ledger never re-emits a ticket. The cheap mistake here costs a
     # ticket that nobody ever notices was dropped.
-    model: reviewer
+    model: opus
     # `observer` — reads the code and nothing else — and this is the first worker in the
     # fleet that is honestly one. `reviewer` is the label that says "emits findings", and
     # the whole discipline of this skill is that it emits none: it is judging a ticket, not
@@ -146,9 +146,9 @@ workers:
   # read-only — and the plan it writes is staged for the node after it rather than
   # published to the inbox, because it has a dependent (§4.12).
   #
-  # `model: reviewer` for the same reason `fix-a-finding` uses it: the expensive mistake
-  # here is not a slow round, it is a plan that looks right. A wrong plan costs the whole
-  # of the next node's container as well as this one's.
+  # `model: opus` for the same reason `fix-a-finding` uses it: the expensive mistake here
+  # is not a slow round, it is a plan that looks right. A wrong plan costs the whole of
+  # the next node's container as well as this one's.
   #
   # **No `connections: [linear]`.** The door ADR-0013's amendment opened stays shut: the
   # grant cannot be narrower than the whole workspace, and this node's output is piped
@@ -157,7 +157,7 @@ workers:
   plan-a-ticket:
     skill: plan-a-ticket
     runtime: claude
-    model: reviewer
+    model: opus
     permissions: reviewer
     sandbox: container
     # The same lens `scope-a-ticket` declares, for the same reason one stage later
@@ -175,19 +175,19 @@ workers:
   implement:
     skill: make-a-change
     runtime: claude
-    # Named outright rather than as `reviewer`, and this stanza is what the change that
-    # allowed it was for. `model: reviewer` resolved here too — the claude router points
-    # that role at opus — but it said "whatever the strong slot holds", and the question
-    # anybody asks of this worker is "is it on sonnet or opus", which the word `reviewer`
-    # cannot answer without a second file open.
+    # `opus` rather than a pinned id: the alias means "newest of that family" to the
+    # harness, so this worker follows a release instead of ageing onto whatever was
+    # current the day somebody typed it. A worker that must not move names a version.
     #
-    # It also hid something. The review lens below is handed the `reviewer` role, and this
-    # worker *was* the reviewer role, so every patch this node has produced was graded by
-    # the model that wrote it — the cheap half of a second opinion and the wrong half
-    # (§4.7). That has not changed by writing it out: both still resolve to
-    # `claude-opus-5`, and a second opinion from a different house would need a reviewer on
-    # a different harness, which does not work yet (see `reviewerSchema`). What has changed
-    # is that the run now says so on its timeline instead of nobody noticing.
+    # This used to read `model: reviewer`, a role a router resolved — and it hid
+    # something. The review lens below was also handed the `reviewer` role, so this
+    # worker *was* the reviewer, and every patch this node produced was graded by the
+    # model that wrote it: the cheap half of a second opinion and the wrong half (§4.7).
+    # Writing the model out does not fix that by itself — an undeclared reviewer still
+    # takes this runtime's default, which is also opus — but the run says so on its
+    # timeline, and the words no longer disguise it. A second opinion from a different
+    # house needs a reviewer on a different harness, which does not work yet (see
+    # `reviewerSchema`).
     model: claude-opus-5
     permissions: modifier
     sandbox: container
@@ -224,10 +224,10 @@ workers:
   # rather than tidy. The pull request under review is very often not Ogun's, and the one
   # thing this worker must never do to somebody else's branch is write to it.
   #
-  # `model: reviewer` for `fix-a-finding`'s reason, from the other side: the expensive
-  # mistake is not a slow round, it is a confident wrong finding posted under Ogun's name
-  # on a stranger's pull request. A `worker`-model review that is 80% as good costs the
-  # same reader attention and is read with the same trust.
+  # `model: opus` for `fix-a-finding`'s reason, from the other side: the expensive mistake
+  # is not a slow round, it is a confident wrong finding posted under Ogun's name on a
+  # stranger's pull request. A cheaper review that is 80% as good costs the same reader
+  # attention and is read with the same trust.
   #
   # **No `schedule:` and no source pointing at it here** — see the `sources:` note below
   # for why this repository has no such block, and for the review-mode source somebody
@@ -238,7 +238,7 @@ workers:
   review-a-pr:
     skill: review-a-pr
     runtime: claude
-    model: reviewer
+    model: opus
     permissions: reviewer
     sandbox: container
     # 20 minutes rather than the default 30, and the cap is a bound on a failure mode

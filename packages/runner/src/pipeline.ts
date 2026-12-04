@@ -36,7 +36,13 @@ import {
   type CreateSandboxInput,
   type Sandbox,
 } from './sandbox/index.ts'
-import { nextSeq, newParserState, resolveModel, resolveRuntime } from './runtimes/index.ts'
+import {
+  modelFallbacks,
+  nextSeq,
+  newParserState,
+  resolveModel,
+  resolveRuntime,
+} from './runtimes/index.ts'
 import { dockerBuilder, type ImageBuilder } from './bootstrap.ts'
 import { checkDismissals, gatherEvidence } from './evidence.ts'
 import { extractPatch, type PatchExtraction } from './patch.ts'
@@ -641,7 +647,7 @@ export async function executeJob(
      * it does not read — the same narrowing `readPolicies` makes about control-plane keys.
      */
     const declaredServices = pinned === undefined ? {} : readServices(pinned)
-    if (declaredServices === undefined && runsInProjectImage(job)) {
+    if (declaredServices === undefined && wantsServices(job)) {
       return await refuse(
         `the \`services:\` block in ${PROJECT_CONFIG_PATH} at ${workspace.sha.slice(0, 12)} ` +
           'could not be read, so the way this project starts its own stack cannot be ' +
@@ -649,7 +655,7 @@ export async function executeJob(
           'cannot connect fails as though the patch were broken.',
       )
     }
-    const servicesStart = runsInProjectImage(job) ? declaredServices?.start : undefined
+    const servicesStart = wantsServices(job) ? declaredServices?.start : undefined
 
     /**
      * Whether the project already had an image at the commit this workspace was pinned to.
@@ -729,6 +735,7 @@ export async function executeJob(
     }
 
     const model = resolveModel(job.runtime, job.model)
+    const fallbacks = modelFallbacks(job.runtime, job.model)
     /**
      * Who grades the patch, decided here rather than at the gate for the reason the gate's
      * own comment gives: the runtime and the model are two of the three things
@@ -757,7 +764,7 @@ export async function executeJob(
        * Decided once for the sandbox rather than per exec, because one sandbox serves the
        * agent *and* the verification pass that runs the suite in it.
        */
-      ...(runsInProjectImage(job) ? {} : { services: false }),
+      ...(wantsServices(job) ? {} : { services: false }),
       /**
        * The project's declared startup, present only for a job that is supposed to have
        * the stack — which is what makes this the half of the decision Ogun keeps. A
@@ -812,6 +819,8 @@ export async function executeJob(
     const ctx = {
       prompt: composePrompt(job, guestRoot, skill.path, Boolean(upstream), history?.index.length ?? 0),
       ...(model ? { model } : {}),
+      ...(fallbacks.length > 0 ? { fallbacks } : {}),
+      ...(job.effort ? { effort: job.effort } : {}),
       workspace: guestRoot,
       outputFile: `${guestRoot}/.ogun-out/last-message.txt`,
       permissions: job.permissions as 'observer' | 'reviewer' | 'modifier',
@@ -2311,14 +2320,12 @@ export async function projectTestCommand(
 export function reviewerModel(
   job: { runtime: string; verify?: unknown },
   workerModel: string | undefined,
-): { model: string | undefined; source: 'declared' | 'role'; sameAsWorker: boolean } {
+): { model: string | undefined; source: 'declared' | 'default'; sameAsWorker: boolean } {
   const declared = job.verify ? verifySchema.parse(job.verify).reviewer?.model : undefined
-  const model = declared
-    ? resolveModel(job.runtime, declared)
-    : resolveModel(job.runtime, 'reviewer')
+  const model = declared ? resolveModel(job.runtime, declared) : resolveModel(job.runtime)
   return {
     model,
-    source: declared ? 'declared' : 'role',
+    source: declared ? 'declared' : 'default',
     // Both undefined is not a coincidence worth reporting: neither side pinned anything,
     // so there is no claim about two models to be wrong about.
     sameAsWorker: model !== undefined && model === workerModel,
@@ -2460,6 +2467,25 @@ function describeExtraction(change: PatchExtraction): string {
  * it gets the base image: the project has no image yet, which is the whole reason that
  * worker exists. Its suite runs inside the image its own patch proposes.
  */
+/**
+ * Whether this job's container starts the project's own stack.
+ *
+ * The worker's `services:` when it has one, and `runsInProjectImage` when it does not.
+ * Separate from the image question on purpose: they were the same answer for every
+ * worker that existed when the derivation was written, and they are not the same
+ * question. A modifier changing a README needs no database; a read-only worker that has
+ * to query one needs a stack it would never be given.
+ *
+ * **An opt-in cannot conjure a stack that is not there.** `services.start` lives in the
+ * project's image, and a job that does not run in that image has no script to run — so
+ * `services: true` on a worker in `ogun/base` is refused at admission rather than
+ * silently doing nothing here (see `workerSchema`'s check). What this predicate decides
+ * is whether to *use* a stack the image already has.
+ */
+export const wantsServices = (
+  job: Pick<ClaimedJob, 'permissions'> & { bootstrap?: string; services?: boolean },
+): boolean => job.services ?? runsInProjectImage(job)
+
 export const runsInProjectImage = (
   job: Pick<ClaimedJob, 'permissions'> & { bootstrap?: string },
 ): boolean => job.permissions === 'modifier' && !job.bootstrap

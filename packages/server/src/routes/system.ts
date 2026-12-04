@@ -11,6 +11,9 @@ import {
   listProjectSecrets,
   loadLocalConfig,
   localConfigPath,
+  effortsFor,
+  HIDDEN_MODELS,
+  MODEL_CATALOGUE,
   modelRouter,
   normalizeSecretInput,
   sealSecret,
@@ -176,6 +179,18 @@ systemRoutes.get('/', async (c) => {
      * which is a column and a heartbeat change rather than a line here.
      */
     modelRouter: modelRouter(),
+    modelCatalogue: MODEL_CATALOGUE,
+    hiddenModels: HIDDEN_MODELS,
+    /**
+     * Which efforts each model accepts, resolved here rather than sent as a rule for the
+     * browser to re-implement. `ultra` is codex-only and not on every codex model, so a
+     * flat list would be wrong for somebody whichever list it was.
+     */
+    modelEfforts: Object.fromEntries(
+      Object.entries(MODEL_CATALOGUE).flatMap(([runtime, models]) =>
+        models.map((m) => [`${runtime}:${m}`, effortsFor(runtime, m)]),
+      ),
+    ),
     /**
      * Which projects have an API key on this machine — the name and nothing else.
      *

@@ -88,7 +88,18 @@ export const claimedJobSchema = z.object({
   nodeKey: z.string(),
   prompt: z.string(),
   runtime: z.string(),
-  model: z.string(),
+  model: z.string().optional(),
+  /**
+   * How hard to ask the model to think, when the worker said. Absent means "say nothing"
+   * and let the harness decide — not the same as `medium`.
+   */
+  effort: z.string().optional(),
+  /**
+   * Whether this job's container starts the project's stack. Absent means derive it from
+   * whether the job runs in the project's image, which is what every worker did before
+   * the field existed.
+   */
+  services: z.boolean().optional(),
   permissions: z.string(),
   sandbox: z.string(),
   /**

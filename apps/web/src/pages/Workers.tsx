@@ -67,7 +67,7 @@ export function WorkersPage() {
         query,
         row.worker.name,
         row.worker.skillRef,
-        row.worker.modelRole,
+        row.worker.model ?? '',
         row.worker.runtime,
       ) &&
       (runtime === 'all' || row.worker.runtime === runtime) &&
@@ -477,7 +477,15 @@ function WorkerCard({
           </div>
           <div className="muted" style={{ fontSize: 13 }}>
             skill <Link to={`/skills/${row.project.slug}/${w.skillRef}`}>{w.skillRef}</Link> ·
-            model <span className="mono">{w.modelRole}</span>
+            model{' '}
+            <span className="mono">
+              {w.model ?? `${w.runtime} default`}
+            </span>
+            {w.effort ? (
+              <>
+                {' · '}effort <span className="mono">{w.effort}</span>
+              </>
+            ) : null}
           </div>
           {/*
             The gate, on the card, because it was previously visible nowhere at all.
