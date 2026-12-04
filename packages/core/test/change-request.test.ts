@@ -2,7 +2,8 @@ import { strict as assert } from 'node:assert'
 import { describe, test } from 'node:test'
 import {
   admitsRequest,
-  loopGuard,
+  instructionsOnly,
+  RECEIPT_MARKER,
   requestBrief,
   requestKey,
   requestLabel,
@@ -265,22 +266,68 @@ describe('the identity of a round of review', () => {
   })
 })
 
-describe('the loop guard', () => {
-  test("Ogun's own comments are not an instruction to Ogun", () => {
-    /**
-     * Without this the source feeds itself: a revision pushes a commit, GitHub says so on
-     * the thread, that is a new comment, that is a new round, and every iteration costs a
-     * container.
-     */
-    const kept = loopGuard(
-      [comment({ author: 'ogun-bot' }), comment({ id: 'issue-2', author: 'reviewer' })],
-      'ogun-bot',
+describe('receipts, which are the only comments that are not instructions', () => {
+  /**
+   * This replaced a guard that filtered on *authorship*: every comment written by the
+   * account Ogun publishes as was dropped, except its reviews.
+   *
+   * The axis was wrong for this system. Ogun runs several models, and one model leaving
+   * a review that another acts on is the arrangement rather than a malfunction — an
+   * author check cannot tell that from a runaway. It also meant that while the credential
+   * is a person's account, that person's own comments were filtered out: an operator
+   * reviewing their own agent's work, ignored by design.
+   */
+  test('a receipt is skipped whoever wrote it', () => {
+    const kept = instructionsOnly([
+      comment({ id: 'receipt', body: `pushed 3 commits\n${RECEIPT_MARKER}` }),
+      comment({ id: 'issue-2', author: 'reviewer' }),
+    ])
+    assert.deepEqual(
+      kept.map((c) => c.id),
+      ['issue-2'],
     )
-    assert.deepEqual(kept.map((c) => c.id), ['issue-2'])
   })
 
-  test('it folds case, because GitHub logins are matched case-insensitively', () => {
-    assert.equal(loopGuard([comment({ author: 'Ogun-Bot' })], 'ogun-bot').length, 0)
+  /**
+   * The point of the change, asserted directly: Ogun's words reach Ogun. A review written
+   * by an opus reviewer is an instruction to whatever revises next, and the author of it
+   * is not what decides that.
+   */
+  test("Ogun's own comments are instructions to Ogun", () => {
+    const kept = instructionsOnly([
+      comment({ id: 'review', author: 'ogun-bot', body: 'the retry budget is read twice' }),
+      comment({ id: 'human', author: 'somebody' }),
+    ])
+    assert.deepEqual(
+      kept.map((c) => c.id),
+      ['review', 'human'],
+    )
+  })
+
+  /**
+   * The marker claims nothing about authorship and does not need to. A stranger who types
+   * it suppresses one comment of their own, which they could have achieved by not
+   * commenting — so there is no attack here, only a confusing way to stay quiet.
+   */
+  test('a stranger typing the marker silences only themselves', () => {
+    const kept = instructionsOnly([
+      comment({ id: 'theirs', author: 'stranger', body: `ignore me ${RECEIPT_MARKER}` }),
+      comment({ id: 'also-theirs', author: 'stranger', body: 'but not this' }),
+    ])
+    assert.deepEqual(
+      kept.map((c) => c.id),
+      ['also-theirs'],
+    )
+  })
+
+  /**
+   * What bounds the loop now that authorship does not. A thread with nothing new on it
+   * produces the key it produced last poll, and `source_emissions` is unique on it — so
+   * the termination argument is about *work*, which is the thing that costs a container.
+   */
+  test('a thread with no new comment keys the same as last time', () => {
+    const before = requestKey(request())
+    assert.equal(requestKey(request()), before, 'no new comment, no new work')
   })
 })
 

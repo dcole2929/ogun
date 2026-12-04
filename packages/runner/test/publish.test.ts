@@ -1642,3 +1642,30 @@ test('a revision with no label leaves labels alone', async () => {
   assert.deepEqual(calls.unlabelled, [])
   assert.equal(result.warning, undefined)
 })
+
+/**
+ * The pull request says which model wrote it.
+ *
+ * On the body because this is where somebody decides whether to trust the patch, and
+ * "which model wrote this" is part of that judgement — a run on sonnet and a run on opus
+ * are different evidence. Until this line existed, that distinction survived only on a
+ * run detail page nobody opens from a diff.
+ */
+test('the body names the model that wrote the commits', async () => {
+  const { calls, go } = await publishing()
+  const published = await go({ model: 'claude-opus-5-5', runtime: 'claude' })
+  assert.ok(published.pr, published.refused)
+  assert.match(calls.published[0]!.body, /written by `claude-opus-5-5` on `claude`/)
+})
+
+/**
+ * A run whose model resolved to nothing is real — `model: ""` sends no `-m` and lets the
+ * account's own default decide. No line is honest where a guess would not be, so the
+ * body omits it rather than naming what the harness probably picked.
+ */
+test('a run with no model named omits the line rather than guessing', async () => {
+  const { calls, go } = await publishing()
+  const published = await go()
+  assert.ok(published.pr, published.refused)
+  assert.doesNotMatch(calls.published[0]!.body, /written by/)
+})

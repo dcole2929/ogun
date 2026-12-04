@@ -41,6 +41,15 @@ export async function publishReview(input: {
   workerName: string
   runId: string
   /**
+   * The model that read the diff, for the footer. See `reviewComment`.
+   *
+   * This worker *is* the reviewer — a `review-a-pr` run's own model is the one whose
+   * opinion the comment carries — so it is the job's model and not `verify.reviewer`,
+   * which is the model that grades a *modifier's* patch inside its gate.
+   */
+  model?: string
+  runtime?: string
+  /**
    * The outcome **the control plane recorded**, not the one this runner proposed.
    *
    * The gate is the whole reason to read it from there. A reviewer whose document failed
@@ -88,6 +97,8 @@ export async function publishReview(input: {
     max: input.review.maxRounds,
     workerName: input.workerName,
     runId: input.runId,
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.runtime ? { runtime: input.runtime } : {}),
   })
 
   try {

@@ -6,7 +6,7 @@ import {
   admitsReview,
   admitsTicket,
   cycleDefinitionSchema,
-  loopGuard,
+  instructionsOnly,
   remoteNarrowing,
   requestBrief,
   requestFilterOf,
@@ -881,12 +881,16 @@ async function pollChangeRequests(
   }
 
   /**
-   * The loop guard runs before the filter, not after, because `admitsRequest` refuses a
-   * request whose comments are all Ogun's own — and it can only see that if they have
-   * already been removed. Stripping them afterwards would admit a pull request on the
-   * strength of Ogun's own report and then hand an agent an empty review.
+   * Receipts are stripped before the filter, not after, because `admitsRequest` refuses a
+   * request with nothing to act on — and it can only see that if they have already been
+   * removed. Stripping them afterwards would admit a pull request on the strength of
+   * Ogun's own report of what it did and then hand an agent an empty review.
+   *
+   * This used to also drop everything authored by `credential.login`, which is why that
+   * value was fetched at all. It no longer is: agents talking to agents is the system
+   * working, and the comment on `instructionsOnly` has the whole argument.
    */
-  const guarded = seen.map((r) => ({ ...r, comments: loopGuard(r.comments, credential.login) }))
+  const guarded = seen.map((r) => ({ ...r, comments: instructionsOnly(r.comments) }))
 
   /**
    * The mode split, and it is here rather than beside the `kind` split above because

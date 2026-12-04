@@ -4,7 +4,9 @@ import {
   admitsRequest,
   admitsReview,
   isOgunReview,
-  loopGuard,
+  instructionsOnly,
+  isReceipt,
+  RECEIPT_MARKER,
   requestFilterOf,
   requestKey,
   REVIEW_MARKER,
@@ -189,67 +191,69 @@ describe('what makes a review a new round', () => {
   })
 })
 
-describe('the loop guard tells Ogun’s two voices apart', () => {
+describe('Ogun’s two voices, told apart by what they are rather than who wrote them', () => {
   const PUBLISHER_RECEIPT =
     'Revised by `implement` — 2 commits on top of `abc123456789`, the commit the review ' +
-    'was written against.'
+    `was written against.\n\n${RECEIPT_MARKER}`
 
-  test('the publisher’s own “I revised this” is still stripped', () => {
-    const kept = loopGuard(
-      [comment({ id: 'receipt', author: 'ogun-bot', body: PUBLISHER_RECEIPT })],
-      'ogun-bot',
-    )
-    assert.deepEqual(kept, [], 'the publisher’s receipt became an instruction')
+  /**
+   * The rule this replaced was an allowlist on *authorship*: everything Ogun wrote was
+   * silent unless it carried `REVIEW_MARKER`. That is inverted now — everything is heard
+   * unless it carries `RECEIPT_MARKER` — and the inversion is the point.
+   *
+   * An author check cannot tell "an opus reviewer leaving a comment a sonnet implementer
+   * should act on" from "a runaway", because they are the same shape to it. Ogun runs
+   * several models; the first of those is the system working.
+   */
+  test('the publisher’s own “I revised this” is still not an instruction', () => {
+    assert.deepEqual(instructionsOnly([comment({ id: 'r', body: PUBLISHER_RECEIPT })]), [])
   })
 
-  test('a review Ogun wrote survives, because it is addressed to the next revision', () => {
+  test('a review Ogun wrote is an instruction, and now so is everything else it writes', () => {
     const review = comment({
       id: 'review-1',
       author: 'ogun-bot',
       body: `**Review by \`pr-reviewer\`**\n\nthe retry never resets\n\n${REVIEW_MARKER}`,
     })
-    const kept = loopGuard([review], 'ogun-bot')
+    const aside = comment({ id: 'aside', author: 'ogun-bot', body: 'this needs a second look' })
     assert.deepEqual(
-      kept.map((c) => c.id),
-      ['review-1'],
-      'the reviewer was stripped, so nothing can act on what it said',
+      instructionsOnly([review, aside]).map((c) => c.id),
+      ['review-1', 'aside'],
+      'a marker is no longer the price of being heard',
     )
   })
 
-  test('an Ogun comment with no marker is silent, whatever it says', () => {
-    /**
-     * The allowlist property, and the reason the distinction cannot be got wrong by
-     * accident: being heard requires writing the marker, and only `reviewComment` does.
-     * A publisher receipt reworded to look like a review is still silent.
-     */
-    const impostor = comment({
-      id: 'impostor',
-      author: 'ogun-bot',
-      body: '**Review by `implement`** — I revised this and here is what changed.',
-    })
-    assert.deepEqual(loopGuard([impostor], 'ogun-bot'), [])
-  })
-
-  test('it still folds case on the login, and still keeps what strangers write', () => {
-    const kept = loopGuard(
-      [comment({ id: 'theirs', author: 'Someone' }), comment({ id: 'mine', author: 'Ogun-Bot' })],
-      'ogun-bot',
-    )
+  /**
+   * The case the old rule got wrong in the direction nobody noticed. While the credential
+   * is a person's account, `self` was that person — so an operator reviewing their own
+   * agent's pull request was filtered out by design.
+   */
+  test('a human reviewing their own agent’s work is heard', () => {
+    const mine = comment({ id: 'mine', author: 'doug', body: 'this breaks the retry budget' })
     assert.deepEqual(
-      kept.map((c) => c.id),
-      ['theirs'],
+      instructionsOnly([mine]).map((c) => c.id),
+      ['mine'],
     )
   })
 
-  test('a stranger typing the marker gains nothing, because they were already heard', () => {
+  /**
+   * Neither marker is an authenticity claim and neither needs to be. A stranger typing
+   * the receipt marker silences one comment of their own; a stranger typing the review
+   * marker gains nothing, because a stranger was already heard — and the review bound is
+   * counted in `source_emissions`, not in markers on a thread.
+   */
+  test('a stranger gains nothing from either marker', () => {
     const forged = comment({ id: 'forged', author: 'someone', body: `hi ${REVIEW_MARKER}` })
     assert.deepEqual(
-      loopGuard([forged], 'ogun-bot').map((c) => c.id),
+      instructionsOnly([forged]).map((c) => c.id),
       ['forged'],
     )
-    // And the marker buys no review rounds: the bound is counted in the ledger, not here.
     assert.equal(isOgunReview(forged.body), true)
-    assert.equal(admitsReview(filter, request({ comments: [forged] }), { spent: 3, max: 3 }).admitted, false)
+    assert.equal(
+      admitsReview(filter, request({ comments: [forged] }), { spent: 3, max: 3 }).admitted,
+      false,
+      'the bound is the ledger, and nothing a comment says can extend it',
+    )
   })
 })
 
@@ -335,10 +339,40 @@ describe('the comment a review becomes', () => {
   const render = (document: FindingsDocument, round: number, max = 3): string =>
     reviewComment({ document, round, max, workerName: 'pr-reviewer', runId: 'run-1' })
 
-  test('it carries the marker, so the next revision can act on it', () => {
+  test('it carries the review marker, and is not a receipt', () => {
     const body = render({ findings: [finding()] }, 1)
-    assert.equal(isOgunReview(body), true)
-    assert.equal(loopGuard([comment({ author: 'ogun-bot', body })], 'ogun-bot').length, 1)
+    assert.equal(isOgunReview(body), true, 'still identifiable as a review')
+    assert.equal(isReceipt(body), false, 'and never mistaken for a statement of what was done')
+    assert.equal(instructionsOnly([comment({ author: 'ogun-bot', body })]).length, 1)
+  })
+
+  /**
+   * The footer carries the model, because a review is the comment another model may act
+   * on and the weight of the opinion is a fact about its author. "An agent found nothing"
+   * and "opus found nothing" are different evidence.
+   */
+  test('it says which model read the diff', () => {
+    const body = reviewComment({
+      document: { findings: [finding()] },
+      round: 1,
+      max: 3,
+      workerName: 'pr-reviewer',
+      runId: 'run-1',
+      model: 'claude-opus-5-5',
+      runtime: 'claude',
+    })
+    assert.match(body, /reviewed by <code>claude-opus-5-5<\/code>/)
+    assert.match(body, /on <code>claude<\/code>/)
+  })
+
+  /**
+   * A run whose model resolved to nothing is real — `model: ""` sends no `-m` and lets
+   * the account default decide — and no line is honest where a guess would not be.
+   */
+  test('a review with no model named says nothing rather than guessing', () => {
+    const body = render({ findings: [finding()] }, 1)
+    assert.doesNotMatch(body, /reviewed by/)
+    assert.match(body, /run run-1/)
   })
 
   test('it names the worker, the round and the bound', () => {
