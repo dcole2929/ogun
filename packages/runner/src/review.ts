@@ -79,15 +79,30 @@ export const REVIEW_LENS = 'review'
 export const reviewOutputPath = (round: number): string => `.ogun-out/review-${round}.json`
 
 /**
- * Severities that stop a patch.
+ * Severities that stop a patch, and send it back for another round.
  *
- * Not a threshold picked off a ladder — the prompt below *defines* `high` for a patch as
- * "a reason a person should not merge this", so the cut is where the rubric puts it
- * rather than where a constant does. Everything below it is an observation, and
- * observations reach the run timeline instead of the gate: a reviewer that could block on
- * a `medium` would end runs over taste, and taste is what the draft pull request is for.
+ * Not a threshold picked off a ladder — the prompt below *defines* each word for a patch,
+ * so the cut is where the rubric puts it rather than where a constant does.
+ *
+ * **`medium` is on this list, and it used to not be.** The argument for leaving it off
+ * was that a reviewer able to block on a `medium` would end runs over taste, and taste is
+ * what a draft pull request is for. What that missed is where a non-blocking finding
+ * actually goes: nowhere. A passing review triggers no retry, so a `medium` was reported
+ * on the pull request and then nobody — no agent, no round — ever acted on it. "Not worth
+ * stopping for" quietly meant "not worth doing", and the agent that could have fixed it
+ * in the round it was already running had moved on.
+ *
+ * So the line is drawn at *who fixes it*. Anything an agent can act on now, it acts on
+ * now, in the session that is already open with the context already loaded — that is the
+ * cheapest minute this system has. What reaches a human is what is left: taste, naming,
+ * and the things somebody might reasonably disagree about.
+ *
+ * It follows that the review comment on a pull request carries only `low` and `info`, and
+ * that nothing re-acts on it — see `RECEIPT_MARKER` in `publish.ts`. That is not a
+ * loophole in "agents talk to agents"; it is the whole point of this cut. An agent should
+ * not be re-reading a note about a variable name.
  */
-const BLOCKING: ReadonlySet<Severity> = new Set<Severity>(['critical', 'high'])
+const BLOCKING: ReadonlySet<Severity> = new Set<Severity>(['critical', 'high', 'medium'])
 
 export type ReviewOutcome = {
   gate: GateResult
@@ -181,8 +196,9 @@ export function reviewVerdict(raw: string | null): ReviewOutcome {
       detail: [
         observations.length === 0
           ? 'the review of this diff raised nothing that would stop it being published'
-          : `the review of this diff raised ${observations.length} non-blocking ` +
-            'observation(s), none of them a reason to withhold the pull request:',
+          : `the review of this diff raised ${observations.length} minor ` +
+            'observation(s). Anything worth an agent\'s time was fixed before this was ' +
+            'published; what is left is for a person to act on or let go:',
         ...observations.map((f) => `- [${f.severity}] ${f.title}`),
         ...(note ? [`the reviewer also noted: ${note}`] : []),
       ].join('\n'),
@@ -273,13 +289,21 @@ export function reviewPrompt(input: {
     'Severity here grades **this patch**, not the codebase, and two of the values decide',
     'the run:',
     '',
-    '- `critical` or `high` — a reason a person should not merge this. The patch is',
-    '  refused, no pull request is opened, and the agent that wrote it gets one more',
-    '  round with your words verbatim. Use it when you can name what is wrong and what',
-    '  would fix it.',
-    '- `medium`, `low`, `info` — worth saying, not worth stopping for. These are recorded',
-    '  on the run for the person who reads the draft. Taste, naming, and things you would',
-    '  have done differently belong here.',
+    '- `critical`, `high` or `medium` — something you can name that should be different,',
+    '  and you can say what would fix it. The patch is refused, no pull request is opened,',
+    '  and the agent that wrote it gets one more round with your words verbatim.',
+    '',
+    '  Use `medium` freely. It is not a lesser verdict that gets filed somewhere: it is',
+    '  the same instruction, and the agent is still in the session that wrote the code,',
+    '  with the context loaded. A thing worth fixing is cheapest to fix now and nobody',
+    '  else is coming.',
+    '',
+    '- `low` or `info` — worth saying, not worth anybody doing. These go on the pull',
+    '  request for the person who reads it, and no agent acts on them. Taste, naming, and',
+    '  things you would have done differently belong here.',
+    '',
+    '  The test for this pile is whether you would be comfortable if nothing ever',
+    '  happened about it, because that is what happens.',
     '',
     'Cite real files and real lines; every citation you write is checked against the tree.',
     'Fingerprints are `<area>/<surface>/<invariant>/<technique>`, lowercase kebab-case.',

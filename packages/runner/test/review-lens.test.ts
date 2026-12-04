@@ -55,20 +55,45 @@ test('a review with no verdict is a refusal, and it is not one a round can repai
 })
 
 /**
- * `critical` and `high` stop a patch; nothing else does.
+ * `critical`, `high` and `medium` stop a patch. `low` and `info` do not.
  *
- * The cut is where it is because the prompt defines `high` for a patch as "a reason a
- * person should not merge this" — so a reviewer blocking on a `medium` would be ending
- * runs over taste, and taste is what a draft pull request is for.
+ * `medium` moved onto this list, and the reason is where a non-blocking finding actually
+ * went: nowhere. A passing review triggers no retry, so a `medium` was reported on the
+ * pull request and no agent and no round ever acted on it — "not worth stopping for"
+ * quietly meant "not worth doing", while the agent that could have fixed it was still in
+ * the session with the context loaded.
+ *
+ * So the cut is now about *who fixes it*. Anything an agent can act on, it acts on in the
+ * round already running. What reaches a human is what is left: taste and naming.
  */
-test('a high finding refuses the patch and a medium one does not', () => {
-  const refused = reviewVerdict(doc([finding()]))
-  assert.equal(refused.gate.passed, false)
-  assert.equal(refused.review?.ran, true)
+test('critical, high and medium all refuse the patch', () => {
+  for (const severity of ['critical', 'high', 'medium'] as const) {
+    const refused = reviewVerdict(doc([finding({ severity })]))
+    assert.equal(refused.gate.passed, false, `${severity} should refuse`)
+    assert.equal(refused.review?.ran, true)
+  }
+})
 
-  const passed = reviewVerdict(doc([finding({ severity: 'medium' })]))
-  assert.equal(passed.gate.passed, true)
-  assert.equal(passed.review?.ran, true)
+test('low and info are observations, and let the patch through', () => {
+  for (const severity of ['low', 'info'] as const) {
+    const passed = reviewVerdict(doc([finding({ severity })]))
+    assert.equal(passed.gate.passed, true, `${severity} should not refuse`)
+    assert.equal(passed.review?.ran, true)
+  }
+})
+
+/**
+ * The pair that matters, stated together: everything an agent is asked to fix refuses,
+ * and everything that reaches a pull request does not. A severity that did both, or
+ * neither, would be one nobody could act on.
+ */
+test('every severity either sends the patch back or reaches a human, never both', () => {
+  for (const severity of ['critical', 'high', 'medium', 'low', 'info'] as const) {
+    const { gate } = reviewVerdict(doc([finding({ severity })]))
+    const refused = gate.passed === false
+    const reachesHuman = gate.passed === true && (gate.detail ?? '').includes(severity)
+    assert.notEqual(refused, reachesHuman, `${severity} must do exactly one of the two`)
+  }
 })
 
 /**
@@ -91,8 +116,8 @@ test('a refusal quotes the review rather than summarising it', () => {
  * A pass that says what was read.
  *
  * `executeJob` notes every gate that passed *with a detail* onto the run timeline, so
- * this string is the whole of what a non-blocking observation is worth — the alternative
- * is that the reviewer's medium-severity notes are disposed of with the container. It is
+ * this string is the whole of what a minor observation is worth — the alternative is that
+ * the reviewer's `low` notes are disposed of with the container. It is
  * also how "the reviewer read it and had nothing to say" stays distinguishable from "the
  * reviewer had three reservations and none of them blocked" (principle 6).
  */
@@ -103,7 +128,12 @@ test('a passing review reports what it saw, rather than passing silently', () =>
 
   const noisy = reviewVerdict(doc([finding({ severity: 'low' })]))
   assert.equal(noisy.gate.passed, true)
-  assert.match(noisy.gate.detail ?? '', /1 non-blocking observation/)
+  assert.match(noisy.gate.detail ?? '', /1 minor observation/)
+  assert.match(
+    noisy.gate.detail ?? '',
+    /for a person to act on or let go/,
+    'a reader has to be told nothing else is coming, or they will assume something is',
+  )
   assert.match(noisy.gate.detail ?? '', /also renames four unrelated helpers/)
 })
 

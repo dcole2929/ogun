@@ -1623,16 +1623,20 @@ function reviewComment(detail: string): string {
      * A receipt, and this is the one of the three that is genuinely arguable.
      *
      * It is a review by content — findings, severities, a judgement — so the new rule
-     * would hear it, and a poll would turn it into a revision round. What makes it a
-     * receipt instead is *when* it is written: the lens that produced these findings
-     * already ran inside the session, and the draft was already revised against them
-     * before this comment existed. Acting on it again would redo work that has been done
-     * and bill a container for it.
+     * would hear it, and a poll would turn it into a revision round.
      *
-     * The non-blocking observations listed here were, by definition, judged not worth
-     * withholding the patch for. A later revision fixing them is a reasonable thing to
-     * want, and if it is wanted this marker is the only line to remove — the round bound
-     * in `admitsReview` already governs what would follow.
+     * What makes it a receipt is what is left in it. `BLOCKING` in `review.ts` now
+     * includes `medium`, so everything an agent could usefully act on refused the patch
+     * and was fixed in the round that was already open, before any pull request existed.
+     * What reaches this comment is `low` and `info`: taste, naming, things somebody might
+     * reasonably disagree about. An agent re-reading a note about a variable name, in a
+     * fresh container, is not agents talking to agents — it is a loop with a rationale.
+     *
+     * This was briefly the other way round, and the error is worth recording because it
+     * was invisible: a `medium` used to pass the gate, reach this comment, and be acted
+     * on by nobody, because no retry fires on a passing review. "Not worth stopping for"
+     * had quietly become "not worth doing". The fix was to move the cut, not to make
+     * this comment actionable.
      *
      * Note what this is *not*: it is not the old rule returning. The old rule silenced
      * this comment because of who wrote it, and silenced a human's comments with it. This
