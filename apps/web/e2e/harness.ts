@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { chromium, type Browser, type Page } from 'playwright'
 import {
@@ -24,6 +24,58 @@ const TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 }
 
+/** The build inputs: everything vite reads to produce `dist`. */
+const SOURCES_OF_DIST = ['src', 'public', 'index.html', 'vite.config.ts', 'package.json'].map(
+  (entry) => new URL(`../${entry}`, import.meta.url).pathname,
+)
+
+/** The newest mtime at `path`, walking into it if it is a directory. */
+async function newestMtime(path: string): Promise<number> {
+  const info = await stat(path).catch(() => null)
+  if (!info) return 0
+  if (!info.isDirectory()) return info.mtimeMs
+  const names = await readdir(path, { recursive: true })
+  const times = await Promise.all(
+    names.map(async (name) => (await stat(join(path, name)).catch(() => null))?.mtimeMs ?? 0),
+  )
+  return Math.max(info.mtimeMs, ...times)
+}
+
+/**
+ * Refuse to run against a bundle that is missing, or older than the app it is built from.
+ *
+ * These tests serve `dist` while importing `fixtures.ts` live off disk, so the two halves
+ * can disagree: a stale `dist` means an old app is being asked current questions. The
+ * failures that come out of that name product features — "the pull request link in a row
+ * is not swallowed by the row", "a failed row offers to run it again" — so they read as
+ * three unrelated UI bugs rather than as one missing build step, and the bundle is
+ * gitignored, so stashing, switching branches and pulling all leave it in place. That is
+ * a day lost to bisecting an app that was never rebuilt; it has happened.
+ *
+ * Only `pnpm test:e2e` and `pnpm screenshots` build first. Running `node --test
+ * apps/web/e2e/*.test.ts` by hand — which is what anybody does to iterate on one test —
+ * does not, which is the whole of how `dist` goes stale under a passing-looking command.
+ *
+ * A `git checkout` touches source mtimes without changing their contents, so this can ask
+ * for a build that would be a no-op. That costs a second; the alternative costs an
+ * afternoon and ends in a bug report against code that is fine.
+ */
+async function requireFreshBundle(): Promise<void> {
+  const built = await stat(join(DIST, 'index.html')).catch(() => null)
+  const build = 'pnpm --filter @ogun/web build'
+  if (!built) {
+    throw new Error(
+      `apps/web/dist is not built, and these tests serve it rather than a dev server. Run \`${build}\` (or \`pnpm test:e2e\`, which builds first).`,
+    )
+  }
+  const newest = Math.max(...(await Promise.all(SOURCES_OF_DIST.map(newestMtime))))
+  if (newest > built.mtimeMs) {
+    throw new Error(
+      `apps/web/dist is older than apps/web/src, so these tests would be asking a stale app the current fixtures' questions and failing as though the app were broken. Run \`${build}\` (or \`pnpm test:e2e\`, which builds first).`,
+    )
+  }
+}
+
 /**
  * Serves the built bundle — the same files `ogun server` serves — so these tests exercise
  * what ships rather than a dev-mode approximation of it.
@@ -32,6 +84,8 @@ const TYPES: Record<string, string> = {
  * reload on /workers has to reach it. That is also what hono does in production.
  */
 export async function serveDist(): Promise<{ url: string; stop: () => Promise<void> }> {
+  await requireFreshBundle()
+
   const server: Server = createServer(async (req, res) => {
     const path = (req.url ?? '/').split('?')[0] ?? '/'
     // normalize() before joining, so a `..` in a request cannot walk out of dist.
