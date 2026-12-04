@@ -99,9 +99,10 @@ rule triage works under: noticing is not finding.
 They are the only reader. Not the planner, who never sees it; not the operator, who will
 read it once if a pull request surprises them.
 
-On a **decline**, the reason is the entire product of this run and almost certainly the last
-thing that will ever happen to this ticket — nothing writes back to the tracker, and the
-same ticket is never emitted twice. So write the sentence that lets them fix it:
+On a **decline** they read it *on the ticket*, because that is where you post it — so this
+is not a note on a run page that somebody might find, it is a reply arriving where they
+filed. The same ticket is never emitted twice, so it is also the last thing this factory
+will do about it. Write the sentence that lets them fix it:
 
 - Name the ground in the ticket's own terms, not by number. "It asks for the export to be
   faster and never says what fast enough would be" — not "declined: unmeasurable".

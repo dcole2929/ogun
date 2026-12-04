@@ -260,10 +260,18 @@ export const workerSchema = z.object({
    *  2. the gateway will splice this project's real credential into requests to them;
    *  3. the container is told the connection exists, and given a placeholder.
    *
+   * The credential spliced in is the project's whole grant, and that grant can write:
+   * `comments:create` and `issues:create` (ADR-0014). So a worker with this field can
+   * comment on any ticket and move any card in any team the grant reaches — which is the
+   * point for a `scope-a-ticket` that owes the filer a reason, and is why the field stays
+   * one line per worker rather than a standing allowlist. There is no per-team or
+   * per-ticket scope on a Linear access token, so what bounds this is which workers
+   * declare it.
+   *
    * What it does **not** grant is any part of ticket selection. `admitsTicket` runs
    * host-side and returns a brand a sandbox cannot mint, so a skill with this field can
-   * read a ticket it was already given and cannot choose which tickets Ogun works on. See
-   * `src/connections.ts`.
+   * read and answer a ticket it was already given and cannot choose which tickets Ogun
+   * works on. See `src/connections.ts`.
    */
   connections: z.array(z.enum(CONNECTED_APPS)).min(1).optional(),
   /**
