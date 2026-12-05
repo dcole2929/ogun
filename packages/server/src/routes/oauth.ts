@@ -2,7 +2,9 @@ import { Hono } from 'hono'
 import { randomBytes } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import {
+  ApplicationInUse,
   authorizationUrl,
+  clearApplication,
   connectWithAppToken,
   disconnectProject,
   exchangeCode,
@@ -1094,6 +1096,58 @@ oauthRoutes.get('/applications', async (c) => {
           },
     ),
   })
+})
+
+/**
+ * `DELETE /api/oauth/applications/:name` — remove an application no project connects
+ * through.
+ *
+ * ### Why this is not the disconnect route under another name
+ *
+ * `DELETE /linear/:project` removes a *connection*: it revokes the token at Linear, drops
+ * the grant, removes the personal key, and takes the application with it when that project
+ * was the last one using it. That is still the way an application leaves this machine, and
+ * this route deliberately does none of it. It exists for the one state that route cannot
+ * reach: an application with **no grant pointing at it at all**, which has no project to
+ * disconnect. Those are real — `ogun disconnect --keep-application` leaves one for GitHub,
+ * where a private key with no installation token beside it mints nothing, and a hand-edited
+ * config.json leaves one too — and nothing in this product, CLI included, could remove one.
+ * The listing above renders that row as "nothing — no project connects through it", so the
+ * page was naming a credential sitting on disk for no reason and offering no way to be rid
+ * of it.
+ *
+ * **It refuses while a grant still points at it**, and the refusal is `clearApplication`'s
+ * own rather than a check copied here: there is no window between asking who uses it and
+ * acting, and no second implementation of "who is still using this" to drift from the one
+ * the disconnect consults. The error names the projects because that list is the decision —
+ * each of them is a `disconnect`, which revokes a token where this route has none to revoke.
+ *
+ * **No transport gate**, for the reason the disconnect gives: the gate is about what a
+ * request *carries*, and this one carries a name in a path and nothing towards the network.
+ * Gating it would refuse a remote operator the removal of a credential they can see.
+ */
+oauthRoutes.delete('/applications/:name', async (c) => {
+  const name = c.req.param('name')
+  try {
+    // `removed: false` is "there was no such application", which is a different answer from
+    // "it is gone now" all the way out to the browser — the answer a stale page gets when
+    // somebody else removed it first, and not something to render as a success.
+    return c.json({ removed: await clearApplication(name) })
+  } catch (err) {
+    if (!(err instanceof ApplicationInUse)) throw err
+    return c.json(
+      {
+        error:
+          `"${name}" is still what ${err.usedBy.join(', ')} ` +
+          `${err.usedBy.length === 1 ? 'connects' : 'connect'} with, so removing it would ` +
+          `${err.usedBy.length === 1 ? 'take that project' : 'take those projects'} offline ` +
+          'without revoking anything. Disconnect them first — the last one takes the ' +
+          'application with it.',
+        usedBy: err.usedBy,
+      },
+      409,
+    )
+  }
 })
 
 /**

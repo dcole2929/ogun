@@ -1642,6 +1642,44 @@ test('an unreadable application is shown rather than hidden', () => {
   })
   assert.match(html, /github:broken/)
   assert.match(html, /unreadable/)
+  /**
+   * And who it has stopped working for.
+   *
+   * This fixture always had a user — the assertion did not, and the cell rendered the
+   * badge *instead of* the list, so the row said a credential was corrupt and went silent
+   * about which project had broken. That is the one combination where the column matters
+   * most: an application this build cannot parse is one nobody connected through it can
+   * authenticate with.
+   */
+  assert.match(html, /heirchive-api/, 'an unreadable application still says who depends on it')
+  assert.match(html, /cannot authenticate/)
+})
+
+/**
+ * The other half of the same state, which reads oppositely and must not be confused with
+ * it: an unreadable application that nothing uses is the one case where removing it costs
+ * nobody anything.
+ */
+test('an unreadable application nothing uses says so, so it can be removed without fear', () => {
+  const html = render(<SettingsPage />, (qc) => {
+    qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: ['linear'] }))
+    qc.setQueryData(['linearOauth'], linearOauth())
+    qc.setQueryData(['applications'], {
+      applications: [
+        {
+          name: 'github:orphan',
+          provider: null,
+          method: null,
+          identifiesAs: null,
+          usedBy: [],
+          malformed: 'appId is missing or not a string',
+        },
+      ],
+    })
+  })
+  assert.match(html, /unreadable/)
+  assert.match(html, /no project connects through it/)
+  assert.doesNotMatch(html, /cannot authenticate/, 'nothing is broken by it, because nothing uses it')
 })
 
 /**

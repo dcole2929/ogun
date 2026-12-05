@@ -2,7 +2,9 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { open, reroute, settle } from './harness.ts'
 import {
   ALL_CLEAR,
+  APPLICATIONS_WITH_AN_ORPHAN,
   COVERAGE,
+  LINEAR_CONNECTED,
   LINEAR_OPTIONS_UNREACHABLE,
   QUEUE_UNMATCHED,
   RERUN_PRESSED,
@@ -451,9 +453,14 @@ const SHOTS: Shot[] = [
       // `scrollIntoView`, not `scrollIntoViewIfNeeded`: the heading starts one pixel inside
       // the viewport, so "if needed" is a no-op and the shot is of the page's top.
       // `instant` because a smooth scroll is a shutter that falls mid-animation.
+      // "Default models" since the roles were removed. It read 'Model router' until this
+      // shot was looked at beside the page: an `h2` that matches nothing makes
+      // `scrollIntoView` a no-op on `undefined`, so the shot silently became a picture of
+      // the top of Settings — a scroll target that goes stale fails by photographing the
+      // wrong thing rather than by throwing.
       await page.evaluate(() => {
         const heading = [...document.querySelectorAll('h2')].find(
-          (h) => h.textContent === 'Model router',
+          (h) => h.textContent === 'Default models',
         )
         heading?.scrollIntoView({ block: 'start', behavior: 'instant' })
       })
@@ -489,31 +496,75 @@ const SHOTS: Shot[] = [
        */
       const link = page.locator('.link-project button:not([disabled])')
       await link.first().waitFor({ timeout: 5_000 })
+
+      /**
+       * And the removal, with its confirmation open — because the button alone is the
+       * uninteresting half. What a reviewer has to check is that the two rows are offered
+       * *different* exits: the orphan says what goes and that nothing holds a token from
+       * it, and the one with a user is told which act removes it instead of being given a
+       * button the server would refuse. Pressed here rather than left to the eye for the
+       * reason above: an unpressed row photographs as a page with no answer on it.
+       */
+      await page
+        .locator('table:has(th:text-is("Application")) tbody tr')
+        .filter({ hasText: 'legacy-bot' })
+        .first()
+        .getByRole('button', { name: 'Remove' })
+        .click()
     },
     routes: {
-      '/api/oauth/applications': {
-        applications: [
-          {
-            name: 'heirchive',
-            provider: 'github',
-            method: 'app',
-            identifiesAs: 'App 000000',
-            // Not every project, so the row has one left to offer.
-            usedBy: ['heirchive-api'],
-            malformed: null,
-          },
-          {
-            name: 'linear',
-            provider: 'linear',
-            method: 'client_secret_post',
-            identifiesAs: 'Client 0000…0000',
-            usedBy: ['heirchive-api'],
-            malformed: null,
-          },
-        ],
-      },
+      '/api/oauth/applications': APPLICATIONS_WITH_AN_ORPHAN,
     },
     fullPage: true,
+  },
+  /**
+   * What a disconnect says afterwards, which is the sentence this change exists for.
+   *
+   * The row it was about is gone by then, and for a shared application the credential it
+   * authenticated with is *not* — so a page that showed only the empty table said "that is
+   * removed" about a client id and secret still on the disk serving another project. The
+   * fixture answers with the awkward case on purpose: a revoke Linear did not confirm, an
+   * API key that did go, and an application kept for `ogun`. A shot of the happy path would
+   * photograph a sentence nobody needs to read.
+   *
+   * The row is still in the frame, which it would not be against a real server: the refetch
+   * the disconnect triggers is answered by the same fixture. The sentence under it is the
+   * subject either way, and it is the half that has to survive the row going.
+   */
+  {
+    name: 'settings-disconnected',
+    path: '/settings',
+    routes: { '/api/oauth/linear': LINEAR_CONNECTED },
+    act: async (page) => {
+      // Registered inside `act`, so it is added after the harness's handler and therefore
+      // matched first; the harness has no body for a DELETE and would answer 404.
+      await page.route('**/api/oauth/linear/*', async (route) => {
+        if (route.request().method() !== 'DELETE') return route.fallback()
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            removed: true,
+            revoked: false,
+            apiKeyRemoved: true,
+            applicationForgotten: false,
+            applicationSharedWith: ['ogun'],
+          }),
+        })
+      })
+
+      const card = page.locator('.card').filter({ hasText: 'Redirect callback URL' }).first()
+      const row = card.locator('tbody tr').filter({ hasText: 'heirchive-api' }).first()
+      await row.getByRole('button', { name: 'Disconnect' }).click()
+      await row.getByRole('button', { name: 'Disconnect' }).click()
+      // The subject of the shot, waited for rather than assumed: a shutter that falls
+      // before the answer lands photographs the page that was already there.
+      await card.getByText(/The application is kept/).waitFor({ timeout: 5_000 })
+      await page.evaluate(() => {
+        const heading = [...document.querySelectorAll('h2')].find((h) => h.textContent === 'Linear')
+        heading?.scrollIntoView({ block: 'start', behavior: 'instant' })
+      })
+    },
   },
   /**
    * The GitHub App form, open.

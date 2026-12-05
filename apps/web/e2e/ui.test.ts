@@ -4,6 +4,8 @@ import type { Page } from 'playwright'
 import { open, reroute, settle, type Harness } from './harness.ts'
 import {
   ALL_CLEAR,
+  APPLICATIONS_WITH_AN_ORPHAN,
+  LINEAR_CONNECTED,
   RERUN_PRESSED,
   RUN_FAILED,
   RUN_PUBLISHED,
@@ -777,6 +779,136 @@ describe('linking a project to an application that is already registered', () =>
     assert.equal(posted.length, 1, `expected one link request, got ${posted.length}`)
     assert.match(posted[0]?.url ?? '', /\/api\/oauth\/github\/link\/ogun$/)
     assert.deepEqual(JSON.parse(posted[0]?.body ?? '{}'), { application: 'heirchive' })
+  })
+})
+
+/**
+ * The way *out*, which was a terminal.
+ *
+ * This page could register an application and could not remove one, so the only way to
+ * undo something done in the browser was to find a shell and run `ogun disconnect linear`
+ * — and for an application no project connects through, not even that: `disconnect` acts
+ * from a project and that one has none, which is why removing it needed a route of its own.
+ *
+ * Both halves are interactions after a press, which is why they are here rather than in
+ * `render.test.tsx`: a first paint shows neither the confirmation nor what the server said.
+ */
+describe('removing a credential from the browser', () => {
+  let h: Harness
+  /** The DELETEs the page sent, so "it removes" means a request and not a cleared row. */
+  let removals: string[]
+  let disconnects: string[]
+
+  before(async () => {
+    removals = []
+    disconnects = []
+    h = await open('/settings', {
+      '/api/system': SYSTEM,
+      '/api/oauth/applications': APPLICATIONS_WITH_AN_ORPHAN,
+      '/api/oauth/linear': LINEAR_CONNECTED,
+    })
+    await h.page.route('**/api/oauth/applications/*', async (route) => {
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      removals.push(route.request().url())
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: '{"removed":true}',
+      })
+    })
+    /**
+     * The disconnect answers with a **kept** application, which is the case the page had no
+     * way to report: the grant goes, another project still mints tokens from the same client
+     * id and secret, so they stay on the machine. `revoked: false` rides along because it is
+     * the other fact that needs following up and the two share one sentence.
+     */
+    await h.page.route('**/api/oauth/linear/*', async (route) => {
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      disconnects.push(route.request().url())
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          removed: true,
+          revoked: false,
+          apiKeyRemoved: true,
+          applicationForgotten: false,
+          applicationSharedWith: ['ogun'],
+        }),
+      })
+    })
+    await settle(h.page)
+  })
+  after(() => h.stop())
+
+  const applications = (page: Page) => page.locator('table:has(th:text-is("Application"))')
+
+  /**
+   * Two presses, not one. Removing this reaches nothing outside the machine — there is no
+   * token minted from it, so there is nothing to revoke — but it is still a credential
+   * leaving a disk with no undo, and the project-secrets table beside it asks the same.
+   */
+  test('an application nothing connects through is removed, after a confirmation', async () => {
+    const { page } = h
+    const row = applications(page).locator('tbody tr').filter({ hasText: 'legacy-bot' }).first()
+
+    await row.getByRole('button', { name: 'Remove' }).click()
+    assert.match(
+      (await row.textContent()) ?? '',
+      /nothing holds a token from them/,
+      'the confirmation says what does and does not happen',
+    )
+
+    await row.getByRole('button', { name: 'Remove' }).click()
+    await settle(page)
+    assert.equal(removals.length, 1, `expected one removal, got ${removals.length}`)
+    assert.match(removals[0] ?? '', /\/api\/oauth\/applications\/legacy-bot$/)
+  })
+
+  /**
+   * And a row with users offers no button at all. The server refuses that removal — its
+   * sentence is rendered, for the tab whose listing predates a second project connecting —
+   * but a button certain to be refused is a trap, so the row says which act removes it
+   * instead. For Linear that act is in the table below; it revokes a token on the way out,
+   * which the removal here never does.
+   */
+  test('an application still in use offers no removal, and names the act that does it', async () => {
+    const { page } = h
+    const row = applications(page).locator('tbody tr').filter({ hasText: 'linear:acme' }).first()
+    assert.equal(
+      await row.getByRole('button', { name: 'Remove' }).count(),
+      0,
+      'a removal the server would refuse was offered anyway',
+    )
+    assert.match((await row.textContent()) ?? '', /disconnect those projects below/)
+  })
+
+  /**
+   * The disconnect, and the half of its answer this page used to throw away.
+   *
+   * The row disappearing is not the answer: the server reports whether Linear accepted the
+   * revoke and whether the client id and secret went or were kept for another project, and
+   * a page that showed the same vanishing row either way told the comfortable half of the
+   * truth. Both facts are asserted by the words an operator has to read, because that is
+   * the whole of what was missing.
+   */
+  test('a disconnect says what it did, naming the projects a kept application serves', async () => {
+    const { page } = h
+    const card = page.locator('.card').filter({ hasText: 'Redirect callback URL' }).first()
+    const row = card.locator('tbody tr').filter({ hasText: 'heirchive-api' }).first()
+
+    await row.getByRole('button', { name: 'Disconnect' }).click()
+    await row.getByRole('button', { name: 'Disconnect' }).click()
+    await settle(page)
+
+    assert.equal(disconnects.length, 1, `expected one disconnect, got ${disconnects.length}`)
+    assert.match(disconnects[0] ?? '', /\/api\/oauth\/linear\/heirchive-api$/)
+
+    const said = (await card.textContent()) ?? ''
+    assert.match(said, /heirchive-api is disconnected/)
+    assert.match(said, /The application is kept: ogun still connects through it/)
+    assert.match(said, /Linear did not confirm the revoke/)
+    assert.match(said, /personal API key went too/)
   })
 })
 

@@ -769,6 +769,25 @@ function Applications() {
     queryFn: api.applications,
   })
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects })
+  const [confirming, setConfirming] = useState<string | null>(null)
+
+  /**
+   * Removing an application nothing connects through — the one credential on this page
+   * that no disconnect can reach, because it has no project to disconnect.
+   *
+   * Deliberately *not* offered for a row that has users. A disconnect is what removes
+   * those, and it revokes a token on the way out where this does not; a button here that
+   * the server is certain to refuse would be a trap. The server refuses anyway, and its
+   * sentence is rendered below the table — which is the answer a tab that has been open
+   * since before somebody connected a second project gets.
+   */
+  const remove = useMutation({
+    mutationFn: (name: string) => api.removeApplication(name),
+    onSuccess: () => {
+      setConfirming(null)
+      void qc.invalidateQueries({ queryKey: ['applications'] })
+    },
+  })
 
   if (isLoading) return <div className="card">loading…</div>
   const rows = data?.applications ?? []
@@ -793,6 +812,7 @@ function Applications() {
             <th>Provider</th>
             <th>Identifies as</th>
             <th>Used by</th>
+            <th />
           </tr>
         </thead>
         <tbody>
@@ -810,14 +830,39 @@ function Applications() {
                  * sitting on disk for no reason, and one used by four projects is four
                  * things that change when it is rotated — neither was visible before.
                  */}
-                {a.malformed !== null ? (
+                {/**
+                 * Unreadable and in-use are not alternatives, and rendering them as a
+                 * ternary made the worse case say less.
+                 *
+                 * An application this build cannot parse is one no project connected
+                 * through it can authenticate with — so an unreadable application *with*
+                 * users is three broken projects, and the row said only "unreadable"
+                 * while the column meant to answer "who depends on this" went blank.
+                 * Somebody looking at a dead integration learned that a credential was
+                 * corrupt and not which of their projects had stopped working.
+                 *
+                 * So the badge is a badge and the list is still the list. They stack.
+                 */}
+                {a.malformed !== null && (
                   <span className="pill red" title={a.malformed}>
                     unreadable
                   </span>
-                ) : a.usedBy.length === 0 ? (
-                  <span className="muted">nothing — no project connects through it</span>
+                )}
+                {a.usedBy.length === 0 ? (
+                  <span className="muted">
+                    {a.malformed !== null
+                      ? // Said even here. An unreadable application nothing uses is the
+                        // one case where removing it costs nothing, and a reader who
+                        // cannot tell it apart from the in-use kind will not risk it.
+                        ' — and no project connects through it'
+                      : 'nothing — no project connects through it'}
+                  </span>
                 ) : (
-                  a.usedBy.join(', ')
+                  <span className={a.malformed !== null ? 'error' : undefined}>
+                    {a.malformed !== null ? ' — in use by ' : ''}
+                    {a.usedBy.join(', ')}
+                    {a.malformed !== null ? ', which cannot authenticate through it' : ''}
+                  </span>
                 )}
                 {/**
                  * The way back in. `disconnect` takes a project's row off this page, and
@@ -844,10 +889,65 @@ function Applications() {
                   />
                 ) : null}
               </td>
+              <td style={{ textAlign: 'right' }}>
+                {/**
+                 * The way *out*. Creating one of these has been possible from the browser
+                 * since the card existed; removing one was a terminal, and for an
+                 * application nothing connects through it was not even that — no command
+                 * removes one, because `disconnect` works from a project and this has none.
+                 *
+                 * So the button is offered on exactly the row the column beside it calls
+                 * "nothing — no project connects through it". A row with users is removed by
+                 * disconnecting them, which revokes a token where this does not, and the
+                 * sentence says which path that is rather than offering a button the server
+                 * would refuse.
+                 */}
+                {a.usedBy.length > 0 ? (
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    {a.provider === 'linear' ? (
+                      'in use — disconnect those projects below, and the last one takes it with it'
+                    ) : (
+                      <>
+                        in use —{' '}
+                        <span className="mono">
+                          ogun disconnect {a.provider ?? '<integration>'} --project{' '}
+                          {a.usedBy[0]}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                ) : confirming === a.name ? (
+                  <span className="row" style={{ justifyContent: 'flex-end' }}>
+                    {/* What goes, and what does not: there is no grant here, so there is no
+                        token anywhere to revoke and nothing to tell the provider. The
+                        registration at the provider outlives this and is removed there. */}
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      its credentials go from this machine — nothing holds a token from them.
+                      Sure?
+                    </span>
+                    <button
+                      className="danger"
+                      disabled={remove.isPending}
+                      onClick={() => remove.mutate(a.name)}
+                    >
+                      Remove
+                    </button>
+                    <button onClick={() => setConfirming(null)}>Cancel</button>
+                  </span>
+                ) : (
+                  <button className="danger" onClick={() => setConfirming(a.name)}>
+                    Remove
+                  </button>
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
+      {/* The refusal worth rendering: a page whose listing predates somebody connecting a
+          second project would otherwise show a removal that quietly did nothing. The
+          server's sentence names the projects still using it. */}
+      {remove.error && <p className="error">{String(remove.error)}</p>}
     </div>
   )
 }
@@ -1210,11 +1310,37 @@ function LinearConnection() {
     },
   })
 
+  /**
+   * Disconnect, and then **say what actually happened**.
+   *
+   * The row vanishing is not the answer. The server reports four separate facts — whether
+   * anything was there, whether Linear accepted the revoke, whether a personal API key went
+   * too, and whether the client id and secret went or were kept because another project
+   * still connects through the same application — and this page used to discard all of
+   * them. So the same disappearing row stood for "every credential is gone" and for "the
+   * grant is gone and a client secret that mints tokens is still on the disk serving two
+   * other projects", which is the half-truth somebody removing a credential least needs.
+   *
+   * Held in state rather than read off `disconnect.data`, because the acknowledgement has
+   * to outlive the refetch that removes the row it was about — and the project it names has
+   * to be the one that was pressed, not whatever the form happens to be pointing at.
+   */
+  const [disconnected, setDisconnected] = useState<
+    (Awaited<ReturnType<typeof api.disconnectLinear>> & { project: string }) | null
+  >(null)
+
   const disconnect = useMutation({
     mutationFn: (slug: string) => api.disconnectLinear(slug),
-    onSuccess: () => {
+    onSuccess: (result, slug) => {
       setConfirming(null)
+      setDisconnected({ ...result, project: slug })
       void qc.invalidateQueries({ queryKey: ['linearOauth'] })
+      // The two listings this also changes. The application above goes with the grant when
+      // nothing else uses it, and the personal key is removed from the project-secrets
+      // table in `GET /api/system` — both of which stayed on screen until a reload,
+      // claiming a credential this request had just removed.
+      void qc.invalidateQueries({ queryKey: ['applications'] })
+      void qc.invalidateQueries({ queryKey: ['system'] })
     },
   })
 
@@ -1357,9 +1483,16 @@ function LinearConnection() {
                           secret with it: under the app-token grant those two ARE the
                           credential, so leaving them would be a disconnection the next
                           poll undoes. */}
+                      {/* "unless another project still uses it" is not a hedge: the
+                          application is shared now, and a disconnect that cascaded would
+                          take four working projects offline to satisfy one pressed on the
+                          wrong row. Which way it went is said afterwards, below the
+                          table — promising unconditionally that the pair goes would be a
+                          promise this button cannot keep. */}
                       <span className="muted" style={{ fontSize: 12 }}>
-                        every credential for this project goes, client id and secret
-                        included — the next poll authenticates with nothing. Sure?
+                        every credential this project has goes, and the client id and secret
+                        with them unless another project still connects through the same
+                        application — the next poll authenticates with nothing. Sure?
                       </span>
                       <button
                         className="danger"
@@ -1384,6 +1517,25 @@ function LinearConnection() {
       {connectApp.error && <p className="error">{String(connectApp.error)}</p>}
       {consent.error && <p className="error">{String(consent.error)}</p>}
       {disconnect.error && <p className="error">{String(disconnect.error)}</p>}
+
+      {/* Outside the table on purpose: the row it is about is gone by the time this
+          renders, which is the whole reason it has to exist somewhere else. `error` tone
+          when a credential is still live somewhere — a revoke Linear did not confirm, or
+          an application kept for another project — because both are things to follow up
+          rather than things that went to plan. */}
+      {disconnected && (
+        <p
+          className={
+            disconnected.removed && disconnected.revoked && !disconnected.applicationSharedWith
+              ? 'muted'
+              : 'error'
+          }
+          style={{ fontSize: 13 }}
+        >
+          {disconnectOutcome(disconnected)}{' '}
+          <button onClick={() => setDisconnected(null)}>dismiss</button>
+        </p>
+      )}
 
       {data.writesAllowed ? (
         <>
@@ -1573,4 +1725,53 @@ function connectOutcome(result: string, project: string | null, data: LinearOaut
     default:
       return `The connection did not complete.${suffix}`
   }
+}
+
+/**
+ * What a disconnect did, in the four facts the server reports separately.
+ *
+ * They are separate because they fail separately, and a single "disconnected" would hide
+ * the two that need somebody to act:
+ *
+ *  - **`removed: false`** is "there was nothing here", which is what a press on a stale row
+ *    gets. Rendered as success it would be a page claiming to have removed a credential it
+ *    never saw.
+ *  - **`revoked: false`** means the local credential is gone but Linear was never told, so
+ *    the token stays accepted there until it expires. The removal is deliberately not
+ *    conditional on reaching Linear — the moment you most want a credential gone is during
+ *    an outage — so this is the follow-up that goes with that trade.
+ *  - **`applicationSharedWith`** is the one this page could not say at all. The grant went
+ *    and the client id and secret did not, because another project still mints tokens from
+ *    them; naming those projects is what stops "disconnected" being read as "that
+ *    credential is off this machine".
+ */
+function disconnectOutcome(
+  result: Awaited<ReturnType<typeof api.disconnectLinear>> & { project: string },
+): string {
+  if (!result.removed) {
+    return (
+      `Nothing was stored for ${result.project} — no grant and no API key, so there was ` +
+      'nothing to remove. If you expected one, check the project slug.'
+    )
+  }
+
+  const parts = [`${result.project} is disconnected.`]
+  parts.push(
+    result.revoked
+      ? 'The token was revoked at Linear.'
+      : 'Linear did not confirm the revoke, so that token may be accepted there until it ' +
+          'expires — revoke it in Linear if it matters. It is gone from this machine either way.',
+  )
+  if (result.apiKeyRemoved) parts.push('Its personal API key went too.')
+  if (result.applicationSharedWith?.length) {
+    const shared = result.applicationSharedWith
+    parts.push(
+      `The application is kept: ${shared.join(', ')} still ` +
+        `${shared.length === 1 ? 'connects' : 'connect'} through it, so its client id and ` +
+        'secret are still on this machine.',
+    )
+  } else if (result.applicationForgotten) {
+    parts.push('The client id and secret went with it.')
+  }
+  return parts.join(' ')
 }
