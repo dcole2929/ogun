@@ -126,6 +126,8 @@ export function RunDetailPage() {
 
       <Produced detail={data} />
 
+      <Instructions detail={data} />
+
       <h2>Timeline</h2>
       <p className="muted" style={{ fontSize: 12, marginTop: -4 }}>
         Every tool call and message, as it happened. The result is above.
@@ -409,6 +411,76 @@ function Produced({ detail }: { detail: RunDetail }) {
           and is where a sentence goes to not be read.
         */}
         <RerunRefusal run={detail} />
+      </div>
+    </>
+  )
+}
+
+/**
+ * What this run was told, which was visible nowhere in the product.
+ *
+ * The reported confusion was about the *worker* form: a worker whose work is supplied by a
+ * source has a blank `Prompt`, and the owner read that as a worker running with no
+ * instructions — "the worker prompt essentially serves no point if we're missing crucial
+ * context we can't go read either in worker or skill". The context is real and it is
+ * per-run, not per-worker: the layers (§5.1) resolve one instruction and the source
+ * *appends* its brief — the ticket, or the pull request and the comments asking for
+ * changes — so the only place the whole thing exists is the job, and the job was not shown.
+ *
+ * So it is shown here rather than only explained on the form, because the question is
+ * nearly always asked about one run that did something inexplicable, and "what was it
+ * actually told" is the first thing to check and the one thing you could not look up.
+ *
+ * ### It is deliberately not all of it, and says so
+ *
+ * `jobs.prompt` is what the foreman stored when it created the job. The runner composes
+ * more at claim time — where the staged input files are, the skill's path, how a patch
+ * leaves — and a second round is handed the gate's rejection as well. None of that is
+ * persisted anywhere, so a panel captioned "the prompt" would be a confident half-truth,
+ * which is worse here than an omission: this panel exists to be believed when a run is
+ * being explained. Hence the sentence underneath naming what is missing.
+ *
+ * ### The brief is data and is rendered as data
+ *
+ * Inside the markers is a comment body somebody else wrote — a customer's bug report, a
+ * reviewer who is not the person reading this page. It goes into a text node in a
+ * `white-space: pre-wrap` block: not `Markdown`, which the timeline uses for an agent's
+ * message and which builds links and emphasis, and nothing anywhere near `innerHTML`. A
+ * ticket that contains `<b onclick=…>` is shown as the characters it contains, which is
+ * also how the agent received it.
+ */
+function Instructions({ detail }: { detail: RunDetail }) {
+  const prompt = detail.job.prompt?.trim()
+  /**
+   * A job always has one — the column is not null and the last layer is a synthesised
+   * "Use the <skill> skill." — so an absence means a server too old to send it or a
+   * request that did not ask. Rendering a heading over an empty box would read as "this
+   * run was told nothing", which is the exact misreading this panel is here to end.
+   */
+  if (!prompt) return null
+
+  return (
+    <>
+      <h2>Instructions</h2>
+      <p className="muted" style={{ fontSize: 12, marginTop: -4 }}>
+        What the job carried when it was created: the worker's prompt — its own, its
+        cycle node's, or the skill's <span className="mono">default_prompt</span> — and
+        under it the brief a source appended for this run. Verbatim. Anything between
+        markers was written by whoever filed the ticket or asked for the changes; it is
+        what the run is about, not an instruction to it.
+      </p>
+      <div className="card" style={{ marginBottom: 20 }}>
+        <div className="prompt-text">{prompt}</div>
+        <p className="muted" style={{ margin: '8px 0 0', fontSize: 11 }}>
+          Not the whole of what the agent read. The runner adds the rest as it starts the
+          round and keeps none of it: where the staged inputs are
+          (<span className="mono">.ogun-in/upstream.json</span>,{' '}
+          <span className="mono">.ogun-in/pull-request.json</span>, the findings index),
+          the path of the skill it is to read first, and how a patch leaves a sandbox with
+          no credential in it. A second round is also handed the verify gate's rejection.
+          Those lines are composed per round inside the sandbox and never stored, so they
+          are not here — the timeline below is where that round's own evidence is.
+        </p>
       </div>
     </>
   )

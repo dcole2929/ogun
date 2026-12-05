@@ -790,6 +790,47 @@ test('the worker form shows the gate, and names what cannot be removed', () => {
 })
 
 /**
+ * The field a working ticket pipeline's owner read as "this worker has no instructions".
+ *
+ * It is one layer, and the layer carrying the ticket is the one nothing on this form can
+ * set, because it does not exist until a job does. So the help text has to name the brief
+ * a source appends and point at where the composed text is readable — a field that
+ * explains only its own default is what sent somebody looking for the context in the
+ * worker and in the skill, where it has never been.
+ */
+test('the prompt field says it is one layer, and where the rest of the prompt comes from', () => {
+  const html = render(
+    <WorkerForm
+      projectSlug="ogun"
+      allowSandboxDowngrade={false}
+      lensPolicy={LENS_POLICY}
+      // Part of a cycle, which is the case that has a source behind it — and the sentence
+      // names that cycle rather than saying "this worker's cycle" in the abstract.
+      drivenBy="ticket"
+      existing={{
+        id: 'implement',
+        name: 'implement',
+        skillRef: 'make-a-change',
+        runtime: 'claude',
+        modelRole: 'claude-opus-5',
+        permissions: 'modifier',
+        sandbox: 'container',
+        enabled: true,
+        versionHash: 'h',
+        // No `prompt`, which is the configuration that caused the confusion.
+        config: {},
+      }}
+      onDone={() => {}}
+    />,
+    (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+  )
+  assert.match(html, /One layer of what the agent is told/, 'not "the text handed to the agent"')
+  assert.match(html, /Then a source appends/, 'the layer this form cannot set')
+  assert.match(html, /mono">ticket<\/span> cycle/, 'named, since that is where a source aims')
+  assert.match(html, /Instructions/, 'and where the composed text can be read')
+})
+
+/**
  * A modifier whose own model is what the reviewer role resolves to — the trap §4.7 exists
  * to prevent, which `.ogun/config.yaml` was in without anybody noticing.
  */

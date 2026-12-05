@@ -439,15 +439,46 @@ export function WorkerForm({
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={defaultPrompt}
           />
+          {/*
+            This said "the literal text handed to the agent", and the word that cost us was
+            `the`. A worker fed by a source leaves this blank on purpose — its per-run
+            instruction is the brief the source appends when the job is created (§5.1) — and
+            the owner of a working ticket pipeline read the empty field as a worker running
+            on nothing: "the worker prompt essentially serves no point if we're missing
+            crucial context we can't go read either in worker or skill."
+
+            Both halves of the fix are the same sentence: this field is one layer, and the
+            layer that carries a ticket or a pull request is not configured anywhere because
+            it does not exist until a run does. The composed text is on that run's page, so
+            this says where to look rather than describing it twice.
+          */}
           <small className="muted">
-            The literal text handed to the agent. Leave blank and the skill's own
-            <span className="mono"> default_prompt</span> is used — most workers want that.
+            One layer of what the agent is told, not all of it. Most specific wins: a cycle
+            node's own <span className="mono">prompt:</span> overrides this field, and this
+            field overrides the skill's <span className="mono">default_prompt</span>.
             {chosen && (
               <>
                 {' '}
-                Here that is <span className="mono">{defaultPrompt}</span>
+                Blank here means <span className="mono">{defaultPrompt}</span>
+                {chosen.skill.defaultPrompt
+                  ? ', which this skill declares'
+                  : ' — this skill declares none, so that line is synthesised'}
+                .
               </>
+            )}{' '}
+            Then a source appends: if one feeds{' '}
+            {drivenBy ? (
+              <>
+                the <span className="mono">{drivenBy}</span> cycle
+              </>
+            ) : (
+              "this worker's cycle"
             )}
+            , every job carries its brief underneath whatever won above — the ticket, or the
+            pull request with the comments asking for changes, fenced as the data it is. So a
+            blank field is normal for work a source supplies: the context for a run arrives
+            with the job, not from here, and the whole text as the agent got it is under{' '}
+            <span className="mono">Instructions</span> on that run's page.
           </small>
         </label>
 
