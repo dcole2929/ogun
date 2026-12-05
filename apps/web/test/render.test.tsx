@@ -122,22 +122,49 @@ const systemWith = (writes: SystemInfo['projectSecretWrites']): SystemInfo => ({
     isRunner: false,
     runnerName: null,
   },
+  /**
+   * One pin per runtime, not two per runtime.
+   *
+   * This held `worker` and `reviewer` rows until the model roles were removed — and the
+   * removal is why these assertions were failing on `main` with nothing to show for it:
+   * the fixture went on describing a server shape that no longer existed, so the form
+   * rendered an empty dropdown and the tests failed against a page that was correct.
+   */
   modelRouter: [
-    {
-      runtime: 'claude',
-      role: 'worker',
-      model: 'claude-sonnet-5',
-      source: 'default' as const,
-      env: 'OGUN_CLAUDE_WORKER_MODEL',
-    },
-    {
-      runtime: 'claude',
-      role: 'reviewer',
-      model: 'claude-opus-5',
-      source: 'env' as const,
-      env: 'OGUN_CLAUDE_REVIEWER_MODEL',
-    },
+    { runtime: 'claude', model: 'opus', source: 'default' as const, env: 'OGUN_CLAUDE_MODEL' },
+    { runtime: 'codex', model: 'gpt-5.6-sol', source: 'env' as const, env: 'OGUN_CODEX_MODEL' },
   ],
+  /**
+   * What the fleet reports, which is what the form actually offers. Served rather than
+   * compiled into the browser, because a runner's CLI version and account are facts only
+   * that machine can answer for.
+   */
+  modelFleet: {
+    claude: ['opus', 'sonnet', 'claude-opus-5-5', 'claude-opus-5'].map((id) => ({
+      id,
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      runners: ['this-machine'],
+      probed: false,
+    })),
+    codex: [
+      {
+        id: 'gpt-5.6-sol',
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        hidden: true,
+        runners: ['this-machine'],
+        probed: true,
+      },
+    ],
+  },
+  modelCatalogue: {
+    claude: ['opus', 'sonnet', 'claude-opus-5-5', 'claude-opus-5'],
+    codex: ['gpt-5.6-sol'],
+  },
+  hiddenModels: ['gpt-reserve', 'codex-auto-review'],
+  modelEfforts: {
+    'claude:opus': ['low', 'medium', 'high', 'xhigh', 'max'],
+    'codex:gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  },
   projectSecrets: [{ project: 'ogun', name: 'linear', state: 'present' }],
   projectSecretWrites: writes,
   checkouts: [],
@@ -706,7 +733,7 @@ test('a worker card says what grades it, mandatory lenses included', () => {
  * The editor: a model is choosable as a model, and the gate is editable with the part that
  * is not editable shown beside it.
  */
-test('the worker form offers concrete models and the roles they resolve to', () => {
+test('the worker form offers models, and no roles, because roles are gone', () => {
   const html = render(
     <WorkerForm
       projectSlug="ogun"
@@ -716,12 +743,15 @@ test('the worker form offers concrete models and the roles they resolve to', () 
     />,
     (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
   )
-  // Both roles, each showing what it resolves to rather than standing as a bare word.
-  assert.match(html, /worker → claude-sonnet-5/)
-  assert.match(html, /reviewer → claude-opus-5/)
-  // And the concrete models themselves, as options a person can simply pick.
+  // Models, named as models. The option that used to read `reviewer → claude-opus-5` is
+  // gone with the roles themselves: `reviewer` was also a value of `permissions:`, so a
+  // config said the word twice, one field apart, meaning two unrelated things.
+  assert.doesNotMatch(html, /worker →/)
+  assert.doesNotMatch(html, /reviewer →/)
   assert.match(html, /value="claude-opus-5"/)
-  assert.match(html, /another model…/)
+  // The free-text escape hatch went too: it named no format and accepted a typo straight
+  // through to a container start.
+  assert.doesNotMatch(html, /another model…/)
 })
 
 test('the worker form shows the gate, and names what cannot be removed', () => {
@@ -751,7 +781,10 @@ test('the worker form shows the gate, and names what cannot be removed', () => {
     assert.match(html, new RegExp(lens))
   }
   assert.match(html, /always/, 'the mandatory lenses are labelled')
-  assert.match(html, /Reviewer model/, 'a modifier can choose who reads its diff')
+  // Was "Reviewer model", a label that named a field rather than a question. The control
+  // is a dropdown now for the same reason the worker's own model is: a free-text box that
+  // named no format accepted a typo straight through to a container start.
+  assert.match(html, /Which model reads the diff/, 'a modifier can choose who reads its diff')
   // The honest refusal, in the place somebody would otherwise go looking for the control.
   assert.match(html, /different <em>harness<\/em>|different .?harness/)
 })
@@ -785,16 +818,20 @@ test('the form says when the reviewer is the model that writes the patch', () =>
   assert.match(html, /This is the model that writes the patch/)
 })
 
-/** The router, on the page that already answers "what can this machine do". */
-test('settings reports what each model role resolves to and the variable that changes it', () => {
+/** The defaults, on the page that already answers "what can this machine do". */
+test('settings reports each runtime default and the variable that changes it', () => {
   const html = render(<SettingsPage />, (qc) =>
     qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: ['linear'] })),
   )
-  assert.match(html, /Model router/)
-  assert.match(html, /claude-sonnet-5/)
-  assert.match(html, /OGUN_CLAUDE_WORKER_MODEL/, 'the variable that changes a pin is named')
+  // "Model router" was the heading while a role was resolved through a table. One default
+  // per runtime is not a router, and calling it one invited the question it cannot answer.
+  assert.match(html, /Default models/)
+  assert.match(html, /opus/)
+  assert.match(html, /OGUN_CLAUDE_MODEL/, 'the variable that changes a pin is named')
   // A pin somebody set and a pin the build ships send a reader to different places.
-  assert.match(html, /default · OGUN_CLAUDE_WORKER_MODEL/)
+  assert.match(html, /default · OGUN_CLAUDE_MODEL/)
+  // And the row that no longer exists: there is no second slot per runtime to key on.
+  assert.doesNotMatch(html, /OGUN_CLAUDE_WORKER_MODEL/)
 })
 
 /**
