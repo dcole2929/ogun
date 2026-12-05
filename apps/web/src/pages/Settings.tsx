@@ -830,14 +830,39 @@ function Applications() {
                  * sitting on disk for no reason, and one used by four projects is four
                  * things that change when it is rotated — neither was visible before.
                  */}
-                {a.malformed !== null ? (
+                {/**
+                 * Unreadable and in-use are not alternatives, and rendering them as a
+                 * ternary made the worse case say less.
+                 *
+                 * An application this build cannot parse is one no project connected
+                 * through it can authenticate with — so an unreadable application *with*
+                 * users is three broken projects, and the row said only "unreadable"
+                 * while the column meant to answer "who depends on this" went blank.
+                 * Somebody looking at a dead integration learned that a credential was
+                 * corrupt and not which of their projects had stopped working.
+                 *
+                 * So the badge is a badge and the list is still the list. They stack.
+                 */}
+                {a.malformed !== null && (
                   <span className="pill red" title={a.malformed}>
                     unreadable
                   </span>
-                ) : a.usedBy.length === 0 ? (
-                  <span className="muted">nothing — no project connects through it</span>
+                )}
+                {a.usedBy.length === 0 ? (
+                  <span className="muted">
+                    {a.malformed !== null
+                      ? // Said even here. An unreadable application nothing uses is the
+                        // one case where removing it costs nothing, and a reader who
+                        // cannot tell it apart from the in-use kind will not risk it.
+                        ' — and no project connects through it'
+                      : 'nothing — no project connects through it'}
+                  </span>
                 ) : (
-                  a.usedBy.join(', ')
+                  <span className={a.malformed !== null ? 'error' : undefined}>
+                    {a.malformed !== null ? ' — in use by ' : ''}
+                    {a.usedBy.join(', ')}
+                    {a.malformed !== null ? ', which cannot authenticate through it' : ''}
+                  </span>
                 )}
                 {/**
                  * The way back in. `disconnect` takes a project's row off this page, and
