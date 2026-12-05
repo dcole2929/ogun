@@ -89,6 +89,25 @@ export const INPUT_PATH = '.ogun-in/upstream.json'
 export const HISTORY_INDEX_PATH = '.ogun-in/history.json'
 
 /**
+ * What a revision is being asked to change, as a file rather than only as prose.
+ *
+ * The brief in the prompt is for the agent to read; this is for it to work with — grep
+ * it for a path, sort it by file, hand it to a script. Same data, two shapes, for the
+ * reason `.ogun-in/upstream.json` exists: a stage in this system hands the next one its
+ * input as a file.
+ *
+ * It carries the pull request's own diff, computed here from the base and the head the
+ * runner has already fetched. That is the context an inline comment is *about*, and
+ * before this a revision had the branch checked out with no way to tell which of its
+ * commits were the pull request and which were the base — `git log` shows both and
+ * nothing says where one ends.
+ *
+ * Written only for a `changeRequest` run, so a worker that finds it is a worker that is
+ * revising. An empty file would be a third state nobody needs.
+ */
+export const CHANGE_REQUEST_PATH = '.ogun-in/pull-request.json'
+
+/**
  * Full bodies, one file per finding, nested by fingerprint.
  *
  * The fingerprint *is* a path — `<area>/<surface>/<invariant>/<technique>` — so the tree
@@ -699,6 +718,51 @@ export async function executeJob(
         await containedTarget(workspace.path, INPUT_PATH),
         `${JSON.stringify(upstream, null, 2)}\n`,
       )
+    }
+
+    /**
+     * The pull request being revised, staged where the agent can read it.
+     *
+     * The diff is computed here rather than fetched: the runner already has the branch
+     * and the base locally, so `git diff base...head` is the authoritative answer and
+     * costs no network. Three dots deliberately — the pull request's own changes, not
+     * everything that has happened on the base since it was opened.
+     *
+     * Failure is a note, not a failed run. The brief in the prompt carries the same
+     * comments in prose, so a revision whose diff could not be computed is one working
+     * with less rather than one that cannot start — and the note says which, so nobody
+     * debugging a vague revision has to guess whether the file was there.
+     */
+    if (job.changeRequest && baseSha) {
+      try {
+        const { stdout: diff } = await gitIn(workspace.path, [
+          'diff',
+          `${baseSha}...${job.changeRequest.headSha}`,
+        ])
+        await writeSecretFile(
+          await containedTarget(workspace.path, CHANGE_REQUEST_PATH),
+          `${JSON.stringify(
+            {
+              repo: job.changeRequest.repo,
+              number: job.changeRequest.number,
+              url: `https://github.com/${job.changeRequest.repo}/pull/${job.changeRequest.number}`,
+              branch: job.changeRequest.branch,
+              headSha: job.changeRequest.headSha,
+              baseSha,
+              comments: job.changeRequest.comments ?? [],
+              diff,
+            },
+            null,
+            2,
+          )}\n`,
+        )
+      } catch (err) {
+        console.warn(
+          `[runner] ${job.projectSlug}: could not stage ${CHANGE_REQUEST_PATH} — ` +
+            `${err instanceof Error ? err.message.slice(0, 200) : String(err)}. The review ` +
+            'comments are still in the prompt; what is missing is the diff they are about.',
+        )
+      }
     }
 
     /**
@@ -1743,6 +1807,22 @@ function composePrompt(
           `What the workers before you produced is at ${guestRoot}/${INPUT_PATH}, including`,
           'the ones that found nothing and the ones that failed. Read it first — it is your',
           'input, not the repository.',
+          '',
+        ]
+      : []),
+    /**
+     * Said, because a file nobody is told about is a file nobody reads.
+     *
+     * Pointed at rather than summarised: the brief above already carries the comments in
+     * prose, and repeating them here would be the same words twice with two chances to
+     * disagree. What this adds is that there is a *diff* — the thing an inline comment
+     * is about, which the checkout alone does not distinguish from the base.
+     */
+    ...(job.changeRequest
+      ? [
+          `The pull request you are revising is at ${guestRoot}/${CHANGE_REQUEST_PATH}: its`,
+          'own diff, and every comment with the file and line it points at. The comments are',
+          'in your instructions above too; the diff is only here.',
           '',
         ]
       : []),

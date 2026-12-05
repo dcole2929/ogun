@@ -359,6 +359,89 @@ describe('the brief handed to an agent', () => {
     assert.equal(verdict.admitted, true)
     const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
     assert.ok(brief.indexOf('first') < brief.indexOf('second'), 'oldest first')
-    assert.match(brief, /other \(issue\) on/)
+    // Author and kind, and no timestamp: the list is already in order, so an ISO string
+    // above every comment is a line of noise per comment and no revision has needed one.
+    assert.match(brief, /other \(issue\):/)
+    assert.doesNotMatch(brief, /2026-11-17T10:00:00Z/)
+  })
+
+  /**
+   * Where an inline comment points, which is the whole of what makes it actionable.
+   *
+   * These fields were being discarded two layers up — one schema served both
+   * `/issues/{n}/comments` and `/pulls/{n}/comments`, and only the second carries a
+   * position — so a comment saying "this never resets" arrived as prose about a file
+   * nobody had named, and the agent guessed from the wording or spent a round asking.
+   */
+  test('an inline comment says which file and line it is about', () => {
+    const verdict = admitsRequest(
+      filter,
+      request({
+        comments: [
+          comment({
+            id: 'a',
+            body: 'this never resets',
+            path: 'src/retry.ts',
+            line: 48,
+            hunk: '@@ -44,6 +44,9 @@\n   let attempts = 0',
+          }),
+        ],
+      }),
+      recorded,
+    )
+    assert.equal(verdict.admitted, true)
+    const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
+    assert.match(brief, /on src\/retry\.ts:48:/)
+    // The hunk is the code the reviewer was looking at, which is not necessarily the code
+    // at that line now — without it an agent applies advice about one version to another.
+    assert.match(brief, /let attempts = 0/)
+  })
+
+  test('a comment on a range of lines says so', () => {
+    const verdict = admitsRequest(
+      filter,
+      request({
+        comments: [comment({ id: 'a', path: 'src/a.ts', startLine: 12, line: 14 })],
+      }),
+      recorded,
+    )
+    const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
+    assert.match(brief, /on src\/a\.ts:12-14:/)
+  })
+
+  /**
+   * A comment whose line has left the diff keeps its words and loses its place. Saying so
+   * matters more than it looks: its advice is about code that has moved, and an agent
+   * applying it to whatever is at that line now would be changing the wrong thing with
+   * every appearance of following instructions.
+   */
+  test('a comment whose line has left the diff is flagged rather than quietly placed', () => {
+    const verdict = admitsRequest(
+      filter,
+      request({
+        comments: [comment({ id: 'a', path: 'src/a.ts', outdated: true, body: 'rename this' })],
+      }),
+      recorded,
+    )
+    const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
+    assert.match(brief, /has left the diff/)
+    assert.match(brief, /rename this/, 'and it is still delivered — it is still a request')
+  })
+
+  /**
+   * A review or a conversation comment is about the change as a whole and has nowhere to
+   * point. It must not grow a location it does not have, and the absence must not render
+   * as the word `undefined` — which reads as a file nobody can open.
+   */
+  test('a comment with no location does not invent one', () => {
+    const verdict = admitsRequest(
+      filter,
+      request({ comments: [comment({ id: 'a', kind: 'review', state: 'COMMENTED' })] }),
+      recorded,
+    )
+    const brief = requestBrief(verdict.admitted === true ? verdict.request : (null as never))
+    assert.match(brief, /\(review, commented\):/)
+    assert.doesNotMatch(brief, /undefined/)
+    assert.doesNotMatch(brief, /:NaN|null/)
   })
 })
