@@ -72,6 +72,27 @@ export type ChangeComment = {
   kind: 'review' | 'issue' | 'inline'
   /** A formal review's state, when this is one. */
   state?: string
+  /**
+   * Where in the diff an inline comment is, when GitHub said.
+   *
+   * Absent on a review or a conversation comment, which are about the change as a whole
+   * and have nowhere to point. Absent on an inline comment too when GitHub did not say —
+   * a comment whose line has left the diff keeps its `hunk` and loses its `line`, and
+   * those are different facts from "nobody looked".
+   *
+   * Carried because without it an inline comment is prose about a file nobody named. The
+   * fields were being discarded at the parse for months: `/pulls/{n}/comments` returns
+   * them and `/issues/{n}/comments` does not, and one schema was serving both.
+   */
+  path?: string
+  line?: number
+  startLine?: number
+  /** `LEFT` is the base, `RIGHT` the head. */
+  side?: string
+  /** The few lines of diff GitHub shows above the comment — the context, verbatim. */
+  hunk?: string
+  /** Its line is no longer in the diff, so its advice may be about code that moved. */
+  outdated?: boolean
 }
 
 declare const passedTheFilter: unique symbol
@@ -455,11 +476,50 @@ const REVIEW_FENCE = '-----BEGIN REVIEW-----'
 const REVIEW_FENCE_END = '-----END REVIEW-----'
 
 export function requestBrief(request: AdmittedRequest): string {
-  const one = (c: ChangeComment): string =>
-    [
-      `${c.author} (${c.kind}${c.state ? `, ${c.state.toLowerCase()}` : ''}) on ${c.createdAt}:`,
+  /**
+   * One comment, with where it points when it points anywhere.
+   *
+   * ### What changed and why
+   *
+   * This rendered author, kind and an ISO timestamp above the body. The timestamp was
+   * noise — the list is already in order, and no revision has needed to know a comment
+   * was written at 14:32 — while the thing that *was* needed, which line of which file an
+   * inline comment is about, was being thrown away two layers up: one schema was serving
+   * both `/issues/{n}/comments` and `/pulls/{n}/comments`, and only the second carries a
+   * position.
+   *
+   * An inline comment without its location is prose about a file nobody named. The agent
+   * either guessed from the wording or asked, and asking costs a round.
+   *
+   * ### The hunk is included, and it is the expensive part
+   *
+   * A few lines of diff per comment, which on a review with twenty of them is real
+   * prompt. It earns that: it is the code the reviewer was looking at, which is not
+   * necessarily the code at that line now — the patch may have moved since, and for an
+   * outdated comment it certainly has. Without it an agent reads advice about one version
+   * of a line and applies it to another.
+   */
+  const one = (c: ChangeComment): string => {
+    const where =
+      c.path === undefined
+        ? ''
+        : ` on ${c.path}${
+            c.line === undefined
+              ? ''
+              : c.startLine !== undefined && c.startLine !== c.line
+                ? `:${c.startLine}-${c.line}`
+                : `:${c.line}`
+          }${c.side === 'LEFT' ? ' (the base side of the diff)' : ''}`
+
+    return [
+      `${c.author} (${c.kind}${c.state ? `, ${c.state.toLowerCase()}` : ''})${where}:`,
+      ...(c.outdated
+        ? ['  [its line has left the diff — the code it is about has moved or changed]']
+        : []),
       c.body.trim(),
+      ...(c.hunk ? ['', 'The diff it was written against:', c.hunk.trim()] : []),
     ].join('\n')
+  }
 
   return [
     `You are revising a pull request you opened: ${requestLabel(request)} — ${request.title}`,
@@ -474,6 +534,11 @@ export function requestBrief(request: AdmittedRequest): string {
     REVIEW_FENCE,
     request.comments.map(one).join('\n\n'),
     REVIEW_FENCE_END,
+    '',
+    'An inline comment names the file and line it is about and carries the diff it was',
+    'written against. Read that diff rather than assuming the line still says what it did:',
+    'the patch may have moved since, and a comment marked as having left the diff certainly',
+    'has.',
     '',
     'Make the smallest change that answers what was asked. If the comments disagree with',
     'each other, or ask for something you believe is wrong, say so and decline rather than',

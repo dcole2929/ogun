@@ -180,6 +180,15 @@ const PAGE_SIZE = 50
  * scheduler uses and it has the same virtue: a tick that is late, early or missed
  * altogether changes when work starts and nothing else.
  */
+/**
+ * How much of one comment's diff hunk is carried into the emission row.
+ *
+ * Generous on purpose: the common hunk is six lines and this is a few hundred, so
+ * nothing real is cut. It exists for the comment left on a generated file or a lockfile,
+ * where GitHub's hunk can be enormous and is worth none of the prompt it would take.
+ */
+const HUNK_LIMIT = 4_000
+
 export async function pollSources(db: Db, deps: SourceDeps = {}): Promise<PollResult[]> {
   const now = deps.now?.() ?? new Date()
   const results: PollResult[] = []
@@ -1065,6 +1074,23 @@ async function emitRequest(
         // The label that admitted *this* request, so the publisher clears the one that
         // asked for the work rather than whatever the source is gated on by then.
         label: input.label,
+        /**
+         * What was asked for, structured, so the runner can stage it as a file the agent
+         * works with rather than only as prose in a prompt.
+         *
+         * Bounded, and the bound is on the *hunks* rather than the comments. A review
+         * with forty inline comments is a review worth carrying whole; a single comment
+         * whose diff hunk is a thousand lines is one file's worth of context that would
+         * push the rest out of a prompt. So every comment survives and a long hunk is
+         * cut, because losing a comment loses an instruction while losing the tail of a
+         * hunk loses context the agent can read from the tree it already has.
+         */
+        comments: input.request.comments.map((c) => ({
+          ...c,
+          ...(c.hunk && c.hunk.length > HUNK_LIMIT
+            ? { hunk: `${c.hunk.slice(0, HUNK_LIMIT)}\n… (hunk truncated)` }
+            : {}),
+        })),
       },
     })
     .onConflictDoNothing({

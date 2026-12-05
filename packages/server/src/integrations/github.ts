@@ -103,6 +103,34 @@ const commentSchema = z.object({
 })
 
 /**
+ * A review comment, which is an issue comment plus *where in the diff it is*.
+ *
+ * `/pulls/{n}/comments` returns these fields and `/issues/{n}/comments` does not, and
+ * both were being parsed with the schema above — so every path, line and hunk GitHub
+ * sent was dropped at the door. What reached an agent revising was "this never resets"
+ * with no indication which of four hundred lines it was about, and the agent either
+ * guessed or asked.
+ *
+ * All optional because GitHub means different things by their absence and none of them
+ * is an error: `line` is null on a comment whose line is no longer in the diff (it moved,
+ * or the file changed under it), `start_line` is null unless the comment spans a range,
+ * and an outdated comment keeps its `diff_hunk` while losing its position. A reader has
+ * to be able to tell "GitHub did not say" from "nobody looked", which is why none of
+ * these gets a default.
+ */
+const reviewCommentSchema = commentSchema.extend({
+  path: z.string().nullish(),
+  line: z.number().nullish(),
+  start_line: z.number().nullish(),
+  /** `LEFT` is the base, `RIGHT` the head — which side of a split diff was clicked. */
+  side: z.string().nullish(),
+  /** The few lines of diff GitHub shows above the comment. The context, verbatim. */
+  diff_hunk: z.string().nullish(),
+  /** True when the line it was written against is no longer part of the diff. */
+  position: z.number().nullish(),
+})
+
+/**
  * What the poll needs from GitHub, and nothing else.
  *
  * One method, for the reason `LinearApi` gives: a wider interface is surface no test
@@ -231,7 +259,10 @@ export function githubHttp(options: GithubHttpOptions): GithubApi {
           const [reviews, issueComments, inlineComments] = await Promise.all([
             get(`/repos/${repo}/pulls/${pull.number}/reviews?per_page=100`, z.array(reviewSchema)),
             get(`/repos/${repo}/issues/${pull.number}/comments?per_page=100`, z.array(commentSchema)),
-            get(`/repos/${repo}/pulls/${pull.number}/comments?per_page=100`, z.array(commentSchema)),
+            get(
+              `/repos/${repo}/pulls/${pull.number}/comments?per_page=100`,
+              z.array(reviewCommentSchema),
+            ),
           ])
 
           const comments: ChangeComment[] = [
@@ -264,6 +295,17 @@ export function githubHttp(options: GithubHttpOptions): GithubApi {
               body: c.body ?? '',
               createdAt: c.created_at,
               kind: 'inline',
+              // Spread conditionally rather than passing nulls through: absent means
+              // "GitHub did not say", and a `null` on the way to a prompt renders as the
+              // word `null`, which reads as a line number nobody can find.
+              ...(c.path ? { path: c.path } : {}),
+              ...(typeof c.line === 'number' ? { line: c.line } : {}),
+              ...(typeof c.start_line === 'number' ? { startLine: c.start_line } : {}),
+              ...(c.side ? { side: c.side } : {}),
+              ...(c.diff_hunk ? { hunk: c.diff_hunk } : {}),
+              // A comment whose line left the diff. Worth saying out loud: its advice may
+              // be about code that is no longer there.
+              ...(c.position === null || c.position === undefined ? { outdated: true } : {}),
             })),
           ].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 

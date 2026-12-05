@@ -232,6 +232,51 @@ export const claimedJobSchema = z.object({
        * it simply leaves the label alone, which is what every revision did before.
        */
       label: z.string().optional(),
+      /**
+       * What was asked for, structured — the same comments the brief renders as prose.
+       *
+       * ### Why both, when the brief already carries them
+       *
+       * The brief is for the agent to *read*. This is for it to work with: a file it can
+       * grep for a path, sort by file, or feed to a script, rather than a block of text
+       * in a prompt it has to re-parse by eye.
+       *
+       * ### Why they travel on the job rather than being fetched
+       *
+       * The runner could ask GitHub, and that was the other design — a read-only token
+       * spliced into the sandbox so the agent reads the pull request live. It was built
+       * and abandoned for a reason worth recording: `api.github.com` is already on the
+       * *standing* allowlist, so making it a connection host would have routed every
+       * worker's existing unauthenticated GitHub read down the connection path and
+       * refused the ones that had not declared it. A capability every worker has today,
+       * taken away to give a credential to one.
+       *
+       * The control plane already holds these comments — it polled them to decide this
+       * job existed. Sending them is a field on a payload that was already travelling,
+       * and `.ogun-in/upstream.json` is the precedent: this is how a stage hands the next
+       * one its input in this system.
+       *
+       * Optional, so a job from a build that did not send it still runs on the brief
+       * alone, which is what every revision did before.
+       */
+      comments: z
+        .array(
+          z.object({
+            id: z.string(),
+            author: z.string(),
+            body: z.string(),
+            createdAt: z.string(),
+            kind: z.enum(['review', 'issue', 'inline']),
+            state: z.string().optional(),
+            path: z.string().optional(),
+            line: z.number().optional(),
+            startLine: z.number().optional(),
+            side: z.string().optional(),
+            hunk: z.string().optional(),
+            outdated: z.boolean().optional(),
+          }),
+        )
+        .optional(),
     })
     .optional(),
   /**
