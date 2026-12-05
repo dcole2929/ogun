@@ -290,3 +290,55 @@ export async function runnerJoin(args: string[]): Promise<void> {
  * A worker asks for one with `requires:` and the job then only goes to a machine that
  * advertises it.
  */
+
+/**
+ * Ask every machine to look at its harnesses again.
+ *
+ * ### Why a verb and not a flag on `status`
+ *
+ * It changes something. `status` answers a question and this leaves a request behind,
+ * and folding the second into the first means a person checking what is running quietly
+ * queues work on every machine in the fleet.
+ *
+ * ### What it can and cannot promise
+ *
+ * A runner connects outward and is not addressable, so nothing here reaches a machine.
+ * It writes a note each runner reads on its next claim — about three seconds for
+ * anything that is up — and the output says **asked**, not *refreshed*. A machine that
+ * is offline answers when it comes back, and reporting success about a box nobody has
+ * heard from would be a lie with a timestamp on it.
+ *
+ * The ordinary case needs none of this: a probe refreshes on its own ten-minute clock.
+ * This is for the minute after somebody installs or upgrades a CLI, or switches an
+ * account, when the page in front of them is wrong and they know exactly why.
+ */
+export async function runnerRefreshModels(args: string[], serverUrl: string): Promise<void> {
+  const name = args.find((a) => !a.startsWith('-'))
+  const path = name
+    ? `/api/runners/${encodeURIComponent(name)}/refresh-models`
+    : '/api/runners/refresh-models'
+
+  const res = await fetch(`${serverUrl}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(await authHeaders()) },
+  }).catch(() => null)
+
+  if (!res || !res.ok) {
+    const detail = res
+      ? ((await res.json().catch(() => ({}))) as { error?: string }).error ??
+        'the control plane refused'
+      : `could not reach ${serverUrl}`
+    throw new Error(`could not ask for a model refresh: ${detail}`)
+  }
+
+  const { asked } = (await res.json()) as { asked: string[] }
+  if (asked.length === 0) {
+    console.log('no runner to ask — none is enrolled and live on this control plane')
+    return
+  }
+  console.log(`asked ${asked.length} runner(s) to probe their harnesses again:`)
+  for (const n of asked) console.log(`  ${n}`)
+  console.log('')
+  console.log('Each answers on its next claim, which is about three seconds for a machine')
+  console.log('that is up. One that is offline answers when it comes back.')
+}

@@ -116,12 +116,26 @@ jobsRoutes.post('/claim', async (c) => {
     .where(eq(runners.id, runner.id))
 
   /**
+   * Whether somebody asked this machine to look again.
+   *
+   * Read from the row as it was *before* the update above, so a claim that carried a
+   * fresh report in the same breath is not also told to re-probe. Outstanding means
+   * `models_refresh_at` is newer than `models_at` — including the case where the machine
+   * has never reported at all, which is the first claim after a runner upgrade and
+   * exactly when an operator pressing the button wants an answer.
+   */
+  const reprobeModels =
+    runner.modelsRefreshAt !== null &&
+    (runner.modelsAt === null || runner.modelsRefreshAt > runner.modelsAt) &&
+    body.models === undefined
+
+  /**
    * The runner's `capacity` is what *it* has free; this is what the *machine* has free.
    * The claim takes the smaller, or a runner that just started could take the whole
    * queue regardless of what else is already running.
    */
   const slots = Math.min(body.capacity, await remainingCapacity(db, globalLimits))
-  if (slots <= 0) return c.json({ jobs: [] })
+  if (slots <= 0) return c.json({ jobs: [], ...(reprobeModels ? { reprobeModels: true } : {}) })
 
   /**
    * The other cap, which is a project's rather than the machine's:
@@ -203,7 +217,9 @@ jobsRoutes.post('/claim', async (c) => {
   `)
 
   const ids = [...claimed].map((r) => String((r as { id: string }).id))
-  if (ids.length === 0) return c.json({ jobs: [] })
+  if (ids.length === 0) {
+    return c.json({ jobs: [], ...(reprobeModels ? { reprobeModels: true } : {}) })
+  }
 
   const out: ClaimedJob[] = []
   for (const id of ids) {
@@ -329,7 +345,7 @@ jobsRoutes.post('/claim', async (c) => {
     )
   }
 
-  return c.json({ jobs: out })
+  return c.json({ jobs: out, ...(reprobeModels ? { reprobeModels: true } : {}) })
 })
 
 /**

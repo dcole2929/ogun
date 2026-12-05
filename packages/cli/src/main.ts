@@ -19,7 +19,12 @@ import { skillsList, skillsShow } from './commands/skills.ts'
 import { skillLink, skillNew } from './commands/skill-new.ts'
 import { workersList } from './commands/workers.ts'
 import { cyclesList, cyclesShow } from './commands/cycles.ts'
-import { runnerInit, runnerInvite, runnerJoin } from './commands/runner.ts'
+import {
+  runnerInit,
+  runnerInvite,
+  runnerJoin,
+  runnerRefreshModels,
+} from './commands/runner.ts'
 import { tokenRotate, tokenShow } from './commands/token.ts'
 import {
   daemonLogs,
@@ -119,6 +124,8 @@ try {
       else if (sub === 'init') await runnerInit(rest)
       else if (sub === 'invite') await runnerInvite(rest, serverUrl)
       else if (sub === 'join') await runnerJoin(rest)
+      else if (sub === 'refresh' || sub === 'refresh-models')
+        await runnerRefreshModels(rest, serverUrl)
       else unknownSub('runner', sub)
       break
 

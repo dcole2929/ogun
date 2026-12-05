@@ -621,6 +621,20 @@ export const runners = pgTable('runners', {
    */
   modelsAt: timestamp('models_at', { withTimezone: true }),
   /**
+   * When somebody asked this machine to look again, which it answers on its next claim.
+   *
+   * Two timestamps rather than a boolean, because a boolean would need clearing and the
+   * thing that would clear it is the report arriving — leaving a window where the flag is
+   * still set, the fresh report is already in, and a second probe happens for nothing. A
+   * request is outstanding exactly while it is *newer than the report*, so the arrival of
+   * a report settles it with no write of its own and no race.
+   *
+   * Null is the ordinary state: a probe refreshes on its own ten-minute clock and nobody
+   * has to ask. This exists for the case the clock cannot serve — somebody has just
+   * installed a CLI or switched an account and wants the form to say so now.
+   */
+  modelsRefreshAt: timestamp('models_refresh_at', { withTimezone: true }),
+  /**
    * sha256 of the enrollment token. Per-runner rather than one shared secret so a lost
    * laptop is one revocation rather than a rotation across every machine.
    *

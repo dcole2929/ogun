@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { readFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
-import { and, desc, eq, isNull } from 'drizzle-orm'
+import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import {
   credentialHealth,
@@ -322,6 +322,52 @@ const runnerIdOf = (raw: string): string | null =>
  * stays. That is the right default for a machine you are decommissioning — you may want
  * to see it in the list, and it stops the name being silently reused by something else.
  */
+/**
+ * Ask a machine to look at its harnesses again, or every machine when no id is given.
+ *
+ * ### Why this is a request and not an instruction
+ *
+ * A runner connects outward. There is no inbound route to it, so nothing here can make
+ * it do anything — all this does is leave a note that the runner reads on its next
+ * claim, which is within about three seconds. The response says `asked`, not `done`, and
+ * that word is doing real work: a machine that is offline will answer whenever it comes
+ * back, and telling an operator "refreshed" about a machine nobody has heard from would
+ * be a lie with a timestamp on it.
+ *
+ * ### Why it exists at all, given the ten-minute clock
+ *
+ * The clock serves the ordinary case and nobody has to think about it. This is for the
+ * minute after somebody installs a CLI, upgrades one, or switches an account — when the
+ * form in front of them is wrong, they know exactly why, and waiting ten minutes to be
+ * believed is the kind of thing that makes a person stop trusting the page.
+ *
+ * Revoked and pending runners are skipped: neither is going to claim, so an outstanding
+ * request against one would sit in the table forever looking like a machine that never
+ * answered.
+ */
+runnersRoutes.post('/refresh-models', async (c) => {
+  const { db } = c.var.ctx
+  const rows = await db
+    .update(runners)
+    .set({ modelsRefreshAt: new Date() })
+    .where(sql`${runners.revokedAt} is null and ${runners.pending} = false`)
+    .returning({ name: runners.name })
+  return c.json({ asked: rows.map((r) => r.name) })
+})
+
+runnersRoutes.post('/:id/refresh-models', async (c) => {
+  const { db } = c.var.ctx
+  const id = runnerIdOf(c.req.param('id'))
+  if (!id) return c.json({ error: 'no such runner' }, 404)
+  const [row] = await db
+    .update(runners)
+    .set({ modelsRefreshAt: new Date() })
+    .where(eq(runners.id, id))
+    .returning({ name: runners.name })
+  if (!row) return c.json({ error: 'no such runner' }, 404)
+  return c.json({ asked: [row.name] })
+})
+
 runnersRoutes.delete('/:id', async (c) => {
   const { db } = c.var.ctx
   const id = runnerIdOf(c.req.param('id'))

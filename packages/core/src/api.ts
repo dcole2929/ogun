@@ -339,6 +339,18 @@ export type ClaimedJob = z.infer<typeof claimedJobSchema>
 
 export const claimResponseSchema = z.object({
   jobs: z.array(claimedJobSchema),
+  /**
+   * Ask this runner to probe its harnesses again before its next claim.
+   *
+   * On the *response* because a runner is not addressable: it connects outward, there is
+   * no inbound route to it, and this is the only moment the control plane gets to say
+   * anything to a specific machine. A dedicated endpoint would need the runner to be
+   * reachable, which is the one thing it is not.
+   *
+   * Optional, so an older control plane that never sends it reads as "no" rather than as
+   * a malformed response — the same rule the claim's own optional fields follow.
+   */
+  reprobeModels: z.boolean().optional(),
 })
 
 export const eventBatchSchema = z.object({

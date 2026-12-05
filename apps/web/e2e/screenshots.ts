@@ -113,6 +113,21 @@ const edit = async (page: Awaited<ReturnType<typeof open>>['page'], source: stri
 const editLinear = (page: Awaited<ReturnType<typeof open>>['page']) => edit(page, 'linear-todo')
 
 const SHOTS: Shot[] = [
+  /**
+   * The machines, and the control that asks one to look at its harnesses again.
+   *
+   * This page had no shot at all, which is how a button could be added to it and
+   * reviewed by nobody — a screenshot that does not contain the new control proves only
+   * that the suite ran.
+   *
+   * "Refresh models" sits beside "Add a runner" rather than on Settings, where the model
+   * table is read: it acts on machines, and a button on the page that shows the answer
+   * would look like it recomputes the answer rather than asking somebody else for it.
+   */
+  {
+    name: 'runners',
+    path: '/runners',
+  },
   {
     name: 'workers',
     path: '/workers',

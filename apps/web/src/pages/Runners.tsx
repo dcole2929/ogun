@@ -39,18 +39,61 @@ export function RunnersPage() {
   const live = runners.filter((r) => r.online)
   const revoked = runners.filter((r) => r.revokedAt)
 
+  /**
+   * Asking every machine to re-probe, which is a request rather than a result.
+   *
+   * The toast says *asked*, with the names and the delay, because that is all that is
+   * true: a runner is not addressable, so this writes a note it reads on its next claim.
+   * Saying "refreshed" would be a lie about any machine that happens to be offline, and
+   * an operator who believed it would go looking for a bug in the probe.
+   */
+  const [asked, setAsked] = useState<string[] | null>(null)
+  const refresh = useMutation({
+    mutationFn: api.refreshRunnerModels,
+    // No invalidate: this page already refetches every ten seconds, and the answer it
+    // is waiting for arrives on the runner's next claim rather than from this request.
+    onSuccess: (r) => setAsked(r.asked),
+  })
+
   return (
     <Page
       title="Runners"
       subtitle="Machines that execute jobs. Runs happen on-device, wherever the control plane lives."
       actions={
         !adding && (
-          <button className="primary" onClick={() => setAdding(true)}>
-            Add a runner
-          </button>
+          <>
+            {/*
+              Secondary, and next to the thing it is about rather than on Settings, where
+              the model table is read: this acts on *machines*, and machines are listed
+              here. A button on the page that shows the answer would look like it
+              recomputes the answer, when what it does is ask somebody else to.
+            */}
+            <button onClick={() => refresh.mutate()} disabled={refresh.isPending}>
+              {refresh.isPending ? 'Asking…' : 'Refresh models'}
+            </button>
+            <button className="primary" onClick={() => setAdding(true)}>
+              Add a runner
+            </button>
+          </>
         )
       }
     >
+      {asked !== null && (
+        <div className="card" style={{ marginBottom: 12 }}>
+          {asked.length === 0 ? (
+            <span className="muted">
+              No runner to ask — none is enrolled and live on this control plane.
+            </span>
+          ) : (
+            <span className="muted">
+              Asked <span className="mono">{asked.join(', ')}</span> to probe again. Each
+              answers on its next claim, about three seconds for a machine that is up; one
+              that is offline answers when it comes back. Settings shows what they report.
+            </span>
+          )}
+        </div>
+      )}
+
       <Filters count={runners.length} total={all.length} noun="runners">
         <Search value={query} onChange={setQuery} placeholder="name, label…" />
         <Choice

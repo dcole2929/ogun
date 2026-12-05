@@ -1130,6 +1130,15 @@ export const api = {
     json<{ revoked: string }>(`/api/runners/${id}`, { method: 'DELETE' }),
   forgetRunner: (id: string) =>
     json<{ forgotten: string }>(`/api/runners/${id}/forget`, { method: 'DELETE' }),
+  /**
+   * Ask every live runner to probe its harnesses again.
+   *
+   * `asked`, not `refreshed`: a runner connects outward and cannot be reached, so this
+   * leaves a note it reads on its next claim. The names come back so the page can say
+   * which machines were asked rather than claiming a result it does not have.
+   */
+  refreshRunnerModels: () =>
+    json<{ asked: string[] }>('/api/runners/refresh-models', { method: 'POST' }),
   skills: (project?: string) =>
     json<{ skills: SkillSummary[] }>(`/api/skills${project ? `?project=${project}` : ''}`),
   skill: (project: string, name: string) => json<SkillDetail>(`/api/skills/${project}/${name}`),
