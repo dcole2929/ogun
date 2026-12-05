@@ -987,6 +987,66 @@ export const LINEAR_OAUTH = {
 }
 
 /**
+ * `GET /api/oauth/linear` with a project connected — the row a disconnect is pressed on.
+ *
+ * `LINEAR_OAUTH` has none, which is right for every other shot of this page: the card is
+ * mostly about getting a first connection made. Nothing could photograph or assert the
+ * *removal* against it, because the table only exists once a grant does.
+ *
+ * No `expiresAt`, deliberately. The token cell renders "11h left" from one, which is a
+ * pixel difference per hour and a fixture this file's own stability rule forbids.
+ */
+export const LINEAR_CONNECTED = {
+  ...LINEAR_OAUTH,
+  apps: [
+    {
+      project: 'heirchive-api',
+      provider: 'linear',
+      clientId: '0000',
+      clientSecretSet: true,
+      redirectUri: '',
+      scopes: ['read', 'comments:create', 'issues:create'],
+      actor: 'app',
+      grantType: 'client_credentials',
+      workspace: { id: 'ws-0', name: 'Acme', urlKey: 'acme' },
+    },
+  ],
+}
+
+/**
+ * Two applications, and the pair is the subject: one a project still connects through, and
+ * one nothing does.
+ *
+ * They are removed by different acts and that is the thing a picture of this table has to
+ * show. The one with a user goes when its last project is disconnected, which revokes a
+ * token at the provider on the way out; the one with none has no project to disconnect, so
+ * it is the state `ogun disconnect` cannot reach at all and the only row that offers a
+ * Remove button.
+ */
+export const APPLICATIONS_WITH_AN_ORPHAN = {
+  applications: [
+    {
+      name: 'linear:acme',
+      provider: 'linear',
+      method: 'client_credentials',
+      identifiesAs: 'Client 0000…0000',
+      usedBy: ['heirchive-api'],
+      malformed: null,
+    },
+    {
+      name: 'legacy-bot',
+      provider: 'github',
+      method: 'app',
+      identifiesAs: 'App 000000',
+      // The leftover `ogun disconnect --keep-application` makes: a private key with no
+      // installation token beside it, which nothing reads and every backup keeps.
+      usedBy: [],
+      malformed: null,
+    },
+  ],
+}
+
+/**
  * The queue with a requirement nothing in the fleet advertises, which `RUNS` deliberately
  * does not have: its one pending row is `claimable`, so every other shot of that page is a
  * picture of an ordinary wait.

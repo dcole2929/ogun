@@ -628,4 +628,118 @@ describe('a project can be connected to linear, and only through a flow it start
     assert.equal(config.server.token, 'ogun_keep_me')
     setEnv('OGUN_BIND', '127.0.0.1')
   })
+
+  /**
+   * The property: a disconnect that **keeps a shared application says so, and names who is
+   * still using it.**
+   *
+   * The store has sent this since the split and nothing read it, which is the failure this
+   * fixes: the Settings page removed the row and said "disconnected" whether the client id
+   * and secret went with it or are still on the disk minting tokens for two other projects.
+   * The field is asserted at the route rather than only in core because the browser reads
+   * it off this response, and a field quietly dropped on the way out would leave the page
+   * telling the comfortable half of the truth with every test still green.
+   */
+  test('disconnecting one of two projects keeps the application and names the other', async () => {
+    const sharer = `${slug}-sharer`
+    await setApplication(
+      {
+        name: 'linear:shared',
+        provider: 'linear',
+        method: 'client_credentials',
+        clientId: 'client-shared',
+        clientSecret: CLIENT_SECRET,
+        redirectUri: '',
+      },
+      store,
+    )
+    for (const project of [slug, sharer]) {
+      await storeGrant(
+        project,
+        'linear',
+        {
+          app: 'linear:shared',
+          accessToken: `access-${project}`,
+          grantType: 'client_credentials',
+          expiresAt: Date.now() + 2_591_999_000,
+          obtainedAt: Date.now(),
+          scopes: ['read'],
+          actor: 'app',
+        },
+        store,
+      )
+    }
+
+    const res = await h.fetch(`/api/oauth/linear/${slug}`, { method: 'DELETE' })
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as {
+      removed: boolean
+      applicationForgotten: boolean
+      applicationSharedWith?: string[]
+    }
+    assert.equal(body.removed, true)
+    assert.equal(body.applicationForgotten, false)
+    assert.deepEqual(body.applicationSharedWith, [sharer])
+    assert.equal((await readApplication('linear:shared', store)).state, 'present')
+    // The other project's grant is untouched: a cascade would take a working project
+    // offline to satisfy a disconnect aimed at this one.
+    assert.deepEqual(
+      (await listGrants(store)).map((g) => g.project),
+      [sharer],
+    )
+  })
+
+  /**
+   * The property: an application **nothing connects through** can be removed, and one that
+   * still has a grant is refused with the projects named.
+   *
+   * This is the state no disconnect can reach — there is no project to disconnect — and
+   * until this route there was no way to remove one from anywhere, CLI included. The
+   * listing calls that row "nothing — no project connects through it", so the page was
+   * naming a credential on disk and offering no way to be rid of it.
+   *
+   * The refusal is asserted *with* the disconnect that follows it, because the pair is the
+   * point: refusing is not a dead end. Removing an application in use means disconnecting
+   * its projects, which revokes their tokens on the way out — which this route never does,
+   * having none to revoke.
+   */
+  test('an application nothing uses is removable, and one in use is refused by name', async () => {
+    await setApplication(
+      {
+        name: 'linear:orphan',
+        provider: 'linear',
+        method: 'client_credentials',
+        clientId: 'client-orphan',
+        clientSecret: CLIENT_SECRET,
+        redirectUri: '',
+      },
+      store,
+    )
+
+    // `linear:shared` is still in use by the previous test's second project.
+    const refused = await h.fetch('/api/oauth/applications/linear%3Ashared', { method: 'DELETE' })
+    assert.equal(refused.status, 409)
+    const detail = await refused.text()
+    assert.match(detail, new RegExp(`${slug}-sharer`))
+    assert.ok(!detail.includes(CLIENT_SECRET), 'the refusal quoted the client secret')
+    assert.equal((await readApplication('linear:shared', store)).state, 'present')
+
+    // Not gated on the transport, for the reason the disconnect above is not: the gate is
+    // about what a request carries, and this one carries a name towards a delete.
+    setEnv('OGUN_BIND', '0.0.0.0')
+    const res = await h.fetch('/api/oauth/applications/linear%3Aorphan', { method: 'DELETE' })
+    assert.equal(res.status, 200)
+    assert.equal(((await res.json()) as { removed: boolean }).removed, true)
+    assert.equal((await readApplication('linear:orphan', store)).state, 'absent')
+
+    // "there was nothing there" is a different answer, and the one a stale page gets.
+    const again = await h.fetch('/api/oauth/applications/linear%3Aorphan', { method: 'DELETE' })
+    assert.equal(((await again.json()) as { removed: boolean }).removed, false)
+    setEnv('OGUN_BIND', '127.0.0.1')
+
+    // And the refusal is not a dead end: disconnect the last project and the application
+    // goes with it, through the route that also revokes the token.
+    await h.fetch(`/api/oauth/linear/${slug}-sharer`, { method: 'DELETE' })
+    assert.equal((await readApplication('linear:shared', store)).state, 'absent')
+  })
 })

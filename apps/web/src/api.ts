@@ -919,6 +919,23 @@ export const api = {
    * unrelated question.
    */
   applications: () => json<{ applications: ApplicationRow[] }>('/api/oauth/applications'),
+  /**
+   * Remove an application nothing connects through.
+   *
+   * Not the inverse of `connectLinear`, which is `disconnectLinear` — that one revokes a
+   * token and takes the application with it when the project was the last user. This is for
+   * the row the listing calls "nothing — no project connects through it": a client id and
+   * secret, or a private key, left on the machine with no grant pointing at them.
+   *
+   * The server refuses it while any project still holds a grant from it, and the refusal
+   * names them. That sentence is what `json` throws, so a page renders the reason rather
+   * than a status code — and it is the answer a tab that has been open since before
+   * somebody connected a second project needs to be given.
+   */
+  removeApplication: (name: string) =>
+    json<{ removed: boolean }>(`/api/oauth/applications/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
   githubConnections: () => json<GithubSettings>('/api/oauth/github'),
   /**
    * Register a GitHub App for a project. The key is sent once and never comes back — the
@@ -1020,6 +1037,17 @@ export const api = {
       revoked: boolean
       apiKeyRemoved: boolean
       applicationForgotten: boolean
+      /**
+       * The other projects still holding a grant from this application, which is why it was
+       * left behind — and the field this type was missing, so the page had no way to say so.
+       *
+       * It matters because the row simply disappears on success. Without this the operator
+       * is shown the same outcome whether the client id and secret went with the grant or
+       * are still on the disk serving four other projects, and "disconnected" said while a
+       * client secret is still there is the half-truth somebody removing a credential least
+       * needs. The server has always sent it; nothing read it.
+       */
+      applicationSharedWith?: string[]
     }>(
       `/api/oauth/linear/${encodeURIComponent(project)}` +
         (keepApplication ? '?keep=application' : ''),
