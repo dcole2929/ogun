@@ -5,6 +5,7 @@ import type {
   RunReport,
   RuntimeModels,
 } from '@ogun/core'
+import { forgetModelProbe } from './model-probe.ts'
 import {
   branchLookupResponseSchema,
   claimResponseSchema,
@@ -87,7 +88,15 @@ export class ControlPlane {
       ...(credentials ? { credentials } : {}),
       ...(models ? { models } : {}),
     })
-    return claimResponseSchema.parse(res).jobs
+    const parsed = claimResponseSchema.parse(res)
+    /**
+     * Acted on here rather than returned, because every caller would do the same thing
+     * with it and one that forgot would leave an operator pressing a button that does
+     * nothing. Forgetting the cache is idempotent and costs nothing when it was already
+     * empty, so there is no case where handling it twice is worse than missing it once.
+     */
+    if (parsed.reprobeModels) forgetModelProbe()
+    return parsed.jobs
   }
 
   /**
