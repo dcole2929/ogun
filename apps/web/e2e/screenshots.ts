@@ -278,6 +278,24 @@ const SHOTS: Shot[] = [
   },
   {
     /**
+     * What the run was told, which the product could not answer anywhere.
+     *
+     * A separate shot from `run-detail` rather than a wider crop of it: on a run with a
+     * timeline this section is two hundred pixels in the middle of a four-thousand-pixel
+     * page, and the claim being made — the worker's line, then the ticket a source
+     * appended under it, with the brief's own markers intact and its markup rendered as
+     * characters — is unreadable at that scale. This run has no events, so the page is
+     * the metadata, the result and the instruction, which is the frame for it.
+     *
+     * `fullPage` because the panel sits under `Result`, a little below the fold at 800px.
+     */
+    name: 'run-instructions',
+    path: '/runs/run-approved',
+    now: '2026-10-16T15:00:00.000Z',
+    fullPage: true,
+  },
+  {
+    /**
      * The queue nothing can claim, which is the state §4.3's enqueue brake is about and
      * which no shot here reached — `RUNS`'s one pending row is `claimable`.
      *

@@ -633,6 +633,59 @@ describe('running a failed job again from its page', () => {
 })
 
 /**
+ * What a run was told, which the product could not answer at all.
+ *
+ * The worker's `Prompt` field is blank on every worker a source feeds, so the instruction
+ * for a given run existed only on the job row — and the owner of a working ticket pipeline
+ * concluded the worker was running with no context. These three tests are the three claims
+ * the panel makes: both layers are there, the brief is characters rather than markup, and
+ * the page admits which part of the real prompt it does not have.
+ */
+describe('what a run was told', () => {
+  let h: Harness
+  before(async () => (h = await open('/runs/run-approved')))
+  after(async () => h.stop())
+
+  test("both layers: the worker's own line, and the brief appended under it", async () => {
+    const { page } = h
+    const text = (await page.textContent('.prompt-text')) ?? ''
+    assert.match(text, /look for isolation bugs/, "the layer configured on the worker")
+    assert.match(text, /BEGIN TICKET/, 'and the one that arrives with the job')
+    assert.match(text, /Seats are double-counted/, 'including what the ticket actually says')
+    // The brief names the same ticket the header does. A page showing two is worse than
+    // one showing neither.
+    assert.match(text, /HEI-167/)
+    assert.match((await page.textContent('.card')) ?? '', /HEI-167/)
+  })
+
+  test("a brief is rendered as text — it is somebody else's writing", async () => {
+    const block = h.page.locator('.prompt-text')
+    assert.equal(
+      await block.locator('*').count(),
+      0,
+      'one text node and no elements: nothing in a ticket body can become markup',
+    )
+    assert.match(
+      (await block.textContent()) ?? '',
+      /<b onclick="fixSeats\(\)">/,
+      'the markup in the ticket is shown as the characters it is',
+    )
+  })
+
+  /**
+   * The panel's honesty, which is the reason it can be trusted when a run is being
+   * explained: `jobs.prompt` is what the foreman stored, and the runner composes the
+   * staged-input and skill-path lines per round and keeps none of them.
+   */
+  test('and it says which part of the prompt it does not have', async () => {
+    const body = (await h.page.textContent('body')) ?? ''
+    assert.match(body, /Not the whole of what the agent read/)
+    assert.match(body, /\.ogun-in\/upstream\.json/, 'what the runner adds is named')
+    assert.match(body, /never stored/, 'and why it cannot be shown')
+  })
+})
+
+/**
  * The timeline on the run page, which is two facts a rendered string cannot hold: a
  * command's output is collapsed until somebody asks for it, and a ninety-line heredoc
  * is kept whole without owning the page.

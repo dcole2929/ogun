@@ -302,6 +302,8 @@ describe('prompt resolution', () => {
     name: string,
     config: Record<string, unknown>,
     overrides?: Record<string, string>,
+    /** A source's brief, which is appended rather than resolved — see `promptContext`. */
+    context?: Record<string, string>,
   ) => {
     const [w] = await db
       .insert(schema.workers)
@@ -322,31 +324,84 @@ describe('prompt resolution', () => {
       cycleId: c!.id,
       trigger: 'test',
       ...(overrides ? { promptOverrides: overrides } : {}),
+      ...(context ? { promptContext: context } : {}),
     })
     const [job] = await db
       .select()
       .from(schema.jobs)
       .where(eq(schema.jobs.cycleRunId, cycleRunId))
     void w
-    return job!.prompt
+    return { prompt: job!.prompt, jobId: job!.id }
   }
 
   test("a worker with no prompt inherits the skill's default_prompt", async () => {
     assert.equal(
-      await promptFor('inherits', {}),
+      (await promptFor('inherits', {})).prompt,
       'Use the review skill and start from the last deploy.',
     )
   })
 
   test('a worker prompt overrides the skill default', async () => {
-    assert.equal(await promptFor('overrides', { prompt: 'Only look at auth.' }), 'Only look at auth.')
+    assert.equal(
+      (await promptFor('overrides', { prompt: 'Only look at auth.' })).prompt,
+      'Only look at auth.',
+    )
   })
 
   test('a trigger override beats both', async () => {
     assert.equal(
-      await promptFor('triggered', { prompt: 'Only look at auth.' }, { triggered: 'Just this once.' }),
+      (await promptFor('triggered', { prompt: 'Only look at auth.' }, { triggered: 'Just this once.' }))
+        .prompt,
       'Just this once.',
     )
+  })
+
+  /**
+   * The layer a worker's `Prompt` field cannot hold, and the one that made an empty field
+   * look like a worker with no instructions: a source's brief is *appended* to whatever
+   * the layers resolved, so the job carries both halves and neither is configured.
+   *
+   * Asserted here because the run page now shows this column to a person trying to explain
+   * a run — so "the brief is in the stored prompt" is a claim the UI makes on this
+   * function's behalf, and a `promptContext` that substituted instead of appending would
+   * take the instruction away while the page still looked right.
+   */
+  test("a source's brief is appended to the resolved layer, not substituted for it", async () => {
+    const { prompt } = await promptFor(
+      'with-brief',
+      { prompt: 'Only look at auth.' },
+      undefined,
+      { 'with-brief': '-----BEGIN TICKET-----\nTicket: ENG-9\n-----END TICKET-----' },
+    )
+    assert.equal(
+      prompt,
+      'Only look at auth.\n\n-----BEGIN TICKET-----\nTicket: ENG-9\n-----END TICKET-----',
+      'both halves, separated by a blank line — one sentence running into the other reads as neither',
+    )
+  })
+
+  /**
+   * And the route hands it back, which is the only way the run page can show it.
+   *
+   * `GET /api/runs/:id` returns the whole `jobs` row today, so this passes as written —
+   * which is the point of writing it. The prompt is on the page under `Instructions` now,
+   * and narrowing that select to the columns somebody could name off the top of their head
+   * would empty that panel with nothing failing.
+   */
+  test('the run detail route hands back the prompt the job was created with', async () => {
+    const { prompt, jobId } = await promptFor('served', { prompt: 'Only look at auth.' }, undefined, {
+      served: 'Somebody has asked for changes.',
+    })
+    const [run] = await db
+      .insert(schema.runs)
+      .values({ jobId, runnerName: 'test-runner', startedAt: new Date(), outcome: 'approved' })
+      .returning()
+
+    const body = (await (await h.fetch(`/api/runs/${run!.id}`)).json()) as {
+      job: { prompt?: string }
+    }
+    assert.equal(body.job.prompt, prompt)
+    assert.match(body.job.prompt ?? '', /asked for changes/, 'the appended brief included')
   })
 
   test('a skill with no declared prompt falls back to a synthesised one', async () => {

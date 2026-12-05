@@ -284,6 +284,35 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 .error { color: var(--red); }
 
+/* The instruction a job carried, on the run page.
+
+   Mono and `pre-wrap` because the text is composed as lines — a fence, a `Ticket:` field,
+   a comment quoting a diff hunk — and reflowed as prose the markers that say "this part
+   was written by a stranger" stop being markers. `overflow-wrap: anywhere` for the urls
+   inside it, which have no break opportunity and otherwise widen the card past the page.
+
+   Capped and scrolled rather than clipped or collapsed: a pull-request brief with twenty
+   comments and their hunks is thousands of characters, and it must neither become the
+   whole page nor be truncated — a prompt shown with its end quietly missing is the one
+   failure this panel cannot afford, since the reason to read it is to find the sentence
+   that explains the run. 520px is a whole ticket brief, fence to fence, which is the size
+   this is read at most often; measured against the real `ticketBrief` output rather than
+   guessed, because a cap one line short of the common case is a box that looks truncated
+   in every screenshot of it. */
+.prompt-text {
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 520px;
+  overflow-y: auto;
+}
+
 /* run timeline */
 .timeline { display: flex; flex-direction: column; gap: 1px; }
 .event {
