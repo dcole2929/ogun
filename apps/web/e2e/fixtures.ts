@@ -1,3 +1,4 @@
+import type { api, RunSummary, RunTicket, SystemInfo } from '../src/api.ts'
 /**
  * What the control plane says, for a browser that is not talking to one.
  *
@@ -107,7 +108,7 @@ const worker = (
   schedule: null,
   nextRun: null,
   drivenBy: null,
-  effectivePrompt: { text: '', source: 'skill' },
+  effectivePrompt: { text: '', source: 'skill' as const },
   gate: gateFor(over.permissions ?? 'reviewer'),
 })
 
@@ -148,7 +149,7 @@ export const LENS_POLICY = {
   },
 }
 
-export const WORKERS = {
+export const WORKERS: Awaited<ReturnType<typeof api.allWorkers>> = {
   workers: [
     worker('adversarial-review', 'ogun'),
     worker('scope-a-ticket', 'ogun', { permissions: 'observer' }),
@@ -182,13 +183,15 @@ const skill = (name: string, project: string) => ({
     allowImplicitInvocation: false,
     referencePaths: [],
     bodyLength: 0,
+    defaultPrompt: null,
+    versionHash: 'h',
   },
   project: { slug: project },
   workers: [],
 })
 
 /** The same built-in indexed once per project — the row that started all of this. */
-export const SKILLS = {
+export const SKILLS: Awaited<ReturnType<typeof api.skills>> = {
   skills: [skill('scope-a-ticket', 'ogun'), skill('scope-a-ticket', 'heirchive-api')],
 }
 
@@ -212,7 +215,7 @@ export const SKILLS_FOR_FORM = {
  * returns them: a healthy linear source, a healthy github source, one that is failing with
  * everything a failure carries, and one whose stored config this build cannot read.
  */
-export const SOURCES = {
+export const SOURCES: Awaited<ReturnType<typeof api.sources>> = {
   sources: [
     {
       id: 's1',
@@ -466,7 +469,7 @@ export const LINEAR_OPTIONS_UNREACHABLE = {
 }
 
 /** The project's cycles, as the cycle picker reads them. */
-export const CYCLES = {
+export const CYCLES: Awaited<ReturnType<typeof api.cycles>> = {
   cycles: [
     { id: 'c1', name: 'ticket', standalone: false },
     { id: 'c2', name: 'nightly-review', standalone: false },
@@ -494,11 +497,11 @@ export const CYCLES = {
  */
 const run = (
   id: string,
-  over: Record<string, unknown> = {},
-  produced: Record<string, unknown> = {},
-  job: Record<string, unknown> = {},
+  over: Partial<RunSummary['run']> = {},
+  produced: Partial<NonNullable<RunSummary['produced']>> = {},
+  job: Partial<RunSummary['job']> = {},
   /** `null` for a run no source started — the dash case the Ticket column has to show. */
-  ticket: Record<string, unknown> | null = { key: 'HEI-167', url: 'https://linear.app/heirchive/issue/HEI-167' },
+  ticket: RunTicket | null = { key: 'HEI-167', url: 'https://linear.app/heirchive/issue/HEI-167' },
   /**
    * The server's verdict on running this job again, which the page never derives for
    * itself — see `rerunVerdict`. Available by default because most rows are, and the two
@@ -506,7 +509,7 @@ const run = (
    * published. Those two are the whole policy, so a fixture set where both are absent is
    * one the refusals cannot be tested against.
    */
-  rerun: Record<string, unknown> = { available: true, reason: null },
+  rerun: NonNullable<RunSummary['rerun']> = { available: true, reason: null },
 ) => ({
   run: {
     id,
@@ -561,7 +564,7 @@ const PUBLISHED_REFUSAL = {
     'for.',
 }
 
-export const RUNS = {
+export const RUNS: Awaited<ReturnType<typeof api.runs>> = {
   runs: [
     // `job.state` matters here: a run with no `endedAt` whose job has been swept to
     // `failed` is abandoned, not in flight, and the list has to tell them apart.
@@ -886,7 +889,7 @@ export const RERUN_PRESSED = {
  * photograph do not render otherwise — the server refuses a key over a non-loopback
  * transport, and the page hides the form rather than offering one that will 403.
  */
-export const SYSTEM = {
+export const SYSTEM: SystemInfo = {
   controlPlane: {
     bind: '127.0.0.1',
     port: 7777,
