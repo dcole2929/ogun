@@ -202,7 +202,7 @@ export async function open(
     // The two endpoints that take `?project=` filter server-side, so a browser test that
     // ignored it would let a scoped page look correct while the real one did not.
     if (project && url.pathname === '/api/skills') {
-      body = { skills: SKILLS.skills.filter((s) => s.project.slug === project) }
+      body = { skills: SKILLS.skills.filter((s) => s.project?.slug === project) }
     }
     if (project && url.pathname === '/api/workers') {
       body = { ...WORKERS, workers: WORKERS.workers.filter((w) => w.project.slug === project) }

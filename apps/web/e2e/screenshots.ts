@@ -112,6 +112,53 @@ const edit = async (page: Awaited<ReturnType<typeof open>>['page'], source: stri
 
 const editLinear = (page: Awaited<ReturnType<typeof open>>['page']) => edit(page, 'linear-todo')
 
+/**
+ * Put a heading at the top of the frame, and refuse to take the shot if it is not there.
+ *
+ * ### Why this throws
+ *
+ * The two call sites below used to do this inline with `heading?.scrollIntoView(...)`,
+ * and one of them went stale: the `h2` was renamed, `find` returned `undefined`, the
+ * optional call did nothing, and the shot quietly became a picture of the top of
+ * Settings. It stayed that way for weeks. Nothing failed, because a scroll that does not
+ * happen is not an error — it is a photograph of somewhere else.
+ *
+ * ### Why the message is built from the argument
+ *
+ * The first version of this guard hardcoded the heading in its own error string, so the
+ * selector and the message could disagree — and they did, within an hour of being
+ * written. One copy of the name, used for both the search and the sentence.
+ *
+ * `subject` says what the shot is of, because the person reading this failure is looking
+ * at a renamed heading and needs to know what the shot was trying to frame before they
+ * can choose the new target.
+ */
+type ShotPage = Awaited<ReturnType<typeof open>>['page']
+
+async function scrollToHeading(
+  page: ShotPage,
+  heading: string,
+  subject: string,
+): Promise<void> {
+  await page.evaluate(
+    ({ heading, subject }: { heading: string; subject: string }) => {
+      const found = [...document.querySelectorAll('h2')].find((h) => h.textContent === heading)
+      if (!found) {
+        throw new Error(
+          `no <h2> reads "${heading}" — this shot scrolls to it so the frame holds ` +
+            `${subject}. Without it the picture is the top of the page. Point this at ` +
+            'whatever the heading says now.',
+        )
+      }
+      // `scrollIntoView`, not `scrollIntoViewIfNeeded`: a heading one pixel inside the
+      // viewport makes "if needed" a no-op. `instant` because a smooth scroll is a
+      // shutter falling mid-animation.
+      found.scrollIntoView({ block: 'start', behavior: 'instant' })
+    },
+    { heading, subject },
+  )
+}
+
 const SHOTS: Shot[] = [
   /**
    * The machines, and the control that asks one to look at its harnesses again.
@@ -491,12 +538,11 @@ const SHOTS: Shot[] = [
       // `scrollIntoView` a no-op on `undefined`, so the shot silently became a picture of
       // the top of Settings — a scroll target that goes stale fails by photographing the
       // wrong thing rather than by throwing.
-      await page.evaluate(() => {
-        const heading = [...document.querySelectorAll('h2')].find(
-          (h) => h.textContent === 'Default models',
-        )
-        heading?.scrollIntoView({ block: 'start', behavior: 'instant' })
-      })
+      await scrollToHeading(
+        page,
+        'Default models',
+        'the table, rather than the top of Settings',
+      )
     },
   },
   {
@@ -593,10 +639,7 @@ const SHOTS: Shot[] = [
       // The subject of the shot, waited for rather than assumed: a shutter that falls
       // before the answer lands photographs the page that was already there.
       await card.getByText(/The application is kept/).waitFor({ timeout: 5_000 })
-      await page.evaluate(() => {
-        const heading = [...document.querySelectorAll('h2')].find((h) => h.textContent === 'Linear')
-        heading?.scrollIntoView({ block: 'start', behavior: 'instant' })
-      })
+      await scrollToHeading(page, 'Linear', 'the card this shot is about')
     },
   },
   /**
