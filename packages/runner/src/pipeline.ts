@@ -5,6 +5,8 @@ import {
   baseImage,
   candidateImage,
   findingsDocumentSchema,
+  isModelAlias,
+  modelOverlap,
   parseFingerprint,
   projectImage,
   PROJECT_CONFIG_PATH,
@@ -21,6 +23,7 @@ import {
   writeSecretFile,
   type ClaimedJob,
   type GateResult,
+  type ModelOverlap,
   type PinnedPolicies,
   type RunEvent,
   type RunOutcome,
@@ -930,6 +933,15 @@ export async function executeJob(
     }
 
     /**
+     * One model doing both jobs, in words, or `undefined` when two are. Computed here so
+     * the condition the timeline turns on and the sentence it carries are the same
+     * decision — a boolean beside prose is two things to keep in step, and the boolean
+     * won last time.
+     */
+    const coincidence =
+      job.permissions === 'modifier' ? reviewerCoincidenceNote(reviewer, model) : undefined
+
+    /**
      * Recorded on every run, not only when something was copied. Which skill a run
      * actually got is the single most useful thing for explaining its behaviour later —
      * `project` means the repo's own, `builtin` means Ogun's, and the difference changes
@@ -996,24 +1008,25 @@ export async function executeJob(
        * has one model for both roles by account constraint, so this is the normal state
        * there, and the thing worth recording is that it *was* the state rather than that
        * somebody got away with something.
+       *
+       * `overlap` rides along beside `sameAsWorker` because the flag now covers two
+       * claims of different strength — `exact` saw one name twice, `probable` inferred it
+       * from an alias — and a reader filtering the timeline on a field should be able to
+       * tell which it is without parsing the prose.
        */
-      ...(reviewer.sameAsWorker && job.permissions === 'modifier'
+      ...(coincidence !== undefined
         ? [
             {
               type: 'runner.note' as const,
               ts: new Date().toISOString(),
               seq: nextSeq(parser),
               payload: {
-                note:
-                  `the reviewer and the worker both resolve to ${reviewer.model} on this ` +
-                  `runtime, so any review lens here is a second pass by the model that ` +
-                  `wrote the patch rather than a second opinion` +
-                  (reviewer.source === 'declared'
-                    ? ' — this worker asked for that in `verify.reviewer.model`'
-                    : ''),
+                note: coincidence,
                 reviewerModel: reviewer.model,
                 reviewerSource: reviewer.source,
+                workerModel: model,
                 sameAsWorker: true,
+                overlap: reviewer.overlap,
               },
             },
           ]
@@ -2411,20 +2424,77 @@ export async function projectTestCommand(
  * caller puts a sentence on the timeline: a second opinion from the same model is worth
  * having and worth knowing about, and the failure mode is believing you have two houses
  * reading the patch when you have one.
+ *
+ * ### Two names for one model count as coinciding
+ *
+ * This compared the two names with `===`, which answered "two different models" for
+ * `opus` against `claude-opus-5-5` — an alias and the pinned id it almost certainly
+ * names. That is one model doing both jobs, reported as two, which is the one case the
+ * whole arrangement exists to catch. `modelOverlap` decides it now, and `overlap` carries
+ * *how* it was decided, because the alias case is an inference and the sentence on the
+ * timeline has to say so rather than assert it. See that function for why this build is
+ * not allowed to resolve the alias and why same-family alone is not the rule.
  */
 export function reviewerModel(
   job: { runtime: string; verify?: unknown },
   workerModel: string | undefined,
-): { model: string | undefined; source: 'declared' | 'default'; sameAsWorker: boolean } {
+): {
+  model: string | undefined
+  source: 'declared' | 'default'
+  /** `true` for a certain *or* an inferred coincidence — `overlap` tells them apart. */
+  sameAsWorker: boolean
+  overlap: ModelOverlap
+} {
   const declared = job.verify ? verifySchema.parse(job.verify).reviewer?.model : undefined
   const model = declared ? resolveModel(job.runtime, declared) : resolveModel(job.runtime)
+  // Both undefined is not a coincidence worth reporting: neither side pinned anything, so
+  // there is no claim about two models to be wrong about. `modelOverlap` holds that rule.
+  const overlap = modelOverlap(model, workerModel)
   return {
     model,
     source: declared ? 'declared' : 'default',
-    // Both undefined is not a coincidence worth reporting: neither side pinned anything,
-    // so there is no claim about two models to be wrong about.
-    sameAsWorker: model !== undefined && model === workerModel,
+    sameAsWorker: overlap !== 'none',
+    overlap,
   }
+}
+
+/**
+ * The sentence the run timeline carries when one model is doing both jobs — or probably is.
+ *
+ * Separate from `reviewerModel` so the wording is testable without a run, and because the
+ * two cases are not the same claim. The exact case states a fact. The alias case states an
+ * inference *and names the thing it cannot see*: which model the harness picks for an
+ * alias is decided on the machine that runs it, so the note says "probably" and says why.
+ * A reader who checks a confident note and finds it overstated stops reading the next one,
+ * and this note's whole value is being believed the once it matters.
+ *
+ * `undefined` when there is nothing to report, so the caller has one condition rather than
+ * a boolean it has to keep in step with the prose.
+ */
+export function reviewerCoincidenceNote(
+  reviewer: { model: string | undefined; source: 'declared' | 'default'; overlap: ModelOverlap },
+  workerModel: string | undefined,
+): string | undefined {
+  if (reviewer.overlap === 'none') return undefined
+  // Only ever one of the two, by `modelOverlap`'s own rule: a pinned id against a pinned
+  // id is two models and never reaches here.
+  const alias = reviewer.model !== undefined && isModelAlias(reviewer.model) ? reviewer.model : workerModel
+  const asked =
+    reviewer.source === 'declared' ? ' — this worker asked for that in `verify.reviewer.model`' : ''
+  if (reviewer.overlap === 'exact') {
+    return (
+      `the reviewer and the worker both resolve to ${reviewer.model} on this runtime, so ` +
+      `any review lens here is a second pass by the model that wrote the patch rather ` +
+      `than a second opinion${asked}`
+    )
+  }
+  return (
+    `the reviewer resolves to ${reviewer.model} and the worker to ${workerModel}, which are ` +
+    `probably one model: "${alias}" means whichever model of that family the harness serves ` +
+    `newest, and that is decided on the machine running the harness rather than here. If ` +
+    `they are one model, any review lens here is a second pass by the model that wrote the ` +
+    `patch rather than a second opinion${asked}`
+  )
 }
 
 export function sandboxDowngrade(input: {

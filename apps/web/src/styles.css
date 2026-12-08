@@ -283,6 +283,12 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
 
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 .error { color: var(--red); }
+/* Amber, not red, and the distinction carries meaning rather than decoration: a `warn` is
+   something this build *inferred* and cannot confirm — the reviewer-is-the-worker check
+   reading an alias against a pinned id of its family. Red for what is certainly wrong,
+   amber for what is probably wrong, because a reader who checks a red sentence and finds
+   it was a guess stops believing the next one. */
+.warn { color: var(--yellow); }
 
 /* The instruction a job carried, on the run page.
 
@@ -424,6 +430,7 @@ button.primary { background: var(--accent); color: #16110a; border-color: var(--
    about the pickers under it and has to stay with them. */
 .form > .note { grid-column: 1 / -1; margin: 0; }
 .form small.error { color: var(--red); }
+.form small.warn { color: var(--yellow); }
 
 /* The verify gate panel — see WorkerForm's VerifyGateField. Boxed rather than left as
    another pair of fields in the grid, because it is one subject: the lenses a worker

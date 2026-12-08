@@ -595,6 +595,34 @@ const effortsFor = (runtime: string, model: string, sys?: System): readonly stri
 /** Aliases mean "newest of that family" to the harness, and are labelled as such. */
 const ALIASES = ['opus', 'sonnet', 'haiku', 'fable']
 
+/** Which family a name belongs to: the alias *is* the family, a pinned id contains it. */
+const familyOf = (model: string): string | undefined =>
+  ALIASES.find((f) => model === f || model.includes(`-${f}-`) || model.includes(`${f}-`))
+
+/**
+ * Whether two model names are one model, and how sure this page may sound saying so.
+ *
+ * A copy of `modelOverlap` in core, for the reason `STATUS_HELP` in `ui.tsx` is a copy:
+ * `apps/web` must not grow a dependency on `@ogun/core`, which would drag zod and the
+ * config loader into a browser bundle for the sake of four words. What keeps the copy
+ * honest is a test rather than a convention — `render.test.tsx` imports core's version by
+ * relative path and fails if the two disagree on any case.
+ *
+ * The rule, and core's comment argues it at length: equal names are one model; an alias
+ * against a pinned id of its family is *probably* one model, since the alias resolves on
+ * the machine that runs the harness and nothing here can see which id it lands on; two
+ * pinned ids of one family (`claude-opus-5-5` against `claude-opus-5`) are two models and
+ * must not warn, because reviewing with the cheaper opus on purpose is a correct setup and
+ * a field that cries wolf on a correct setup is a field people stop reading.
+ */
+export const reviewerOverlap = (a: string, b: string): 'none' | 'exact' | 'probable' => {
+  if (!a || !b) return 'none'
+  if (a === b) return 'exact'
+  const fam = familyOf(a)
+  if (fam === undefined || fam !== familyOf(b)) return 'none'
+  return ALIASES.includes(a) !== ALIASES.includes(b) ? 'probable' : 'none'
+}
+
 /**
  * What the harness will try if the pinned model cannot be served, for the sentence under
  * the field.
@@ -604,7 +632,7 @@ const ALIASES = ['opus', 'sonnet', 'haiku', 'fable']
  * already has. The property worth keeping true is the *order*; core's tests own that.
  */
 const fallbackChain = (runtime: string, model: string, sys?: System): string[] => {
-  const fam = ALIASES.find((f) => model === f || model.includes(`-${f}-`) || model.includes(`${f}-`))
+  const fam = familyOf(model)
   const catalogue = sys?.modelCatalogue?.[runtime] ?? []
   const sameFamily = fam === undefined ? [] : catalogue.filter((m) => m.includes(fam))
   return [...new Set([model, ...sameFamily, runtimeDefault(runtime, sys)].filter((m) => m !== ''))]
@@ -714,7 +742,16 @@ function VerifyGateField({
   const declaredReviewerModel = v.reviewer?.model ?? ''
   const effectiveReviewer = declaredReviewerModel || reviewerDefault
   const effectiveWorker = workerModel || reviewerDefault
-  const reviewerIsWorkers = effectiveReviewer !== '' && effectiveReviewer === effectiveWorker
+  /**
+   * Whether one model is doing both jobs. `probable` is the alias case — `opus` against
+   * `claude-opus-5-5` — which the `===` this replaced read as two models, so the field
+   * stayed quiet in the one arrangement it exists to object to. It is a separate state
+   * rather than folded into the error because the page cannot resolve an alias and must
+   * not sound as though it did; `reviewerOverlap` says why.
+   */
+  const overlap = reviewerOverlap(effectiveReviewer, effectiveWorker)
+  /** Whichever of the pair was the alias — by the rule above, exactly one of them is. */
+  const alias = ALIASES.includes(effectiveReviewer) ? effectiveReviewer : effectiveWorker
 
   return (
     <div className="wide gate">
@@ -883,7 +920,9 @@ function VerifyGateField({
               </option>
             ))}
           </select>
-          <small className={reviewerIsWorkers ? 'error' : 'muted'}>
+          <small
+            className={overlap === 'exact' ? 'error' : overlap === 'probable' ? 'warn' : 'muted'}
+          >
             Used by the <span className="mono">agent</span> lens named{' '}
             <span className="mono">review</span> above: after this worker writes its patch, this
             model reads the diff and judges it. Unset takes{' '}
@@ -896,12 +935,30 @@ function VerifyGateField({
             ) : null}
             . The point is that it is a <em>second</em> reader, so it is worth setting when this
             worker runs on something cheap.
-            {reviewerIsWorkers && (
+            {overlap === 'exact' && (
               <>
                 {' '}
                 <strong>This is the model that writes the patch.</strong> A patch graded by the
                 model that wrote it is the cheap half of a second opinion and the wrong half;
                 the run says so on its timeline either way.
+              </>
+            )}
+            {/*
+              Hedged on purpose, and the hedge is the content. An alias is resolved by the
+              harness on the machine that runs it, so "probably" is the strongest true thing
+              this page can say — and it names both halves so a reader can settle it from
+              what they know about their own fleet, which is more than this build knows.
+            */}
+            {overlap === 'probable' && (
+              <>
+                {' '}
+                <strong>This is probably the model that writes the patch.</strong> The reviewer
+                resolves to <span className="mono">{effectiveReviewer}</span> and this worker to{' '}
+                <span className="mono">{effectiveWorker}</span>, and{' '}
+                <span className="mono">{alias}</span> means whichever model of that family the
+                harness serves newest — decided on the machine that runs it, not here. If they
+                are one model, the patch is graded by its own author: the cheap half of a second
+                opinion and the wrong half. The run says which it saw on its timeline.
               </>
             )}
           </small>

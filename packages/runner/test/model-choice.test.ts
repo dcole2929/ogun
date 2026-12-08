@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { DEFAULT_MODELS, MODEL_ENV } from '@ogun/core'
-import { reviewerModel } from '../src/pipeline.ts'
+import { reviewerCoincidenceNote, reviewerModel } from '../src/pipeline.ts'
 import { modelFallbacks, resolveModel } from '../src/runtimes/index.ts'
 
 /**
@@ -107,6 +107,80 @@ test('a reviewer that is the worker model says so', () => {
     'opus',
   )
   assert.equal(chosen.sameAsWorker, true)
+  assert.equal(chosen.overlap, 'exact')
+})
+
+/**
+ * The case the warning was written for and did not catch.
+ *
+ * `opus` and `claude-opus-5-5` are one model under two names — the alias means "newest of
+ * that family" — so this worker's patch is graded by its own author. The comparison was
+ * `===`, which read two different strings as two different models and stayed silent in
+ * precisely the arrangement §4.7's second half exists to object to.
+ */
+test('a reviewer alias against a pinned worker of its family warns, and says it inferred it', () => {
+  const chosen = reviewerModel(
+    { runtime: 'claude', verify: { reviewer: { model: 'opus' } } },
+    'claude-opus-5-5',
+  )
+  assert.equal(chosen.sameAsWorker, true, 'one model doing both jobs is the thing to report')
+  assert.equal(chosen.overlap, 'probable', 'and it is an inference, not a reading')
+
+  const note = reviewerCoincidenceNote(chosen, 'claude-opus-5-5')
+  assert.ok(note)
+  assert.match(note, /probably one model/, 'the note hedges, because the build cannot resolve it')
+  assert.match(note, /opus/)
+  assert.match(note, /claude-opus-5-5/, 'and names both halves so a reader can settle it')
+  assert.match(note, /decided on the machine running the harness/, 'and says who does resolve it')
+  assert.match(note, /verify\.reviewer\.model/, 'a declared reviewer is still named as declared')
+})
+
+/**
+ * The half that must not get louder. A `claude-opus-5-5` worker reviewed by the cheaper
+ * `claude-opus-5` is two models and a sensible thing to configure; a same-family rule
+ * would warn on it, and a warning that fires on a correct setup is one nobody reads twice.
+ */
+test('two pinned models of one family are two reviewers and are not warned about', () => {
+  const chosen = reviewerModel(
+    { runtime: 'claude', verify: { reviewer: { model: 'claude-opus-5' } } },
+    'claude-opus-5-5',
+  )
+  assert.equal(chosen.sameAsWorker, false)
+  assert.equal(chosen.overlap, 'none')
+  assert.equal(reviewerCoincidenceNote(chosen, 'claude-opus-5-5'), undefined, 'nothing to say')
+})
+
+test('two families are never a coincidence, however they are spelled', () => {
+  for (const [reviewer, worker] of [
+    ['opus', 'sonnet'],
+    ['opus', 'claude-sonnet-5-5'],
+    ['claude-haiku-5-5', 'claude-opus-5-5'],
+  ] as const) {
+    const chosen = reviewerModel(
+      { runtime: 'claude', verify: { reviewer: { model: reviewer } } },
+      worker,
+    )
+    assert.equal(chosen.sameAsWorker, false, `${reviewer} vs ${worker}`)
+    assert.equal(reviewerCoincidenceNote(chosen, worker), undefined)
+  }
+})
+
+/**
+ * The exact note still asserts, because there is nothing inferred about it: two identical
+ * names are one model, and this is every codex modifier by account constraint.
+ */
+test('the certain case states a fact rather than hedging', () => {
+  // The reviewer written out rather than resolved, so the sentence under test does not
+  // depend on this machine's `OGUN_CODEX_MODEL` — codex's one model for both jobs is the
+  // configuration being described, not the configuration the suite happens to run in.
+  const note = reviewerCoincidenceNote(
+    { model: 'gpt-5.6-sol', source: 'default', overlap: 'exact' },
+    'gpt-5.6-sol',
+  )
+  assert.ok(note)
+  assert.match(note, /both resolve to/)
+  assert.doesNotMatch(note, /probably/, 'a certain coincidence must not sound like a guess')
+  assert.doesNotMatch(note, /verify\.reviewer\.model/, 'nothing was declared here')
 })
 
 test('no model on either side is not a coincidence worth reporting', () => {

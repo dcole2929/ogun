@@ -259,6 +259,80 @@ const family = (model: string): string | undefined =>
   FAMILIES.find((f) => model === f || model.includes(`-${f}-`) || model.includes(`${f}-`))
 
 /**
+ * The names that mean "the newest model of that family" instead of one model.
+ *
+ * The same four words as `FAMILIES`, and that is a property of `claude --model` rather
+ * than a coincidence this file is free to flatten: the alias for the opus family *is*
+ * spelled `opus`. Exported because the alias-ness of a name is now load-bearing outside
+ * this file — `modelOverlap` turns on it, and a caller writing the sentence a person
+ * reads has to name which of two names was the alias.
+ */
+export const MODEL_ALIASES: readonly string[] = FAMILIES
+export const isModelAlias = (model: string): boolean => MODEL_ALIASES.includes(model)
+
+/**
+ * Whether two model names are one model, and how sure this build is entitled to sound.
+ *
+ * - `exact` — the same name, so the same model.
+ * - `probable` — an alias and a pinned id of its family, which the harness very likely
+ *   serves as one model but which nothing here can confirm.
+ * - `none` — two models, as far as anything knowable goes.
+ */
+export type ModelOverlap = 'none' | 'exact' | 'probable'
+
+/**
+ * ### The case `===` missed, which was the case the comparison existed for
+ *
+ * `opus` and `claude-opus-5-5` are one model wearing two names: the alias means "newest
+ * of that family" and the pinned id names the model it is newest *of*. So a modifier
+ * pinned to `claude-opus-5-5` and reviewed by `opus` has its patch graded by its own
+ * author — the thing §4.7's second half exists to prevent — and the string equality that
+ * used to answer this said "two different models" and warned about nothing. The warning
+ * was silent in precisely the configuration it was written for.
+ *
+ * ### Why the answer has three values rather than two
+ *
+ * An alias resolves on the machine that runs the harness. `claude --model opus` picks
+ * whatever is newest *there, today*, and no amount of looking from this side settles it:
+ * claude has no model-listing command, so its entry in a runner's fleet report is
+ * `probed: false` — this build's own catalogue wearing a measured name — and even a
+ * genuinely probed report (codex's) enumerates ids without saying what an alias points
+ * at. `MODEL_CATALOGUE`'s order is not an answer either; it is "best first" by the
+ * judgement of whoever last edited it, and this file's own header says the list is wrong
+ * the week after it is written. Resolving `opus` to the first opus id on that list would
+ * convert a guess into an assertion, and it would get the interesting case backwards: the
+ * week `claude-opus-5-5` is retired, `opus` is `claude-opus-5`, and a build reasoning from
+ * the stale list would state confidently that two names are two models when they are one.
+ *
+ * So the inferred case is `probable` and every caller says "probably" out loud. A warning
+ * that claims more than it knows is one somebody checks once, finds overstated, and stops
+ * reading — and then it is worth less than nothing, because it was the loud thing that was
+ * supposed to be enough.
+ *
+ * ### What is deliberately *not* a coincidence
+ *
+ * Two pinned ids of one family — `claude-opus-5-5` and `claude-opus-5` — are two models,
+ * and this returns `none`. A plain "same family warns" rule would fire on a modifier
+ * reviewed by the older opus on purpose, which is both a sensible configuration and the
+ * most likely thing anybody sets in this field. A warning that fires on a correct setup
+ * is a warning everyone learns to filter, and the true one then arrives in a channel
+ * nobody reads. A pinned id is an exact name; only an alias is a question.
+ */
+export function modelOverlap(a: string | undefined, b: string | undefined): ModelOverlap {
+  // An absent name on either side is not a claim about two models that could be wrong.
+  // Callers resolve "said nothing" to the runtime default before asking, so an empty
+  // string here means "this host sends no `-m` at all" — which names no model to compare.
+  if (!a || !b) return 'none'
+  if (a === b) return 'exact'
+  const fam = family(a)
+  if (fam === undefined || fam !== family(b)) return 'none'
+  // Exactly one side an alias. Both being aliases of one family is impossible (there is
+  // one alias per family, so they would be equal); neither being an alias means two
+  // pinned ids, which are two models — see above.
+  return isModelAlias(a) !== isModelAlias(b) ? 'probable' : 'none'
+}
+
+/**
  * One model, as a machine reports it.
  *
  * `efforts` is per model rather than per runtime because codex's are: `gpt-5.6-sol`
