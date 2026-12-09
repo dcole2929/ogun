@@ -147,6 +147,10 @@ export const scopeSchema = z.object({
    * automatic ever looks at that card again. A decline with no reason is not a terse
    * result; it is a ticket that disappears.
    *
+   * A person can put it back — `ogun reconsider` releases the claim — and that makes this
+   * sentence *more* load-bearing rather than less: it is what somebody reads when deciding
+   * whether the "no" still stands under a skill that has been rewritten since.
+   *
    * Required on an admit too, and that is the less obvious half. It records what the
    * evaluator thought it was admitting, which is the first thing anybody wants when a
    * pipeline three nodes later produces something nobody recognises.

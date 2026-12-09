@@ -413,6 +413,23 @@ const sourcesPayload = () => ({
       detail: null,
       cycleRunId: 'run-1',
       createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+      forgottenAt: null,
+    },
+    /**
+     * A ticket whose claim somebody has already released. It is still an emission — the
+     * row is stamped rather than deleted, so the run it produced keeps its subject — but it
+     * means the opposite of the row above, and the card must not keep promising that it
+     * will never be emitted again.
+     */
+    {
+      externalKey: 'HEI-40',
+      externalId: 'uuid-40',
+      sourceName: 'tickets',
+      outcome: 'emitted',
+      detail: null,
+      cycleRunId: 'run-0',
+      createdAt: new Date(Date.now() - 86_400_000).toISOString(),
+      forgottenAt: new Date(Date.now() - 600_000).toISOString(),
     },
   ],
   ticket: null,
@@ -473,6 +490,53 @@ test('tickets that already produced work are named on the page', () => {
   })
   assert.match(html, /HEI-42/)
   assert.match(html, /looks untouched/)
+})
+
+/**
+ * **The property: at-most-once has a visible exit, on the row it applies to.**
+ *
+ * The emission list is where a reader is told "each of these became a cycle run once and
+ * will not be emitted again" — which was true of every row and had no remedy anywhere. A
+ * ticket declined by an evaluator somebody has since rewritten is the case the whole
+ * feature exists for, and the control has to be on the row that states the dead end.
+ */
+test('a ticket that already produced work offers to be reconsidered', () => {
+  const html = render(<CoveragePage />, (qc) => {
+    qc.setQueryData(['projects'], { projects: [{ slug: 'ogun' }] })
+    qc.setQueryData(['sources', 'ogun'], sourcesPayload())
+  })
+  assert.match(
+    html,
+    /<button class="linklike"[^>]*>reconsider</,
+    'the control is in the row, not on a page of its own',
+  )
+  assert.match(
+    html,
+    /releases the claim/,
+    'and the card says what it does, since "reconsider" alone names no mechanism',
+  )
+})
+
+/**
+ * The other half, and the one that is easy to get wrong by omission: a row whose claim has
+ * already been released must stop offering the control and say what it is waiting for.
+ * Offering it again would be the one refusal a reader cannot see coming — the press has
+ * happened; the poll is what has not.
+ */
+test('a reconsidered ticket says the claim is released rather than offering it again', () => {
+  const html = render(<CoveragePage />, (qc) => {
+    qc.setQueryData(['projects'], { projects: [{ slug: 'ogun' }] })
+    qc.setQueryData(['sources', 'ogun'], sourcesPayload())
+  })
+  // The instant, not a word like "done": what has not happened yet is the poll, and a
+  // reader needs to know whether it has had time to come round. Asserted in two halves
+  // because React puts a comment marker between adjacent text nodes.
+  assert.match(html, />reconsidered /)
+  assert.match(html, /10m ago/)
+  assert.match(html, /the next poll emits it again/)
+  // One control, for `HEI-42`. The released row has none. Counted on the button rather
+  // than on the word, which also appears in the card's own sentence above the list.
+  assert.equal(html.match(/<button class="linklike"[^>]*>reconsider</g)?.length, 1)
 })
 
 /** A project with no sources renders no panel at all — most projects have none. */

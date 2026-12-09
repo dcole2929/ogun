@@ -86,6 +86,8 @@ type Emission = {
   detail: string | null
   cycleRunId: string | null
   createdAt: string
+  /** Set once somebody released the claim — see `ogun reconsider` at the foot of this file. */
+  forgottenAt: string | null
 }
 
 export async function sourcesList(args: string[], serverUrl: string): Promise<void> {
@@ -215,7 +217,12 @@ export async function sourcesList(args: string[], serverUrl: string): Promise<vo
     console.log('')
     console.log(bold('recently emitted'))
     for (const e of emitted.slice(0, 5)) {
-      console.log(`  ${cyan(e.externalKey)} ${dim(`${ago(e.createdAt)} · via ${e.sourceName}`)}`)
+      console.log(
+        `  ${cyan(e.externalKey)} ${dim(`${ago(e.createdAt)} · via ${e.sourceName}`)}` +
+          // A reconsidered row is still an emission and no longer a claim, and this list is
+          // the one place a reader is told "each of these will not come back".
+          (e.forgottenAt ? ` ${green(`· reconsidered ${ago(e.forgottenAt)}`)}` : ''),
+      )
     }
     console.log(dim('  `ogun sources --ticket <key>` answers "has this one already run?"'))
   }
@@ -334,6 +341,17 @@ function reportTicket(ticket: string, emissions: Emission[], sources: SourceRow[
         ),
       )
       console.log(dim('  is untouched because Ogun never writes back (ADR-0004).'))
+      if (e.forgottenAt) {
+        console.log(
+          green(`  reconsidered ${ago(e.forgottenAt)}: the claim is released, and the next poll`),
+        )
+        console.log(green('  emits it again if it still passes its source filter.'))
+      } else {
+        console.log(
+          dim(`  \`ogun reconsider ${e.externalKey}\` releases the claim if the judgement`),
+        )
+        console.log(dim('  behind it has gone stale.'))
+      }
     } else {
       console.log(
         `${cyan(e.externalKey)} ${red('was claimed and its cycle run could not be started')} ` +
@@ -343,7 +361,10 @@ function reportTicket(ticket: string, emissions: Emission[], sources: SourceRow[
       console.log(
         dim('  The claim was kept deliberately: at most once. It will not be retried on its'),
       )
-      console.log(dim('  own — fix what it names, then delete the emission row to let it back in.'))
+      console.log(
+        dim(`  own — fix what it names, then \`ogun reconsider ${e.externalKey} --apply\` to`),
+      )
+      console.log(dim('  release the claim so the next poll can pick it up.'))
     }
   }
 }
@@ -416,3 +437,251 @@ function wrapped(text: string, width: number): string[] {
   if (line !== '') out.push(line)
   return out
 }
+
+/**
+ * `ogun reconsider` — the one way out of the emission ledger (§4.13).
+ *
+ * ### Why there has to be a way out
+ *
+ * `source_emissions` is unique on `(project, external id)` and the insert is the claim, so
+ * a ticket is emitted at most once ever. That is load-bearing: Ogun writes nothing back to
+ * Linear, so a five-minute poll would otherwise re-dispatch every open card forever.
+ *
+ * It also had no exit. A ticket whose scope job admission refused, whose harness crashed
+ * before any judgement, or which an evaluator declined under a skill that has since been
+ * rewritten was spent for good — on the machine this was written for, nine of thirty-three
+ * emissions in one day never received a judgement at all and could never receive one. The
+ * remedy was to open psql and delete a row.
+ *
+ * ### Why it is a verb at the top level and not `ogun sources …`
+ *
+ * `sources` is a listing noun that deliberately takes no positionals, because `ogun
+ * sources tickets` could mean a project or a source and is refused rather than guessed.
+ * Hanging a verb that *releases claims* off it would make the one dangerous thing in this
+ * area the one thing reached by a bare word. So it sits beside `trigger` and `rerun`, which
+ * is the company it keeps: the three ways work gets queued by hand. It lives in this file
+ * because it reads this file's ledger, the same way `rerun` lives beside `runs`.
+ *
+ * ### Why a dry run is the default
+ *
+ * Because `--declined` can queue a night's work in one keystroke, and because the thing
+ * worth reading before you do is what each attempt *cost*. One rule for both selections
+ * rather than a friendlier default for a single ticket: a flag that means "do it" for one
+ * shape and "show me" for another is a flag somebody learns wrong once and then types
+ * fast.
+ */
+
+const RECONSIDER_USAGE =
+  'ogun reconsider <ticket>… | --unjudged | --declined  [--project <slug>] [--apply]'
+
+type Candidate = {
+  externalKey: string
+  sourceName: string
+  emittedAt: string
+  fate: string
+  story: string
+  cycleRunId: string | null
+  cycleState: string | null
+  runs: Array<{ nodeKey: string; workerName: string; outcome: string | null }>
+  spentCents: number | null
+  publishedAs: string | null
+  forgottenAt: string | null
+  willBePolled: { source: string; pollMinutes: number } | null
+  verdict: { allowed: boolean; reason?: string }
+}
+
+type ReconsiderBody = {
+  applied: boolean
+  candidates: Candidate[]
+  refused: Candidate[]
+  missing: string[]
+}
+
+export async function reconsider(args: string[], serverUrl: string): Promise<void> {
+  const { flags, positionals } = parse(
+    args,
+    {
+      '--project': 'string',
+      '--unjudged': 'boolean',
+      '--declined': 'boolean',
+      '--apply': 'boolean',
+    },
+    RECONSIDER_USAGE,
+  )
+
+  /**
+   * One selection, and no default.
+   *
+   * There is deliberately no word for "everything": the two classes are the two reasons an
+   * emission is worth revisiting, and a third selector meaning "the whole ledger" would be
+   * one keystroke from re-queueing every ticket the factory has ever finished, including
+   * the ones whose pull requests are merged.
+   */
+  const classes = [flags.unjudged ? 'unjudged' : '', flags.declined ? 'declined' : ''].filter(
+    Boolean,
+  )
+  if (classes.length > 1) {
+    fail(
+      'choose one of --unjudged and --declined.\n' +
+        '  They are different decisions: one is work that never happened, the other is work\n' +
+        '  Ogun judged and refused. Re-queue them separately, so what you are about to spend\n' +
+        '  money on is what you just read.',
+    )
+  }
+  if (classes.length === 1 && positionals.length > 0) {
+    fail(
+      `--${classes[0]} selects a class, so it cannot also take "${positionals[0]}".\n` +
+        `  usage: ${RECONSIDER_USAGE}`,
+    )
+  }
+  if (classes.length === 0 && positionals.length === 0) {
+    fail(
+      'name a ticket, or a class.\n' +
+        `  usage: ${RECONSIDER_USAGE}\n` +
+        '    ogun reconsider ENG-123       that one ticket, whatever became of it\n' +
+        '    ogun reconsider --unjudged    every emission nothing ever judged\n' +
+        '    ogun reconsider --declined    every one a worker judged and refused\n' +
+        '  Nothing is released without --apply.',
+    )
+  }
+
+  const project = await resolveProject(flags.project, await loadLocalConfig())
+  const res = await fetch(
+    new URL(`/api/projects/${encodeURIComponent(project.slug)}/emissions/reconsider`, serverUrl),
+    {
+      method: 'POST',
+      headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+      body: JSON.stringify(
+        classes.length === 1
+          ? { fate: classes[0], apply: flags.apply === true }
+          : { tickets: positionals, apply: flags.apply === true },
+      ),
+    },
+  ).catch(() => null)
+  if (!res) {
+    fail(
+      `could not reach the control plane at ${serverUrl}.\n` +
+        '  The ledger is in postgres and the poll loop is in that process, so this is also\n' +
+        '  the answer to "why has the ticket not come back yet".',
+    )
+  }
+  if (res.status === 404) {
+    fail(`the control plane has no project "${project.slug}" (from ${project.from}).`)
+  }
+  if (!res.ok) {
+    const problem = (await res.json().catch(() => ({}))) as { error?: string }
+    fail(problem.error ?? `reconsider failed: ${res.status}`)
+  }
+
+  reportReconsidered((await res.json()) as ReconsiderBody, {
+    selection: classes.length === 1 ? `--${classes[0]}` : positionals.join(' '),
+    project: project.slug,
+  })
+}
+
+/**
+ * What a person needs in front of them before spending the money again, and afterwards.
+ *
+ * The refusals are printed as paragraphs under the table rather than in a column, for
+ * `ogun sources`' reason: each one is a sentence naming the pull request that already
+ * exists or the job still in flight, and a column truncates exactly the half that says
+ * what to do instead.
+ */
+function reportReconsidered(
+  body: ReconsiderBody,
+  context: { selection: string; project: string },
+): void {
+  for (const key of body.missing) {
+    console.log(`${cyan(key)} ${dim('has no emission on this project.')}`)
+    console.log(
+      dim('  Which is not "it was rejected" — a ticket the filter refuses is deliberately'),
+    )
+    console.log(dim('  not recorded. `ogun sources --ticket <key>` separates the three cases.'))
+    console.log('')
+  }
+
+  if (body.candidates.length > 0) {
+    console.log(
+      table([
+        [bold('TICKET'), bold('EMITTED'), bold('SOURCE'), bold('WHAT HAPPENED'), bold('SPENT')],
+        ...body.candidates.map((c) => [
+          cyan(c.externalKey),
+          dim(ago(c.emittedAt)),
+          dim(c.sourceName),
+          oneLine(c.story, 58),
+          c.spentCents === null ? dim('—') : money(c.spentCents),
+        ]),
+      ]),
+    )
+  }
+
+  for (const c of body.refused) {
+    console.log('')
+    console.log(`${cyan(c.externalKey)} ${red('refused')}`)
+    for (const line of wrapped(c.verdict.reason ?? 'no reason given', 84)) {
+      console.log(`  ${yellow(line)}`)
+    }
+  }
+
+  if (body.candidates.length === 0) {
+    if (body.refused.length === 0 && body.missing.length === 0) {
+      console.log(
+        dim(`nothing in "${context.project}" matches ${context.selection} — no claim to release.`),
+      )
+    }
+    return
+  }
+
+  /**
+   * Which source will look again, and the honest caveat.
+   *
+   * Releasing the claim is necessary and not sufficient: the next poll reads the tracker
+   * live and applies the current filter, so a ticket that has since moved out of `Todo`, or
+   * whose source is switched off, stays exactly where it is. Somebody who is not told that
+   * waits a day and concludes the command does not work.
+   */
+  const total = body.candidates.reduce((sum, c) => sum + (c.spentCents ?? 0), 0)
+  const polling = [
+    ...new Set(body.candidates.flatMap((c) => (c.willBePolled ? [c.willBePolled.source] : []))),
+  ]
+  const orphaned = body.candidates.filter((c) => !c.willBePolled)
+  const n = body.candidates.length
+  const these = `${n} ${n === 1 ? 'ticket' : 'tickets'}`
+
+  console.log('')
+  if (body.applied) {
+    console.log(green(`released ${these}.`))
+  } else {
+    console.log(bold('dry run — nothing has changed.'))
+    console.log(
+      `  ${cyan(`ogun reconsider ${context.selection} --apply`)} releases ${these}, and ` +
+        `${n === 1 ? 'it becomes' : 'each becomes'} a cycle run again.`,
+    )
+  }
+  if (polling.length > 0) {
+    const cadence = body.candidates.find((c) => c.willBePolled)!.willBePolled!
+    const sentence =
+      `${polling.join(', ')} polls every ${cadence.pollMinutes}m and re-emits a ticket that ` +
+      'still passes its filter — the tracker is read live, so one that has since been ' +
+      'closed or moved stays where it is.'
+    // Wrapped rather than hand-broken, so the line breaks fall between words instead of
+    // wherever the source happened to end: the source names here are variable length.
+    for (const line of wrapped(sentence, 84)) console.log(dim(`  ${line}`))
+  }
+  for (const c of orphaned) {
+    const sentence =
+      `${c.externalKey} came from "${c.sourceName}", which is not an enabled source here — ` +
+      'nothing will poll it back.'
+    for (const line of wrapped(sentence, 84)) console.log(yellow(`  ${line}`))
+  }
+  if (total > 0) {
+    console.log(dim(`  the attempts being repeated cost ${money(total)} the first time.`))
+  }
+}
+
+/**
+ * Cents as a person reads them. Whole cents under a dollar, because a scope evaluation
+ * costs eleven of them and "$0.11" is three characters of nothing.
+ */
+const money = (cents: number): string =>
+  cents < 100 ? `${cents}c` : `$${(cents / 100).toFixed(2)}`

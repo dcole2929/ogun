@@ -53,6 +53,36 @@ import { startCycleRun } from './cycles.ts'
 const { cycles, projects, sourceEmissions, sourcePolls, sources } = schema
 
 /**
+ * A claim that is still a claim — written once, because every read and every insert in
+ * this file depends on it and they must agree.
+ *
+ * `ogun reconsider` releases an emission by stamping `forgotten_at` rather than deleting
+ * the row (see `foreman/reconsider.ts` and the schema note), so "has this ticket already
+ * been emitted for" is a question about *live* rows. A read that forgot this predicate is
+ * the one bug that would make the whole feature silent: the ledger would still recognise a
+ * forgotten ticket as spent, the poll would skip it, and nothing anywhere would say why.
+ */
+const liveClaim = isNull(sourceEmissions.forgottenAt)
+
+/**
+ * What an insert has to say to claim through the partial unique index.
+ *
+ * The predicate is not optional decoration: postgres infers a partial index only from an
+ * `on conflict` that repeats its `where`, and an insert that omits it fails outright with
+ * `no unique or exclusion constraint matching the ON CONFLICT specification`. Shared so
+ * that a fourth kind of emission cannot be added with a target that compiles and throws.
+ */
+const claimTarget = {
+  target: [sourceEmissions.projectId, sourceEmissions.externalId],
+  /**
+   * The index's own predicate, repeated — and `where` is drizzle's name for it on a
+   * `do nothing`, where it reads like a filter on rows and is not one. It is the arbiter
+   * clause: `on conflict (project_id, external_id) where forgotten_at is null`.
+   */
+  where: liveClaim,
+}
+
+/**
  * The integration trigger (§4.2's `integration`, §4.13, ADR-0013).
  *
  * A **source** turns the outside world into jobs. It is not a worker: it runs in the
@@ -553,6 +583,10 @@ export async function pollSource(
                 sourceEmissions.externalId,
                 admitted.map((t) => t.id),
               ),
+              // Live rows only: a ticket somebody reconsidered has a row saying it was
+              // emitted in November, and treating that as a claim is how the reconsider
+              // command would do nothing at all and say nothing about it.
+              liveClaim,
             ),
           )
   const known = new Map(previously.map((e) => [e.externalId, e]))
@@ -564,9 +598,8 @@ export async function pollSource(
    * person tightening a description three times gets three jobs — the runaway the ledger
    * exists to prevent, wearing a more reasonable face. But "we acted on a different version
    * of this ticket" is a real fact with no other home, so the poll carries it and the person
-   * decides. Re-running one deliberately is a human act; today that means deleting the
-   * emission row, and a command for it belongs with the pipeline slice, where there is
-   * something to re-run.
+   * decides. Re-emitting one deliberately is a human act, and the command for it is `ogun
+   * reconsider <ticket>`, which releases this claim so the next poll sees the ticket as new.
    */
   const edited = admitted.flatMap((ticket) => {
     const previous = known.get(ticket.id)
@@ -732,9 +765,7 @@ async function emit(
       digest,
       outcome: 'emitted',
     })
-    .onConflictDoNothing({
-      target: [sourceEmissions.projectId, sourceEmissions.externalId],
-    })
+    .onConflictDoNothing(claimTarget)
     .returning()
 
   /**
@@ -968,6 +999,7 @@ async function pollChangeRequests(
           and(
             eq(sourceEmissions.projectId, row.projectId),
             inArray(sourceEmissions.externalId, keys),
+            liveClaim,
           ),
         )
     : []
@@ -1093,9 +1125,7 @@ async function emitRequest(
         })),
       },
     })
-    .onConflictDoNothing({
-      target: [sourceEmissions.projectId, sourceEmissions.externalId],
-    })
+    .onConflictDoNothing(claimTarget)
     .returning()
 
   if (!claim) return { emitted: false }
@@ -1187,7 +1217,11 @@ async function reviewPullRequests(
         .select()
         .from(sourceEmissions)
         .where(
-          and(eq(sourceEmissions.projectId, row.projectId), inArray(sourceEmissions.externalId, keys)),
+          and(
+            eq(sourceEmissions.projectId, row.projectId),
+            inArray(sourceEmissions.externalId, keys),
+            liveClaim,
+          ),
         )
     : []
   const done = new Set(previously.map((e) => e.externalId))
@@ -1327,9 +1361,7 @@ async function emitReview(
         maxRounds: input.maxRounds,
       },
     })
-    .onConflictDoNothing({
-      target: [sourceEmissions.projectId, sourceEmissions.externalId],
-    })
+    .onConflictDoNothing(claimTarget)
     .returning()
 
   if (!claim) return { emitted: false }

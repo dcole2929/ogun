@@ -1184,9 +1184,96 @@ const topics: Record<string, Topic> = {
     ],
     touches: [
       ['the database', 'one job back to queued, and the cycle run reopened to running'],
-      ['nothing else', 'the emission ledger is not written to — see `ogun sources`'],
+      [
+        'nothing else',
+        'the emission ledger is not written to. For a ticket the ledger has closed — ' +
+          'declined, or never judged at all — that is `ogun reconsider`',
+      ],
     ],
-    see: ['ogun runs', 'ogun trigger', 'ogun coverage'],
+    see: ['ogun runs', 'ogun reconsider', 'ogun trigger', 'ogun coverage'],
+  },
+
+  reconsider: {
+    summary: 'let a ticket be emitted again, after a no that has gone stale',
+    usage: [
+      'ogun reconsider <ticket>…',
+      'ogun reconsider --unjudged | --declined',
+      '  [--project <slug>] [--apply]',
+    ],
+    where:
+      'Anywhere with admin access to the control plane. A runner token cannot reach it: a ' +
+      'machine does not get to put its own refused work back in the queue.',
+    notes: [
+      'A source emits a ticket AT MOST ONCE, EVER. The ledger row is the claim, and a poll ' +
+        'that finds one skips the ticket — which is what stops a five-minute poll ' +
+        're-dispatching every open card forever, since Ogun writes nothing back to the ' +
+        'tracker (ADR-0004). This is the one way out of that ledger, and it is a human act: ' +
+        'nothing in the control plane calls it, there is no cadence and nowhere to put one.',
+      'What it is for: a claim spent on nothing. A scope job admission refused, a harness ' +
+        'that crashed before any judgement, a ticket an evaluator declined under a skill, ' +
+        'threshold or write-back behaviour that has since changed. The ledger cannot tell ' +
+        'that the "no" it is enforcing came from a worker that no longer exists in that form.',
+      'NOT the same as `ogun rerun`, and they do not overlap. `rerun` repeats one node of a ' +
+        'run that already exists, inside the same cycle run, with the ticket it was created ' +
+        'with — for the run that failed before producing anything. This is for the ticket ' +
+        'with nothing worth repeating: it releases the claim, and the next poll reads the ' +
+        'tracker live, applies the current filter and starts a fresh cycle run from the ' +
+        'current definition. If there is a run to repeat, `rerun` is cheaper and keeps the ' +
+        'plan that already succeeded.',
+      'A DRY RUN IS WHAT YOU GET unless you pass --apply, for both selections. It prints ' +
+        'each ticket, what became of it, and what the attempt cost — so the thing you are ' +
+        'about to pay for twice is in front of you before you do.',
+      'The two classes are the two reasons a claim is worth releasing, and there is ' +
+        'deliberately no word for "everything":\n' +
+        '    --unjudged   nothing ever judged it: the claim failed, admission refused the\n' +
+        '                 job, or every run ended in error. Money spent, nothing learned\n' +
+        '    --declined   a worker ran, the gate passed, and its answer was no. This is the\n' +
+        '                 one to reach for after a skill or a threshold changes\n' +
+        'They cannot be combined, and neither can be combined with a ticket: a class and a ' +
+        'list are different decisions, and a preview can only be of one of them.',
+      'Refused, per ticket, with the reason printed:\n' +
+        '    it produced a pull request  re-emitting would do the work again and open a\n' +
+        '                                second one for work that already exists. This is\n' +
+        '                                the expensive mistake, so it is refused outright —\n' +
+        '                                ask for a revision on the pull request instead\n' +
+        '    it is still going           forgetting a live emission puts two agents on one\n' +
+        '                                ticket. Wait for it, or cancel it\n' +
+        '    already reconsidered        the claim is released; the poll is what has not\n' +
+        '                                happened yet\n' +
+        '    it is not a ticket          a round of review on a pull request is bounded by\n' +
+        '                                its own budget, which this does not lift',
+      'Releasing the claim is necessary and not sufficient. The next poll reads the tracker ' +
+        'live, so a ticket that has since been closed, moved out of the status the filter ' +
+        'asks for, or whose source is switched off, stays exactly where it is — the output ' +
+        'says which source will look and how often.',
+      'The row is kept, not deleted, and stamped `forgotten_at`. A delete would also take ' +
+        'the only link between a cycle run and the ticket it was about, so the runs that ' +
+        'already happened would lose their subject and "what did this cost last time" would ' +
+        'stop being answerable. The judgement is what is withdrawn, not the evidence.',
+    ],
+    flags: [
+      ['--apply', 'actually release the claims. Without it, nothing is written'],
+      ['--unjudged', 'every emission nothing ever judged — see the classes above'],
+      ['--declined', 'every emission a worker judged and refused'],
+      [
+        '--project <slug>',
+        'which project, when the current directory is not inside it. Otherwise the slug ' +
+          'comes from .ogun/config.yaml here, or the registered checkout containing this ' +
+          'directory',
+      ],
+    ],
+    touches: [
+      [
+        'the database',
+        'with --apply: `forgotten_at` on the emission rows it listed, and nothing else. No ' +
+          'job, run, cycle run or finding is touched',
+      ],
+      [
+        'the next poll',
+        'which is what actually re-emits. Nothing is queued by this command itself',
+      ],
+    ],
+    see: ['ogun sources', 'ogun rerun', 'ogun trigger'],
   },
 
   runs: {
@@ -1254,7 +1341,9 @@ const topics: Record<string, Topic> = {
       '--ticket is the one to know. Ogun writes nothing back to Linear (ADR-0004), so a ' +
         'ticket that has been completely dealt with still sits in Todo with its label on, ' +
         'looking exactly like one nothing ever saw. "It was emitted on Tuesday, into this ' +
-        'cycle run" is the answer to most of the questions a source produces.',
+        'cycle run" is the answer to most of the questions a source produces. When that ' +
+        'answer is "and it was declined by a worker you have since rewritten", `ogun ' +
+        'reconsider` is what releases the claim.',
       'It takes no positional arguments, on purpose. `ogun coverage <project>` next door ' +
         'takes a bare word as the project, so `ogun sources tickets` is a plausible thing ' +
         'to type and could mean either a project or a source — it is refused rather than ' +
@@ -1279,7 +1368,7 @@ const topics: Record<string, Topic> = {
           'deliberately not recorded, since it may be admitted next week',
       ],
     ],
-    see: ['ogun coverage', 'ogun connect list', 'ogun project sync'],
+    see: ['ogun reconsider', 'ogun coverage', 'ogun connect list', 'ogun project sync'],
   },
 
   findings: {
@@ -1560,6 +1649,7 @@ ${bold('what can run')}
 ${bold('running')}
   ogun trigger <project> <worker>  queue a run now
   ogun rerun <run>                 run a finished job again, ticket and all
+  ogun reconsider <ticket>         let a ticket be emitted again (--declined for a class)
   ogun runs                        recent runs
   ogun coverage <project>          what ran, what didn't, and why
   ogun sources [--ticket ENG-1]    is Linear still reaching us, and what came of it

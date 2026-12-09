@@ -1682,6 +1682,18 @@ Six things about it are decisions rather than details:
   `source_emissions` is unique on `(project, external id)`, the row is inserted *before* the
   run is created, and the insert is the claim. A ticket edited afterwards is reported and
   **not** re-emitted.
+
+  **And the ledger has an exit, or at-most-once becomes never-again.** A claim spent on
+  nothing — a scope job admission refused, a harness that crashed before any judgement, a
+  decline from an evaluator whose skill has since been rewritten — was permanent, and on the
+  machine this was written against nine of thirty-three emissions in one day were in that
+  state. `ogun reconsider` stamps `forgotten_at` on the row, the unique index is partial on
+  that column, and the next poll therefore sees the ticket as new. It is a human act with no
+  cadence and nowhere to put one (the same structural argument `rerun` makes), a dry run
+  unless `--apply` is passed, and refused for a ticket that produced a pull request — a
+  second emission would open a second one for work that already exists. The row is kept
+  rather than deleted because a cycle run's only link to the ticket it was about is this
+  row's `cycle_run_id`.
 - **A source that stops working leaves evidence, and the evidence has readers.**
   `source_polls` records every look. An expired key, a team key that was renamed, a
   `status:` with a typo and a genuinely quiet week are otherwise the same observation — and
@@ -2228,9 +2240,14 @@ sources             id, project_id, name, kind, cycle_name, config (jsonb), enab
                     -- no credential column: the api key is per project and lives in the
                     -- host's secret store, fetched at poll time
 source_emissions    id, project_id, source_id?, source_name, external_id, external_key,
-                    digest, cycle_run_id?, outcome, detail
-                    -- the whole of idempotency. unique on (project_id, external_id), and
-                    -- the insert is the claim: written before the cycle run exists
+                    digest, cycle_run_id?, outcome, detail, forgotten_at?
+                    -- the whole of idempotency. unique on (project_id, external_id)
+                    -- WHERE forgotten_at is null, and the insert is the claim: written
+                    -- before the cycle run exists
+                    -- forgotten_at is the way out: `ogun reconsider` releases a claim
+                    -- spent on nothing so the next poll emits the ticket again. Stamped
+                    -- rather than deleted, because the cycle run's only link to its
+                    -- ticket is this row's cycle_run_id
                     -- digest is a *hash* of title+status+description, never the text —
                     -- a record of what Ogun did, not a copy of what Linear says (ADR-0004)
 source_polls        id, project_id, source_id?, source_name, started_at, ended_at,

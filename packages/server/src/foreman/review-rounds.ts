@@ -22,9 +22,13 @@ const { sourceEmissions } = schema
  * disagreement here is either a reviewer that stops early for no visible reason or one
  * that never stops.
  *
- * It also means the bound needs no migration and no new state to go wrong, and that
- * deleting the rows — the deliberate escape hatch a person uses to re-run a ticket — lifts
- * the bound as a side effect of the thing they would already reach for.
+ * It also means the bound needs no migration and no new state to go wrong.
+ *
+ * The escape hatch is deliberately *not* `ogun reconsider`, which refuses a change-request
+ * row for exactly this reason: it releases a claim by stamping `forgotten_at`, this count
+ * does not read that column, and a reviewer's budget is a termination bound rather than a
+ * judgement somebody disagrees with. Lifting it is still a hand-written delete, which is
+ * the right amount of friction for the one knob that decides when the reviewer stops.
  *
  * ### What the `where` is made of, clause by clause
  *

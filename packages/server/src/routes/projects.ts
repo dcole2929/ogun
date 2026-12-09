@@ -18,6 +18,7 @@ import { linearHttp } from '../integrations/linear.ts'
 import { projectLinearCredential } from '../integrations/linear-credential.ts'
 import { reindexProject } from '../reindex.ts'
 import { recentEmissions, recentPolls, sourceHealth } from '../source-health.ts'
+import { reconsiderEmissions, type EmissionSelection } from '../foreman/reconsider.ts'
 import { parseSchedule } from '../foreman/scheduler.ts'
 import type { Env } from '../context.ts'
 
@@ -685,6 +686,76 @@ projectsRoutes.get('/:slug/sources', async (c) => {
      */
     ticket: ticket ?? null,
   })
+})
+
+/**
+ * What a caller may ask to be reconsidered, and the two shapes are deliberately exclusive.
+ *
+ * `tickets` is the named act: these keys, nothing else. `class` is the one that matters
+ * after a skill changes and the one that can queue a night's work in a keystroke, so it
+ * cannot be combined with a list — a body carrying both would leave "did it do what I
+ * typed, or everything that looked like it" to whichever branch the server checked first.
+ * One route rather than two, because they are one decision with one preview; the `refine`
+ * is what makes "exactly one of them" a parse failure with a sentence, rather than a
+ * precedence rule a reader has to find in the handler.
+ *
+ * `apply` defaults to false and that default is the safety property: a POST that reads the
+ * ledger and classifies it changes nothing unless the caller says so, so the shape of this
+ * route is "show me, then let me press it" rather than "trust me".
+ */
+const reconsiderSchema = z
+  .object({
+    tickets: z.array(z.string().min(1)).optional(),
+    fate: z.enum(['unjudged', 'declined']).optional(),
+    apply: z.boolean().default(false),
+  })
+  .refine((b) => (b.tickets?.length ? 1 : 0) + (b.fate ? 1 : 0) === 1, {
+    message:
+      'name either `tickets` or one `fate`, and not both — a class selection and a list of ' +
+      'keys are different decisions and the preview can only be of one of them',
+  })
+
+/**
+ * `POST /api/projects/:slug/emissions/reconsider` — let a ticket be emitted again.
+ *
+ * Admin-scoped like everything outside `RUNNER_ROUTES`, which is the structural half of
+ * `reconsider.ts`'s argument that this is not a retry loop: a runner holds a token that
+ * cannot reach this, so no machine can put its own refused work back in the queue.
+ *
+ * Under `emissions` rather than under `sources/:name`, because the ledger's identity is
+ * `(project, external id)` on purpose — two sources whose filters overlap emit once between
+ * them, and a route scoped to a source would be able to release a claim that source did not
+ * make. 200 for a refusal, unlike `rerun`'s 409: a selection is a *set*, and the ordinary
+ * answer is "eleven of these, and here is why not the twelfth" — a status code describing
+ * the whole request would have to pick one of those to be about.
+ */
+projectsRoutes.post('/:slug/emissions/reconsider', async (c) => {
+  const { db } = c.var.ctx
+  const project = await db.query.projects.findFirst({
+    where: eq(projects.slug, c.req.param('slug')),
+  })
+  if (!project) return c.json({ error: 'no such project' }, 404)
+
+  const body = reconsiderSchema.safeParse(await c.req.json().catch(() => ({})))
+  if (!body.success) {
+    return c.json(
+      { error: body.error.issues.map((i) => i.message).join('; ') },
+      400,
+    )
+  }
+  // `fate!` is sound because the refine above has already refused a body with neither:
+  // exactly one of the two is present by the time the parse succeeds.
+  const selection: EmissionSelection = body.data.tickets?.length
+    ? { kind: 'tickets', tickets: body.data.tickets }
+    : { kind: 'class', fate: body.data.fate! }
+
+  return c.json(
+    await reconsiderEmissions(db, {
+      projectId: project.id,
+      selection,
+      apply: body.data.apply,
+    }),
+  )
 })
 
 /**

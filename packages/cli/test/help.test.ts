@@ -37,6 +37,7 @@ test('prose is still wrapped, however its source happened to be indented', () =>
     ['secret'],
     ['secret', 'set'],
     ['sources'],
+    ['reconsider'],
   ]) {
     const rendered = helpFor(page)
     assert.ok(rendered, page.join(' '))
@@ -93,6 +94,23 @@ test('every credential a command collects is named in one of its usage lines', (
     [
       ['sources'],
       [/ogun sources \[--project <slug>\] \[--source <name>\] \[--ticket <key>\]/],
+    ],
+    /**
+     * `ogun reconsider` collects no credential either, and it is the command on this CLI
+     * where the bar matters most: every one of its inputs is a flag, including the two
+     * that *select what it acts on*. A usage line reading `ogun reconsider <ticket>` alone
+     * would hide the class selections entirely — and the one that is dangerous, which can
+     * release a night's worth of claims, would be the one nobody could see from the page.
+     * `--apply` is on the line for the opposite reason: without it nothing is written, and
+     * a reader who cannot see that from the usage has to be told by trying it.
+     */
+    [
+      ['reconsider'],
+      [
+        /ogun reconsider <ticket>…/,
+        /ogun reconsider --unjudged \| --declined/,
+        /\[--project <slug>\] \[--apply\]/,
+      ],
     ],
   ]
   for (const [page, expected] of cases) {

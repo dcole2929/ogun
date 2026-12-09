@@ -6,6 +6,7 @@ import {
   ALL_CLEAR,
   APPLICATIONS_WITH_AN_ORPHAN,
   LINEAR_CONNECTED,
+  RECONSIDER_REFUSED,
   RERUN_PRESSED,
   RUN_FAILED,
   RUN_PUBLISHED,
@@ -1201,5 +1202,120 @@ describe('the sources page with two kinds of source', () => {
       0,
       'and the linear one, which has no such repository, is filtered out',
     )
+  })
+})
+
+/**
+ * Letting one ticket be emitted again, from the list that says it never will be.
+ *
+ * Here rather than in `render.test.tsx` because the whole of it is an interaction: the
+ * first press previews and writes nothing, and what it puts on the page — which worker
+ * declined the ticket, what the attempt cost, which source will look again — is the thing
+ * that makes the second press safe. A first paint shows none of that.
+ */
+describe('reconsidering a ticket the ledger has closed', () => {
+  const card = (page: Page) =>
+    page.locator('.card').filter({ hasText: 'Tickets that already produced work' })
+
+  test('the preview says what became of it and what it cost, and writes nothing', async () => {
+    const h = await open('/coverage', {}, '2026-10-16T15:00:00.000Z')
+    try {
+      const { page } = h
+      await page.selectOption('.scope select', 'ogun')
+      await settle(page)
+
+      const posts: string[] = []
+      page.on('request', (r) => {
+        if (r.method() === 'POST' && r.url().includes('/emissions/reconsider')) {
+          posts.push(r.postData() ?? '')
+        }
+      })
+
+      const row = card(page).locator('div').filter({ hasText: 'HEI-167' }).last()
+      await row.locator('.linklike').click()
+      await page.waitForFunction(
+        () => document.body.textContent?.includes('judged it and declined') ?? false,
+      )
+      await settle(page)
+
+      const text = (await row.textContent()) ?? ''
+      assert.match(text, /scope-evaluator \(scope\) judged it and declined/)
+      assert.match(text, /it cost 14c/, 'what the first attempt cost, before you repeat it')
+      assert.match(
+        text,
+        /linear-todo polls every 5m/,
+        'which source will look again — releasing the claim alone emits nothing',
+      )
+      assert.match(text, /still passes that source's filter/, 'and the honest caveat')
+
+      assert.equal(posts.length, 1)
+      assert.equal(
+        JSON.parse(posts[0] ?? '{}').apply,
+        false,
+        'the first press is a dry run: a preview that wrote would make the sentence a receipt',
+      )
+      assert.equal(
+        await row.locator('button:has-text("Release the claim")').count(),
+        1,
+        'and the act itself is a second, separate press',
+      )
+    } finally {
+      await h.stop()
+    }
+  })
+
+  /**
+   * The expensive refusal, which has no button to show — the sentence *is* the control. A
+   * greyed-out button with the reason in a `title` is where a sentence goes to not be read,
+   * and this one names the pull request a second emission would duplicate.
+   */
+  test('a ticket whose work is already a pull request shows the refusal instead', async () => {
+    const h = await open(
+      '/coverage',
+      { '/api/emissions/reconsider': RECONSIDER_REFUSED },
+      '2026-10-16T15:00:00.000Z',
+    )
+    try {
+      const { page } = h
+      await page.selectOption('.scope select', 'ogun')
+      await settle(page)
+
+      const row = card(page).locator('div').filter({ hasText: 'HEI-167' }).last()
+      await row.locator('.linklike').click()
+      await page.waitForFunction(
+        () => document.body.textContent?.includes('Cannot be reconsidered') ?? false,
+      )
+      await settle(page)
+
+      const text = (await row.textContent()) ?? ''
+      assert.match(text, /pull\/412/, 'the pull request that already exists is named')
+      assert.match(text, /second pull request/)
+      assert.equal(
+        await row.locator('button:has-text("Release the claim")').count(),
+        0,
+        'there is nothing to press',
+      )
+    } finally {
+      await h.stop()
+    }
+  })
+
+  /**
+   * A row whose claim has already been released says so rather than offering the control a
+   * second time. The press has happened; the poll is what has not.
+   */
+  test('an already-reconsidered row says so and offers nothing', async () => {
+    const h = await open('/coverage', {}, '2026-10-16T15:00:00.000Z')
+    try {
+      const { page } = h
+      await page.selectOption('.scope select', 'ogun')
+      await settle(page)
+
+      const row = card(page).locator('div').filter({ hasText: 'HEI-152' }).last()
+      assert.match((await row.textContent()) ?? '', /reconsidered .* — the next poll emits it again/)
+      assert.equal(await row.locator('.linklike').count(), 0)
+    } finally {
+      await h.stop()
+    }
   })
 })

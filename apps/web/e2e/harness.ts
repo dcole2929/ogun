@@ -6,6 +6,7 @@ import {
   COVERAGE,
   CYCLES,
   LINEAR_OPTIONS,
+  RECONSIDER_PREVIEW,
   ROUTES,
   RUN_DETAIL,
   SKILLS,
@@ -225,6 +226,14 @@ export async function open(
     // which batch it is photographing.
     if (/\/api\/projects\/[^/]+\/coverage$/.test(url.pathname))
       body = overrides['/api/coverage'] ?? COVERAGE
+    /**
+     * The reconsider preview, which is a POST — and the only write any of these tests
+     * makes. An override wins so a shot can photograph the refusal, where the sentence is
+     * the whole of what is under review and there is no button to press.
+     */
+    if (/\/api\/projects\/[^/]+\/emissions\/reconsider$/.test(url.pathname)) {
+      body = overrides['/api/emissions/reconsider'] ?? RECONSIDER_PREVIEW
+    }
     if (/\/api\/projects\/[^/]+\/linear-options$/.test(url.pathname))
       // An override wins, so a test can show the editor with its suggestions missing.
       body = overrides['/api/linear-options'] ?? LINEAR_OPTIONS

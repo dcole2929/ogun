@@ -635,6 +635,15 @@ export async function recentEmissions(
       detail: sourceEmissions.detail,
       cycleRunId: sourceEmissions.cycleRunId,
       createdAt: sourceEmissions.createdAt,
+      /**
+       * Whether somebody has already released this claim, which changes what the row
+       * *means*: every reader of this list says "this became a cycle run once and will not
+       * be emitted again", and for a reconsidered ticket that sentence is now false. The
+       * row stays because the cycle run it produced still points at it (see the schema note
+       * on the column), so a surface that did not carry this field would keep making the
+       * old promise about a ticket that is queued to come back.
+       */
+      forgottenAt: sourceEmissions.forgottenAt,
     })
     .from(sourceEmissions)
     .where(

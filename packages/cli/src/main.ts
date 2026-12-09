@@ -6,7 +6,7 @@ import { projectAdd, projectList, projectSync } from './commands/project.ts'
 import { connect, connectList, disconnect } from './commands/connect.ts'
 import { secretList, secretRm, secretSet } from './commands/secret.ts'
 import { coverage, rerun, runsList, trigger } from './commands/runs.ts'
-import { sourcesList } from './commands/sources.ts'
+import { reconsider, sourcesList } from './commands/sources.ts'
 import {
   checkCitations,
   findingsList,
@@ -282,6 +282,24 @@ try {
      */
     case 'rerun':
       await rerun([sub, ...rest].filter(Boolean) as string[], serverUrl)
+      break
+
+    /**
+     * The third way work gets queued by hand, and the only one that touches the emission
+     * ledger.
+     *
+     * A verb at the top level beside `trigger` and `rerun`, deliberately not `ogun sources
+     * reconsider`: `sources` is a listing noun that refuses positionals on purpose, and
+     * hanging the one command here that releases a claim off it would put the dangerous
+     * thing behind the bare word that command already declines to interpret.
+     *
+     * It is also not a second spelling of `rerun`, and the help for both says so. `rerun`
+     * repeats a node of a run that exists, with the ticket it was created with, writing
+     * nothing here. This releases the claim on a ticket that produced nothing worth
+     * repeating, so the next poll can emit it afresh.
+     */
+    case 'reconsider':
+      await reconsider([sub, ...rest].filter(Boolean) as string[], serverUrl)
       break
 
     case 'runs':
