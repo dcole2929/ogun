@@ -769,6 +769,14 @@ export const sources = pgTable(
  * deliberately not recorded here: it may be admitted next week when somebody adds the
  * label, and a row saying "seen" would make that ticket permanently invisible. The refusal
  * is recorded on the poll instead, where it decays.
+ *
+ * **There is a way out, and it is `forgotten_at`.** At-most-once was the whole design and
+ * it had no exit: a ticket whose scope job was refused at admission, or whose evaluator
+ * declined it under a skill that has since been rewritten, was spent forever — nine of
+ * thirty-three on the machine this was written against never received a judgement at all.
+ * `ogun reconsider` stamps the column instead of deleting the row, and the unique index
+ * below is partial on it, so the claim is "at most one *live* emission per ticket" and the
+ * history stays where every other reader expects it. See `foreman/reconsider.ts`.
  */
 export const sourceEmissions = pgTable(
   'source_emissions',
@@ -829,10 +837,47 @@ export const sourceEmissions = pgTable(
      */
     changeRequest: jsonb('change_request'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * When a person released this claim so the ticket could be emitted again, and null
+     * for every row a poll wrote — which is all but a handful of them.
+     *
+     * **Stamped rather than deleted**, and the difference is everything this column is
+     * for. A delete does release the claim, which is why it was the hand-written escape
+     * hatch for a year, and it also takes the only link between a cycle run and the ticket
+     * it was about with it: `routes/runs.ts` and `routes/jobs.ts` both find a run's ticket
+     * by `where cycle_run_id = …` here, so the runs that already happened would quietly
+     * lose their subject. The judgement is what is being withdrawn — "this ticket is
+     * spent" — and not the evidence that it was emitted on the 17th, cost 31 cents and was
+     * declined. A second emission therefore reads as what it is: the same ticket, twice,
+     * with the instant somebody decided to look again recorded between them.
+     *
+     * A timestamp and not a boolean, because "when" is the question asked next: the answer
+     * is only that the next poll re-emits it, and a reader looking at a forgotten row
+     * wants to know whether that poll has had time to come round yet.
+     */
+    forgottenAt: timestamp('forgotten_at', { withTimezone: true }),
   },
   (t) => [
-    /** The claim, and the dedupe. One emission per ticket per project, enforced by pg. */
-    uniqueIndex('source_emissions_project_external_idx').on(t.projectId, t.externalId),
+    /**
+     * The claim, and the dedupe: at most one *live* emission per ticket per project,
+     * enforced by pg.
+     *
+     * Partial on `forgotten_at` rather than total, which is what lets a forgotten row stay
+     * in the table at all — a total index would make the re-emission of a reconsidered
+     * ticket conflict with its own history and `emit`'s `onConflictDoNothing` would file it
+     * away as "already dealt with", silently, forever. Two overlapping polls still race
+     * for one row because a live claim is still unique, which is the property the whole
+     * table exists for.
+     *
+     * Every insert has to name the predicate — `on conflict (project_id, external_id)
+     * where forgotten_at is null` — because postgres infers a partial index only from a
+     * matching one. An insert that forgets it does not silently stop deduplicating: it
+     * throws `no unique or exclusion constraint matching the ON CONFLICT specification`,
+     * which is the failure mode worth having.
+     */
+    uniqueIndex('source_emissions_project_external_idx')
+      .on(t.projectId, t.externalId)
+      .where(sql`${t.forgottenAt} is null`),
     index('source_emissions_cycle_run_idx').on(t.cycleRunId),
   ],
 )

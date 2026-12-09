@@ -420,8 +420,103 @@ export const SOURCES: Awaited<ReturnType<typeof api.sources>> = {
       polls: [],
     },
   ],
-  emissions: [],
+  /**
+   * Tickets that already produced work — and the row the reconsider control is about.
+   *
+   * This was `[]` while the only thing rendered was a list of keys, so the card never
+   * appeared in a shot. A control that only exists on a row of a particular kind needs
+   * such a row in the fixture or the picture proves nothing: `HEI-167` offers the control,
+   * and `HEI-152` is one whose claim has already been released and therefore says so
+   * instead of offering it again.
+   *
+   * No relative times in the values, per this file's rule — the shots that render these
+   * pin the clock.
+   */
+  emissions: [
+    {
+      externalKey: 'HEI-167',
+      externalId: 'b7c1e2d3-0000-4000-8000-000000000167',
+      sourceName: 'linear-todo',
+      outcome: 'emitted',
+      detail: null,
+      cycleRunId: 'cr-167',
+      createdAt: '2026-10-14T09:12:00.000Z',
+      forgottenAt: null,
+    },
+    {
+      externalKey: 'HEI-152',
+      externalId: 'b7c1e2d3-0000-4000-8000-000000000152',
+      sourceName: 'linear-todo',
+      outcome: 'emitted',
+      detail: null,
+      cycleRunId: 'cr-152',
+      createdAt: '2026-10-11T08:01:00.000Z',
+      forgottenAt: '2026-10-16T14:30:00.000Z',
+    },
+  ],
   ticket: null,
+}
+
+/**
+ * What the reconsider route answers a preview with: the fate, the cost, and the verdict.
+ *
+ * A declined ticket, because that is the case the whole feature exists for — an evaluator
+ * said no in November under a skill that has since been rewritten, and nothing in Linear
+ * records that it was ever looked at.
+ */
+export const RECONSIDER_PREVIEW = {
+  applied: false,
+  candidates: [
+    {
+      externalKey: 'HEI-167',
+      sourceName: 'linear-todo',
+      emittedAt: '2026-10-14T09:12:00.000Z',
+      fate: 'declined',
+      story: 'scope-evaluator (scope) judged it and declined',
+      cycleRunId: 'cr-167',
+      spentCents: 14,
+      publishedAs: null,
+      forgottenAt: null,
+      willBePolled: { source: 'linear-todo', pollMinutes: 5 },
+      verdict: { allowed: true },
+    },
+  ],
+  refused: [],
+  missing: [],
+}
+
+/**
+ * The refusal that matters: this ticket's work is already a pull request, so re-emitting it
+ * would open a second one for work that exists. Photographed because the sentence is the
+ * control — there is no button to show.
+ */
+export const RECONSIDER_REFUSED = {
+  applied: false,
+  candidates: [],
+  refused: [
+    {
+      externalKey: 'HEI-167',
+      sourceName: 'linear-todo',
+      emittedAt: '2026-10-14T09:12:00.000Z',
+      fate: 'answered',
+      story: 'fixer (implement) answered: dispatched',
+      cycleRunId: 'cr-167',
+      spentCents: 212,
+      publishedAs: 'https://github.com/acme/heirchive/pull/412',
+      forgottenAt: null,
+      verdict: {
+        allowed: false,
+        reason:
+          'the work for HEI-167 was published as https://github.com/acme/heirchive/pull/412. ' +
+          'Re-emitting it would start a second cycle run, do the work again and open a ' +
+          'second pull request for work that already exists — so it is refused. Ask for ' +
+          'another revision on the pull request itself, which is what the revision source ' +
+          'is for, or `ogun rerun <run>` to repeat a node inside the run that produced it.',
+      },
+      willBePolled: { source: 'linear-todo', pollMinutes: 5 },
+    },
+  ],
+  missing: [],
 }
 
 /**

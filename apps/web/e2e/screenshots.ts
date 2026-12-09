@@ -388,6 +388,40 @@ const SHOTS: Shot[] = [
   },
   {
     /**
+     * The way out of the emission ledger, opened on the row it is about.
+     *
+     * The card under the sources table is where a reader is told that each of these tickets
+     * became a cycle run once and will never be emitted again — which was true of every row
+     * and had no remedy anywhere, including for the nine that were spent on nothing. The
+     * shot is of the *preview*, because that is the part under review: which worker
+     * declined it, what the attempt cost, and which source will look again if the claim is
+     * released. A picture of the closed row would only prove a link exists.
+     *
+     * `fullPage` because the card sits below the ledger table, and the emission fixture
+     * carries a row of each kind — one offering the control, one already released — so the
+     * frame holds both states.
+     */
+    name: 'coverage-reconsider',
+    path: '/coverage',
+    now: '2026-10-16T15:00:00.000Z',
+    routes: { '/api/coverage': COVERAGE },
+    fullPage: true,
+    act: async (page) => {
+      await page.selectOption('.scope select', 'ogun')
+      await page.waitForSelector('table')
+      await page
+        .locator('.card')
+        .filter({ hasText: 'Tickets that already produced work' })
+        .locator('div')
+        .filter({ hasText: 'HEI-167' })
+        .last()
+        .locator('.linklike')
+        .click()
+      await page.waitForSelector('button:has-text("Release the claim")')
+    },
+  },
+  {
+    /**
      * The press, acknowledged in place.
      *
      * Photographed because the thing under review is a sentence that nearly did not

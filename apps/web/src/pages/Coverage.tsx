@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
 import { api, type SourceEmission, type SourceReport } from '../api.ts'
 import { Empty, exact, Page, Pill, when } from '../ui.tsx'
+import { ReconsiderRow } from '../Reconsider.tsx'
 import { useProjectScope } from '../scope.tsx'
 import { ConditionSummary, gistOf, PollHistory } from './Sources.tsx'
 
@@ -153,6 +154,7 @@ function ProjectCoverage({ slug, heading }: { slug: string; heading: boolean }) 
       </div>
 
       <Sources
+        slug={slug}
         sources={sources?.sources ?? []}
         emissions={sources?.emissions ?? []}
       />
@@ -313,9 +315,11 @@ const KIND_MEANING: Record<string, string> = {
  * Renders nothing at all for a project with no sources, which is most of them.
  */
 function Sources({
+  slug,
   sources,
   emissions,
 }: {
+  slug: string
   sources: SourceReport[]
   emissions: SourceEmission[]
 }) {
@@ -405,11 +409,19 @@ function Sources({
               row is the only record anywhere that it did. */}
           <p className="muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
             Nothing is written back to Linear, so the card looks untouched. Each of these
-            became a cycle run once and will not be emitted again.
+            became a cycle run once and will not be emitted again — unless you say so:{' '}
+            <strong>reconsider</strong> shows what became of one and what it cost, and then
+            releases the claim so the next poll can pick it up.
           </p>
           {emitted.slice(0, 8).map((e) => (
-            <div key={e.externalId} className="muted" style={{ fontSize: 12 }}>
-              <strong>{e.externalKey}</strong> · {when(e.createdAt)} · via {e.sourceName}
+            <div key={e.externalId} style={{ fontSize: 12, marginBottom: 2 }}>
+              <span className="muted">
+                <strong>{e.externalKey}</strong> · {when(e.createdAt)} · via {e.sourceName}
+              </span>
+              {/* The control sits in the sentence rather than in a column of its own: this
+                  is a list of eight lines, and a bordered button per row would be more
+                  furniture than list. */}
+              <ReconsiderRow slug={slug} emission={e} />
             </div>
           ))}
         </div>

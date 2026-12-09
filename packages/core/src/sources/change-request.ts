@@ -631,9 +631,13 @@ export type ReviewBudget = {
    *
    * A row in `source_emissions` can be none of those. It is keyed on
    * `(project, external id)`, its `external_key` is `owner/repo#473`, and the only way to
-   * remove one is for a person to delete it — which is the deliberate escape hatch, the
-   * same one a re-run of a ticket uses, and it is an act somebody takes rather than a side
-   * effect of pushing.
+   * remove one is for a person to delete it by hand — an act somebody takes rather than a
+   * side effect of pushing.
+   *
+   * Deliberately *not* reachable through `ogun reconsider`, which is the escape hatch a
+   * ticket has: it releases a claim by stamping `forgotten_at`, this count does not read
+   * that column, and it refuses a change-request row outright for exactly that reason. A
+   * command that appeared to lift this bound and did not would be worse than no command.
    *
    * So the count is over rows whose `external_key` is *this pull request* and whose
    * recorded intent is `review`. Not over rows from this *source*: the ledger's identity

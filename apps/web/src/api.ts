@@ -825,6 +825,44 @@ export type SourceEmission = {
   detail: string | null
   cycleRunId: string | null
   createdAt: string
+  /**
+   * Set once somebody released the claim with `reconsider`. The row then means the
+   * opposite of what the rest of this list means — it is a ticket on its way *back* — so
+   * the card beside it must stop promising that it will never be emitted again.
+   */
+  forgottenAt: string | null
+}
+
+/**
+ * One emission as the reconsider route describes it: what became of it, what it cost, and
+ * whether the claim on it may be released.
+ *
+ * The verdict comes from the server, by the same function that enforces it on the way back
+ * in — see `forgetVerdict`. A page that worked it out from the row in front of it would
+ * offer the control for a ticket whose pull request is already open, which is the one case
+ * the rule exists to refuse.
+ */
+export type EmissionCandidate = {
+  externalKey: string
+  sourceName: string
+  emittedAt: string
+  fate: 'claim-failed' | 'never-started' | 'crashed' | 'declined' | 'answered' | 'in-flight'
+  /** The one-line account: which worker declined it, which node was skipped. */
+  story: string
+  cycleRunId: string | null
+  spentCents: number | null
+  publishedAs: string | null
+  forgottenAt: string | null
+  /** Null when no enabled source would poll this ticket back — a release into silence. */
+  willBePolled: { source: string; pollMinutes: number } | null
+  verdict: { allowed: true } | { allowed: false; reason: string }
+}
+
+export type Reconsidered = {
+  applied: boolean
+  candidates: EmissionCandidate[]
+  refused: EmissionCandidate[]
+  missing: string[]
 }
 
 export const api = {
@@ -847,6 +885,20 @@ export const api = {
     json<{ sources: SourceReport[]; emissions: SourceEmission[]; ticket: string | null }>(
       `/api/projects/${slug}/sources`,
     ),
+  /**
+   * Ask what releasing the claim on these tickets would mean, or do it.
+   *
+   * One route for both, and `apply` is the only difference: a preview computed by one path
+   * and a write by another is two definitions of the selection, and the one that is wrong
+   * is whichever ran second. The press therefore recomputes — a ticket that acquired a pull
+   * request between the preview and the button is refused rather than released.
+   */
+  reconsider: (slug: string, tickets: string[], apply: boolean) =>
+    json<Reconsidered>(`/api/projects/${slug}/emissions/reconsider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tickets, apply }),
+    }),
   /** Write a source back to `.ogun/config.yaml`. Returns every source, freshly read. */
   saveSource: (slug: string, name: string, body: SourceEdit) =>
     json<{ sources: SourceReport[]; config: { path: string; hash: string } }>(

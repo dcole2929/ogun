@@ -1061,6 +1061,76 @@ A runner's token cannot reach this: a machine does not get to re-run its own fai
 Nothing in the control plane calls it either — no poller, no sweep, no schedule — which is
 what keeps it a thing a person does rather than the retry loop the ledger refuses to be.
 
+### `ogun reconsider <ticket>… | --unjudged | --declined`
+
+Releases the claim on an emission, so the next poll can emit that ticket again. The one way
+out of the ledger `ogun rerun` above refuses to write to.
+
+A source emits a ticket **at most once, ever** — the row is the claim, and a poll that finds
+one skips the ticket. That is what stops a five-minute poll re-dispatching every open card
+forever, since Ogun writes nothing back for the card to record (ADR-0004). What it had no
+answer for is a claim spent on nothing: a scope job admission refused, a harness that
+crashed before any judgement, a ticket declined by an evaluator whose skill, severity
+threshold and write-back behaviour have all changed since. Of thirty-three tickets emitted
+in one day on the machine this was built for, nine never received a judgement at all and
+could never receive one.
+
+**Not the same as `ogun rerun`, and they do not overlap.** `rerun` repeats one node of a run
+that already exists, inside the same cycle run, with the ticket it was created with — for
+the run that failed before producing anything. This is for the ticket with nothing worth
+repeating: it releases the claim, and the ordinary machinery does the ordinary thing. The
+next poll reads the tracker live, applies the current filter, and starts a fresh cycle run
+from the current definition. If there *is* a run to repeat, `rerun` is cheaper and keeps the
+plan that already succeeded.
+
+**A dry run is what you get**, for both selections, unless `--apply` is passed. It prints
+each ticket, what became of it — which worker declined it, which node was skipped before
+starting — and what that attempt cost, so the thing you are about to pay for twice is in
+front of you first.
+
+Two classes, and deliberately no word for "everything":
+
+- `--unjudged` — nothing ever judged it: the claim failed, admission refused the job, or
+  every run ended in error. Money spent and nothing learned.
+- `--declined` — a worker ran, the gate passed, and its answer was no. This is the one to
+  reach for after a skill or a threshold changes.
+
+They cannot be combined, and neither can be combined with a ticket: a class and a list are
+different decisions, and a preview can only be of one of them.
+
+Refused per ticket, with the reason printed rather than the row silently skipped:
+
+- **it produced a pull request.** Re-emitting would do the work again and open a second
+  pull request for work that already exists, landing on a reviewer who has read the first.
+  This is the expensive mistake, so it is refused outright — including for a draft, which
+  `rerun` allows: a re-run is the same job updating the branch it owns under a lease, while
+  this is a different job that owns nothing. Ask for a revision on the pull request itself.
+- **it is still going.** Releasing a live claim puts two agents on one ticket.
+- **it is already reconsidered.** The claim is released; the poll is what has not happened.
+- **it is not a ticket.** A round of review on a pull request is bounded by its own budget,
+  which this does not lift.
+
+Releasing the claim is necessary and not sufficient. The next poll reads the tracker live,
+so a ticket that has since been closed, moved out of the status the filter asks for, or
+whose source is switched off, stays exactly where it is — the output names the source that
+will look and how often.
+
+The row is **stamped, not deleted**: `forgotten_at` is set and the unique index is partial
+on it. A delete would also sever the only link between a cycle run and the ticket it was
+about, so the runs that already happened would lose their subject and "what did this cost
+last time" would stop being answerable. The judgement is what a person withdraws, not the
+evidence.
+
+The single-ticket case is also on the Coverage page, in the card that lists the tickets
+which already produced work — the same preview, then a second press to release. The classes
+are deliberately terminal-only: a page that re-queues a night's work on one click is a page
+where the click is the only part anybody reads.
+
+- `--apply` — actually release the claims. Without it nothing is written.
+- `--project <slug>` — which project, when the current directory is not inside it.
+
+A runner's token cannot reach this either, and nothing in the control plane calls it.
+
 ### `ogun runs`
 
 The last 30 runs: when, project, worker, outcome, duration, and the run id. No flags and
@@ -1122,7 +1192,9 @@ server that is not polling.
   label on, looking exactly like one nothing ever saw. "It was emitted on Tuesday, into this
   cycle run" is the answer to most of the questions a live source generates. A ticket with
   no row is **not** one that was rejected: refusals are deliberately not recorded per
-  ticket, since a ticket refused today may be admitted next week.
+  ticket, since a ticket refused today may be admitted next week. When the answer is "it
+  was emitted, and declined by a worker you have rewritten since", `ogun reconsider` is
+  what releases the claim.
 
 No positional arguments. `ogun coverage <project>` takes a bare word as the project, so
 `ogun sources tickets` is a plausible thing to type and could mean either a project or a

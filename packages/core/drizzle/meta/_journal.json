@@ -169,6 +169,13 @@
       "when": 1796400200000,
       "tag": "0023_models_refresh",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796400300000,
+      "tag": "0024_forgotten_emissions",
+      "breakpoints": true
     }
   ]
 }
