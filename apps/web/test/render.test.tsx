@@ -8,7 +8,7 @@ import type { ReactElement } from 'react'
 import { Markdown } from '../src/Markdown.tsx'
 import { SkillsPage } from '../src/pages/Skills.tsx'
 import { WorkersPage } from '../src/pages/Workers.tsx'
-import { WorkerForm } from '../src/pages/WorkerForm.tsx'
+import { reviewerOverlap, WorkerForm } from '../src/pages/WorkerForm.tsx'
 import { FindingsPage } from '../src/pages/Findings.tsx'
 import { RunsPage } from '../src/pages/Runs.tsx'
 import { RunDetailPage } from '../src/pages/RunDetail.tsx'
@@ -27,6 +27,14 @@ import { duration, STATUS_HELP } from '../src/ui.tsx'
  * so it can read the one module whose contents the UI is claiming to reproduce.
  */
 import { JOB_STATES, RUN_OUTCOMES } from '../../../packages/core/src/outcomes.ts'
+/**
+ * The same arrangement, for the same reason: `WorkerForm` carries its own copy of the
+ * reviewer/worker overlap rule because the bundle must not import core, and a copy kept by
+ * convention rots — somebody tightens the rule in core, the form goes on warning on the
+ * wrong things, and every test passes. `models.ts` imports nothing, so reading it here
+ * costs the test bundle nothing.
+ */
+import { modelOverlap } from '../../../packages/core/src/config/models.ts'
 
 /**
  * A smoke test, not a snapshot. It renders every page with no data and no server, which
@@ -867,6 +875,101 @@ test('the form says when the reviewer is the model that writes the patch', () =>
     (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
   )
   assert.match(html, /This is the model that writes the patch/)
+})
+
+/** One worker, differing only in what the two models are, for the three overlap cases. */
+const modifierWith = (model: string, reviewer?: string) => ({
+  id: 'implement',
+  name: 'implement',
+  skillRef: 'make-a-change',
+  runtime: 'claude',
+  model,
+  effort: null,
+  services: null,
+  permissions: 'modifier',
+  sandbox: 'container',
+  enabled: true,
+  versionHash: 'h',
+  config: reviewer === undefined ? {} : { verify: { reviewer: { model: reviewer } } },
+})
+
+/**
+ * The trap the `===` this replaced walked straight past: the fixture's claude default is
+ * the alias `opus`, this worker is pinned to `claude-opus-5-5`, and those are one model
+ * under two names — so the patch is read by its own author and the field said nothing.
+ *
+ * What it says now is hedged, and the hedge is load-bearing: an alias is resolved by the
+ * harness on the machine that runs it, so "probably" is the strongest true thing the page
+ * can say. Asserted as prose because the wording *is* the fix.
+ */
+test('the form warns, in the probable voice, when an alias and a pin are one model', () => {
+  const html = render(
+    <WorkerForm
+      projectSlug="ogun"
+      allowSandboxDowngrade={false}
+      lensPolicy={LENS_POLICY}
+      existing={modifierWith('claude-opus-5-5')}
+      onDone={() => {}}
+    />,
+    (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+  )
+  assert.match(html, /This is probably the model that writes the patch/)
+  assert.match(html, /whichever model of that family the harness serves newest/)
+  assert.match(html, /decided on the machine that runs it/, 'and says who does resolve the alias')
+  assert.match(html, /small class="warn"/, 'amber: inferred, not read')
+  assert.doesNotMatch(
+    html,
+    /<strong>This is the model that writes the patch/,
+    'the certain wording would be claiming a resolution this build cannot perform',
+  )
+})
+
+/**
+ * The other half, and the one a careless fix breaks. `claude-opus-5` is not
+ * `claude-opus-5-5`: both are pinned ids, so they name two models, and reviewing the
+ * newer opus with the cheaper one is a sensible thing to configure. A field that cries
+ * wolf there teaches people to ignore the sentence above.
+ */
+test('the form stays quiet when the two models are genuinely two models', () => {
+  for (const reviewer of ['claude-opus-5', 'sonnet', 'claude-sonnet-5-5']) {
+    const html = render(
+      <WorkerForm
+        projectSlug="ogun"
+        allowSandboxDowngrade={false}
+        lensPolicy={LENS_POLICY}
+        existing={modifierWith('claude-opus-5-5', reviewer)}
+        onDone={() => {}}
+      />,
+      (qc) => qc.setQueryData(['system'], systemWith({ allowed: true, reason: null, names: [] })),
+    )
+    assert.doesNotMatch(html, /writes the patch/, `${reviewer} is not claude-opus-5-5`)
+    assert.doesNotMatch(html, /small class="warn"/, `${reviewer} is not a probable coincidence`)
+  }
+})
+
+/**
+ * The one thing keeping the form's copy of the rule honest — see `reviewerOverlap`, and
+ * `STATUS_HELP` in `ui.tsx` for the same arrangement. The two implementations must agree
+ * on every case, because the one that is wrong is the one nobody is looking at.
+ */
+test("the form's overlap rule is core's overlap rule", () => {
+  const names = [
+    'opus',
+    'sonnet',
+    'haiku',
+    'claude-opus-5-5',
+    'claude-opus-5',
+    'claude-sonnet-5-5',
+    'claude-opus-9-9',
+    'gpt-5.6-sol',
+    'gpt-5.6-luna',
+    '',
+  ]
+  for (const a of names) {
+    for (const b of names) {
+      assert.equal(reviewerOverlap(a, b), modelOverlap(a, b), `${a || '(none)'} vs ${b || '(none)'}`)
+    }
+  }
 })
 
 /** The defaults, on the page that already answers "what can this machine do". */

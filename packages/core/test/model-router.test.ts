@@ -9,10 +9,13 @@ import {
   effortsFor,
   HIDDEN_MODELS,
   isEffortLevel,
+  isModelAlias,
   knownModels,
+  MODEL_ALIASES,
   MODEL_CATALOGUE,
   MODEL_ENV,
   mergeRuntimeModels,
+  modelOverlap,
   modelRouter,
 } from '../src/index.ts'
 
@@ -134,6 +137,77 @@ test('a chain never repeats a model', () => {
  */
 test('codex has nothing to fall back to, and says so by being short', () => {
   assert.deepEqual(fallbackChain('codex', 'gpt-5.6-sol', {}), ['gpt-5.6-sol'])
+})
+
+/**
+ * Whether two names are one model — the question the reviewer/worker check asks, and the
+ * one it used to answer with `===`.
+ *
+ * The bug this fixes: a modifier pinned to `claude-opus-5-5` reviewed by `opus` is one
+ * model grading its own patch, and string equality called it two and said nothing. §4.7
+ * calls that "the cheap half of a second opinion and the wrong half", so the silent case
+ * was the case the check exists for.
+ */
+test('an alias and a pinned id of its family are probably one model, in both orders', () => {
+  assert.equal(modelOverlap('opus', 'claude-opus-5-5'), 'probable')
+  assert.equal(modelOverlap('claude-opus-5-5', 'opus'), 'probable')
+  assert.equal(modelOverlap('sonnet', 'claude-sonnet-5'), 'probable')
+  // A pinned id this build predates still resolves to its family, so a catalogue going
+  // stale does not silence the warning.
+  assert.equal(modelOverlap('opus', 'claude-opus-9-9'), 'probable')
+})
+
+test('the same name twice is the certain case, and is reported as certain', () => {
+  assert.equal(modelOverlap('opus', 'opus'), 'exact')
+  assert.equal(modelOverlap('claude-opus-5-5', 'claude-opus-5-5'), 'exact')
+  // Codex has no aliases, so its only coincidence is the exact one — which is every
+  // codex modifier, since the account serves one model for both jobs.
+  assert.equal(modelOverlap('gpt-5.6-sol', 'gpt-5.6-sol'), 'exact')
+})
+
+/**
+ * The other half of the job, and the half worth guarding hardest. A warning that fires on
+ * a configuration somebody chose on purpose is one everybody filters, and then the true
+ * one arrives in a channel nobody reads.
+ */
+test('two models that are genuinely two models do not coincide', () => {
+  assert.equal(modelOverlap('opus', 'sonnet'), 'none')
+  assert.equal(modelOverlap('claude-opus-5-5', 'claude-sonnet-5-5'), 'none')
+  assert.equal(modelOverlap('opus', 'claude-haiku-5-5'), 'none')
+  assert.equal(modelOverlap('gpt-5.6-sol', 'gpt-5.6-luna'), 'none')
+})
+
+/**
+ * Two *pinned* ids of one family are two models. A plain "same family" rule would have
+ * warned here, and reviewing a `claude-opus-5-5` worker with the cheaper `claude-opus-5`
+ * is the single most sensible thing anybody sets in that field.
+ */
+test('two pinned ids of one family are two models, not one under two names', () => {
+  assert.equal(modelOverlap('claude-opus-5-5', 'claude-opus-5'), 'none')
+  assert.equal(modelOverlap('claude-sonnet-5-5', 'claude-sonnet-5'), 'none')
+})
+
+test('a name nothing is set to is no claim about two models', () => {
+  assert.equal(modelOverlap(undefined, 'opus'), 'none')
+  assert.equal(modelOverlap('opus', undefined), 'none')
+  assert.equal(modelOverlap(undefined, undefined), 'none')
+  // The empty string is "this host sends no -m at all", which names no model either.
+  assert.equal(modelOverlap('', ''), 'none')
+})
+
+/**
+ * The aliases are the families, which is a fact about `claude --model` rather than a
+ * coincidence — and `modelOverlap` leans on it, so it is asserted rather than assumed.
+ */
+test('every alias is a bare family word, and every bare catalogue entry is an alias', () => {
+  for (const alias of MODEL_ALIASES) {
+    assert.ok(isModelAlias(alias))
+    assert.ok(!alias.includes('-'), `${alias} with a hyphen would be a pinned id`)
+  }
+  for (const m of MODEL_CATALOGUE.claude ?? []) {
+    assert.equal(isModelAlias(m), !m.includes('-'), `${m} is classified by its spelling`)
+  }
+  assert.ok(!isModelAlias('claude-opus-5-5'), 'a pinned id is an exact name, not a question')
 })
 
 /**

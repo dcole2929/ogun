@@ -490,9 +490,14 @@ const SHOTS: Shot[] = [
      * named as a model rather than as a role, and the gate with its mandatory lenses shown
      * beside the editable ones.
      *
-     * The reviewer field is the part worth looking at. It is blank, so the gate uses the
-     * `reviewer` role — and the sentence under it says which model that is and that it is
-     * deliberately not the worker's own.
+     * The reviewer field is the part worth looking at, and the fixture turned out to be
+     * the trap rather than the happy path: the field is blank, so the reviewer is claude's
+     * default `opus`, and this worker is pinned to `claude-opus-5` — one family, one of
+     * them an alias, which the harness probably serves as a single model grading its own
+     * patch. So the shot is of the amber *probable* sentence, naming both halves and
+     * saying the alias is resolved on the machine that runs the harness rather than here.
+     * Red would be the wrong colour for an inference and is reserved for two names that
+     * are literally the same.
      */
     name: 'worker-editing-gate',
     path: '/workers',
