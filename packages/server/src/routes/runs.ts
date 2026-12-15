@@ -20,6 +20,7 @@ import { finalizeRun } from '../foreman/finalize.ts'
 import { fleet } from '../foreman/reach.ts'
 import { publishedByJob, rerunRun, rerunVerdict } from '../foreman/rerun.ts'
 import { readGrant } from '@ogun/core'
+import { ticketLink } from '../ticket-link.ts'
 
 const {
   artifacts,
@@ -31,6 +32,7 @@ const {
   runEvents,
   runs,
   sourceEmissions,
+  sources,
   stagedFindings,
   workers,
 } = schema
@@ -381,9 +383,13 @@ runsRoutes.get('/', async (c) => {
           cycleRunId: sourceEmissions.cycleRunId,
           externalKey: sourceEmissions.externalKey,
           slug: projects.slug,
+          // Which tracker this came from, because the address depends on it and the key
+          // alone cannot be trusted to say — see `ticketLink`.
+          kind: sources.kind,
         })
         .from(sourceEmissions)
         .innerJoin(projects, eq(projects.id, sourceEmissions.projectId))
+        .leftJoin(sources, eq(sources.id, sourceEmissions.sourceId))
         .where(inArray(sourceEmissions.cycleRunId, cycleRunIds))
     : []
 
@@ -409,7 +415,11 @@ runsRoutes.get('/', async (c) => {
         e.cycleRunId,
         {
           key: e.externalKey,
-          url: urlKey === undefined ? null : `https://linear.app/${urlKey}/issue/${e.externalKey}`,
+          url: ticketLink({
+            kind: e.kind ?? 'linear',
+            externalKey: e.externalKey,
+            ...(urlKey === undefined ? {} : { workspace: urlKey }),
+          }),
         },
       ] as const
     }),
@@ -653,18 +663,20 @@ runsRoutes.get('/:id', async (c) => {
   let ticket: { key: string; url: string | null } | null = null
   if (row.job.cycleRunId !== null) {
     const [emission] = await db
-      .select({ externalKey: sourceEmissions.externalKey })
+      .select({ externalKey: sourceEmissions.externalKey, kind: sources.kind })
       .from(sourceEmissions)
+      .leftJoin(sources, eq(sources.id, sourceEmissions.sourceId))
       .where(eq(sourceEmissions.cycleRunId, row.job.cycleRunId))
     if (emission) {
       const grant = await readGrant(row.project.slug, 'linear')
       const urlKey = grant.state === 'present' ? grant.grant.account?.urlKey : undefined
       ticket = {
         key: emission.externalKey,
-        url:
-          urlKey === undefined
-            ? null
-            : `https://linear.app/${urlKey}/issue/${emission.externalKey}`,
+        url: ticketLink({
+          kind: emission.kind ?? 'linear',
+          externalKey: emission.externalKey,
+          ...(urlKey === undefined ? {} : { workspace: urlKey }),
+        }),
       }
     }
   }
