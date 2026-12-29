@@ -458,6 +458,23 @@ export async function publishPatch(input: {
     /** Cleared when the revision lands. Absent on a job from a build that sent none. */
     label?: string
   }
+  /**
+   * That the pull request's commits were replayed onto its base before this run started,
+   * when they were — the runner brings a stale branch up to date first (see the revision
+   * block in `pipeline.ts`).
+   *
+   * Here for one reason: without it the comment below states something false. It says the
+   * new commits sit "on top of `<headSha>`, the commit the review was written against",
+   * which is the fact that settles whether a revision answers the review somebody wrote —
+   * and after a replay that commit is not on the branch at all. A reviewer comparing that
+   * sentence with `git log` would find no such commit and have no way to tell a rebase
+   * from a run that pushed over the wrong thing.
+   *
+   * A separate field rather than another key on `changeRequest`, which is the job's own
+   * record of the pull request as the control plane sent it. This is something the runner
+   * did afterwards.
+   */
+  rebasedOnto?: { branch: string; sha: string; onto: string; behind: number }
   /** The commit the workspace was pinned to and the patch was made against. */
   baseSha: string
   /** Path to the `git format-patch` mbox `extractPatch` wrote. */
@@ -754,6 +771,7 @@ export async function publishPatch(input: {
           from: headSha,
           commits: subjects.length,
           log,
+          ...(input.rebasedOnto ? { rebasedOnto: input.rebasedOnto } : {}),
         }),
       })
       /**
@@ -1532,11 +1550,31 @@ function revisionComment(input: {
   from: string
   commits: number
   log: string
+  /** See `rebasedOnto` on the input: present, it replaces the first sentence. */
+  rebasedOnto?: { branch: string; sha: string; onto: string; behind: number }
 }): string {
   const n = input.commits
+  const rebase = input.rebasedOnto
   return [
-    `Revised by \`${input.workerName}\` — ${n} commit${n === 1 ? '' : 's'} on top of ` +
-      `\`${input.from.slice(0, 12)}\`, the commit the review was written against.`,
+    /**
+     * Two openings, because after a replay the one-sentence version is false.
+     *
+     * The branch no longer contains `from`, so "on top of `<from>`" would name a commit a
+     * reviewer cannot find — and the thing they are owed instead is bigger than a
+     * correction: the pull request they are reading now contains their base branch's last
+     * month of work, and the commits they reviewed are the same changes at new shas. That
+     * is a force-push they would otherwise discover from GitHub's own "force-pushed" line
+     * and have to reconstruct.
+     */
+    rebase
+      ? `Revised by \`${input.workerName}\` — ${n} commit${n === 1 ? '' : 's'}, on a branch ` +
+        `first brought up to date with \`${rebase.branch}\` at ` +
+        `\`${rebase.onto.slice(0, 12)}\`. The pull request was ${rebase.behind} commit` +
+        `${rebase.behind === 1 ? '' : 's'} behind, so the commits you reviewed at ` +
+        `\`${input.from.slice(0, 12)}\` were replayed onto it: the same work, at new shas, ` +
+        'tested against what it will actually merge into.'
+      : `Revised by \`${input.workerName}\` — ${n} commit${n === 1 ? '' : 's'} on top of ` +
+        `\`${input.from.slice(0, 12)}\`, the commit the review was written against.`,
     '',
     '<details><summary>What changed</summary>',
     '',

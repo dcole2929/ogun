@@ -15,7 +15,7 @@ import {
   type PriorPublish,
   type PublishRemote,
 } from '../src/publish.ts'
-import { materializeWorkspace } from '../src/workspace.ts'
+import { materializeWorkspace, rebaseOntoBase } from '../src/workspace.ts'
 
 const run = promisify(execFile)
 const git = (repo: string, args: string[]) => run('git', ['-C', repo, ...args])
@@ -1641,6 +1641,160 @@ test('a revision with no label leaves labels alone', async () => {
   assert.ok(result.pr, `refused: ${result.refused}`)
   assert.deepEqual(calls.unlabelled, [])
   assert.equal(result.warning, undefined)
+})
+
+/**
+ * A stale pull request, brought up to date and then revised — the two halves meeting.
+ *
+ * `revise-rebase.test.ts` asserts the replay; this asserts what the publisher does with
+ * one, and in particular the thing a rebase is most likely to break. The lease is
+ * `--force-with-lease=refs/heads/<branch>:<headSha>`, and after a replay the commits being
+ * pushed no longer descend from `headSha` — which is fine, because the lease is an
+ * assertion about what the *remote* still holds and not a fast-forward check. Leasing
+ * against the replayed sha instead would be a lease against a commit the remote has never
+ * had, and git would refuse every revision; the bare `--force-with-lease` would be worse
+ * still, since its expectation is a remote-tracking ref the runner has just fetched.
+ */
+test('a revision that was replayed pushes the new base and still leases on the reviewed commit', async () => {
+  const { fixture, calls, go } = await publishing()
+
+  // The pull request: its own commit, cut from the base, pushed as Ogun's own branch.
+  const prBranch = 'fix-the-answer'
+  const pr = join(fixture.root, 'pr')
+  await run('git', ['clone', '-q', fixture.origin, pr])
+  await git(pr, ['checkout', '-q', '-b', prBranch])
+  await writeFile(join(pr, 'fix.ts'), 'export const fixed = true\n')
+  await git(pr, ['add', '-A'])
+  await commit(pr, 'Fix the answer')
+  await git(pr, ['push', '-q', 'origin', prBranch])
+  const headSha = (await git(pr, ['rev-parse', 'HEAD'])).stdout.trim()
+
+  // And `main` moves on without it — the commit whose absence made the motivating pull
+  // request untestable for six weeks.
+  const onward = join(fixture.root, 'onward')
+  await run('git', ['clone', '-q', fixture.origin, onward])
+  await mkdir(join(onward, '.ogun'), { recursive: true })
+  await writeFile(join(onward, '.ogun', 'config.yaml'), 'services:\n  start: supabase start\n')
+  await git(onward, ['add', '-A'])
+  await commit(onward, 'Start the database before the suite')
+  await git(onward, ['push', '-q', 'origin', 'main'])
+
+  await git(fixture.repo, ['fetch', '-q', 'origin', 'main'])
+  await git(fixture.repo, ['fetch', '-q', 'origin', prBranch])
+  const updated = await rebaseOntoBase({
+    repo: fixture.repo,
+    scratch: fixture.scratch,
+    runId: 'run-rebase',
+    head: headSha,
+    base: 'origin/main',
+    keepRef: `refs/ogun/revise/42`,
+  })
+  assert.equal(updated.kind, 'rebased', JSON.stringify(updated))
+  if (updated.kind !== 'rebased') return
+
+  const result = await go({
+    // What the pipeline pins a replayed revision to, and what the patch is applied onto.
+    baseSha: updated.sha,
+    changeRequest: { repo: 'owner/name', number: 42, branch: prBranch, headSha },
+    rebasedOnto: { branch: 'main', sha: updated.sha, onto: updated.onto, behind: updated.behind },
+  })
+
+  assert.ok(result.pr, `refused: ${result.refused}`)
+  assert.equal(calls.revised[0]?.expect, headSha, 'the lease named something other than the reviewed commit')
+
+  /**
+   * What is on the branch now: the base's missing commit, the pull request's own work, and
+   * the revision — in one history, with no merge commit and nothing of the agent's lost.
+   */
+  const tip = (await git(fixture.origin, ['rev-parse', prBranch])).stdout.trim()
+  assert.match((await git(fixture.origin, ['show', `${tip}:.ogun/config.yaml`])).stdout, /services:/)
+  assert.equal((await git(fixture.origin, ['show', `${tip}:fix.ts`])).stdout, 'export const fixed = true\n')
+  assert.equal((await git(fixture.origin, ['show', `${tip}:app.ts`])).stdout, 'export const answer = 42\n')
+  assert.deepEqual(
+    (await git(fixture.origin, ['log', '--format=%s', `${updated.onto}..${tip}`])).stdout
+      .trim()
+      .split('\n'),
+    ['Correct the answer', 'Fix the answer'],
+  )
+
+  /**
+   * And the thread is told, because the first sentence of that comment would otherwise be
+   * false: it names the commit the review was written against as the one the new commits
+   * sit on top of, and after a replay that commit is not on the branch at all.
+   */
+  const body = calls.commented[0]?.body ?? ''
+  assert.match(body, /brought up to date with `main`/)
+  assert.ok(body.includes(headSha.slice(0, 12)), 'the comment does not say what was replayed')
+  assert.ok(body.includes(updated.onto.slice(0, 12)), 'the comment does not say what it was replayed onto')
+})
+
+/**
+ * The guard with teeth, after a replay: somebody else's push is still refused.
+ *
+ * The one failure this whole change could cause is a rebase quietly becoming a licence to
+ * overwrite, so it is asserted on the rebased path too and not only on the plain one.
+ */
+test('a replayed revision still refuses to push over work that landed mid-run', async () => {
+  const { fixture, calls, go } = await publishing()
+
+  const prBranch = 'fix-the-answer'
+  const pr = join(fixture.root, 'pr')
+  await run('git', ['clone', '-q', fixture.origin, pr])
+  await git(pr, ['checkout', '-q', '-b', prBranch])
+  await writeFile(join(pr, 'fix.ts'), 'export const fixed = true\n')
+  await git(pr, ['add', '-A'])
+  await commit(pr, 'Fix the answer')
+  await git(pr, ['push', '-q', 'origin', prBranch])
+  const headSha = (await git(pr, ['rev-parse', 'HEAD'])).stdout.trim()
+
+  const onward = join(fixture.root, 'onward')
+  await run('git', ['clone', '-q', fixture.origin, onward])
+  await writeFile(join(onward, 'notes.md'), '# later\n')
+  await git(onward, ['add', '-A'])
+  await commit(onward, 'Something later on main')
+  await git(onward, ['push', '-q', 'origin', 'main'])
+
+  await git(fixture.repo, ['fetch', '-q', 'origin', 'main'])
+  await git(fixture.repo, ['fetch', '-q', 'origin', prBranch])
+  const updated = await rebaseOntoBase({
+    repo: fixture.repo,
+    scratch: fixture.scratch,
+    runId: 'run-rebase-2',
+    head: headSha,
+    base: 'origin/main',
+  })
+  assert.equal(updated.kind, 'rebased')
+  if (updated.kind !== 'rebased') return
+
+  // Somebody pushes to the pull request while the revision is running — after the replay,
+  // which is the window a rebase adds and the one a weakened lease would lose.
+  await writeFile(join(pr, 'theirs.ts'), 'export const mine = true\n')
+  await git(pr, ['add', '-A'])
+  await commit(pr, 'A change somebody else made')
+  await git(pr, ['push', '-q', 'origin', prBranch])
+  const theirs = (await git(pr, ['rev-parse', 'HEAD'])).stdout.trim()
+
+  await assert.rejects(
+    () =>
+      go({
+        baseSha: updated.sha,
+        changeRequest: { repo: 'owner/name', number: 42, branch: prBranch, headSha },
+        rebasedOnto: {
+          branch: 'main',
+          sha: updated.sha,
+          onto: updated.onto,
+          behind: updated.behind,
+        },
+      }),
+    'the replayed push was not refused',
+  )
+
+  assert.equal(
+    (await git(fixture.origin, ['rev-parse', prBranch])).stdout.trim(),
+    theirs,
+    'their commit was discarded by a rebased push',
+  )
+  assert.equal(calls.commented.length, 0, 'no comment claims a revision that did not happen')
 })
 
 /**

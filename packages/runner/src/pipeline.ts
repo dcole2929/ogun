@@ -56,10 +56,12 @@ import { REVIEW_LENS } from './review.ts'
 import {
   gitIn,
   materializeWorkspace,
+  rebaseOntoBase,
   redactUrlCredentials,
   resolveHeadSha,
   stageAll,
   sweepGateArtifacts,
+  type RebaseOutcome,
 } from './workspace.ts'
 import {
   combineOutcomes,
@@ -361,51 +363,33 @@ export async function executeJob(
       )
     }
 
-    /**
-     * A revision starts from the commit that was reviewed, not from the default branch.
-     *
-     * This is the whole difference between revising a pull request and writing a second
-     * one. The brief says "you are revising a pull request you opened" and names the
-     * branch; handing that agent a workspace pinned to `main` gives it none of the
-     * commits it is being asked to change, so the best it can do is rewrite them from
-     * scratch and the result competes with the pull request it was meant to fix.
-     */
     let baseSha: string | undefined
+    /**
+     * Where the pull request's own changes are measured from, for the diff staged at
+     * `CHANGE_REQUEST_PATH`. The merge base, not `baseSha` — see the writer below.
+     */
+    let changeForkPoint: string | undefined
+    /** What the replay did, for the timeline and for the pull request's own thread. */
+    let replay: { branch: string; sha: string; onto: string; behind: number } | undefined
     if (job.changeRequest) {
-      const { branch, headSha, number } = job.changeRequest
-      if (localPath) {
-        /**
-         * Host-side, before the container exists. The sandbox has no remote and no
-         * credential (§4.6, ADR-0010); fetching is the runner's job, as pushing is.
-         */
-        try {
-          await gitIn(localPath, ['fetch', 'origin', branch])
-        } catch (err) {
-          return await fail(
-            `could not fetch "${branch}" for #${number}: ` +
-              redactUrlCredentials(err instanceof Error ? err.message : String(err)),
-          )
-        }
-      }
       /**
-       * Refuse now if somebody has pushed since the review was written.
-       *
-       * The push later uses `--force-with-lease` and would refuse anyway, which is the
-       * check that actually matters because it is atomic. This one exists to refuse
-       * *before* an agent spends twenty minutes on a revision that cannot land — and to
-       * say why in a sentence, rather than as a git error after the work is done.
+       * A revision starts from the commits that were reviewed, replayed onto the current
+       * tip of the project's default branch. `revisionBase` decides all of it, and says
+       * why at length — including why its two refusals are deliberately different reports.
        */
-      const tip = localPath
-        ? await resolveHeadSha(localPath, `origin/${branch}`).catch(() => null)
-        : null
-      if (tip && tip !== headSha) {
-        return await fail(
-          `#${number} has moved since the review: "${branch}" is at ${tip.slice(0, 12)}, ` +
-            `the review was written against ${headSha.slice(0, 12)}. Nothing was changed. ` +
-            'The next poll sees the new head as a new round and will pick it up.',
-        )
-      }
-      baseSha = headSha
+      const decided = await revisionBase({
+        changeRequest: job.changeRequest,
+        projectSlug: job.projectSlug,
+        projectDefaultBranch: job.projectDefaultBranch,
+        runId: job.runId,
+        ...(localPath ? { localPath } : {}),
+        scratch: config.scratch,
+      })
+      if (decided.kind === 'error') return await fail(decided.detail)
+      if (decided.kind === 'refusal') return await refuse(decided.detail)
+      baseSha = decided.baseSha
+      changeForkPoint = decided.forkPoint
+      replay = decided.replay
     } else if (job.review) {
       /**
        * A review reads the pull request's own tree, at the commit the round was keyed to.
@@ -476,9 +460,15 @@ export async function executeJob(
       ...(job.remoteUrl ? { remoteUrl: job.remoteUrl } : {}),
       scratch: config.scratch,
       runId: job.runId,
-      // A revision with no local checkout clones the pull request's branch by name; the
-      // detach below pins it, and `baseSha` is the commit the review was written against.
-      ref: baseSha ?? job.changeRequest?.branch ?? job.projectDefaultBranch,
+      /**
+       * `baseSha` on every path that has one, and on the revision path it is always the
+       * commit `revisionBase` decided — the replayed tip, or the reviewed commit when the
+       * branch was already current. The branch-name fallback that used to be here was for
+       * a revision on a runner with no checkout, which `revisionBase` now refuses outright:
+       * cloning the branch by name would have pinned the *stale* head, which is the thing
+       * this stopped doing.
+       */
+      ref: baseSha ?? job.projectDefaultBranch,
     })
     cleanup = workspace.cleanup
 
@@ -731,6 +721,15 @@ export async function executeJob(
      * costs no network. Three dots deliberately — the pull request's own changes, not
      * everything that has happened on the base since it was opened.
      *
+     * **From the fork point, not from `baseSha`.** The two were the same value when this
+     * was written and the diff it produced was therefore empty — `git diff <sha>...<sha>`
+     * — so a revision has been handed a file whose `diff` field says the pull request
+     * changed nothing. They are different values now, which is what makes the bug visible
+     * rather than what causes it: `baseSha` is what this workspace is pinned to, and the
+     * question this field answers is what the pull request proposes, which is measured
+     * from where it forked. `undefined` when the merge base could not be read, which takes
+     * the same silent-note path below as a diff that failed outright.
+     *
      * Failure is a note, not a failed run. The brief in the prompt carries the same
      * comments in prose, so a revision whose diff could not be computed is one working
      * with less rather than one that cannot start — and the note says which, so nobody
@@ -738,9 +737,15 @@ export async function executeJob(
      */
     if (job.changeRequest && baseSha) {
       try {
+        if (!changeForkPoint) {
+          throw new Error(
+            `the merge base of "${job.changeRequest.branch}" and ` +
+              `"${job.projectDefaultBranch}" could not be read`,
+          )
+        }
         const { stdout: diff } = await gitIn(workspace.path, [
           'diff',
-          `${baseSha}...${job.changeRequest.headSha}`,
+          `${changeForkPoint}...${job.changeRequest.headSha}`,
         ])
         await writeSecretFile(
           await containedTarget(workspace.path, CHANGE_REQUEST_PATH),
@@ -961,6 +966,35 @@ export async function executeJob(
           injected: skill.injected,
         },
       },
+      /**
+       * That this run is not working on the tree the review was written against.
+       *
+       * On the timeline rather than only in the publisher's comment, and before the
+       * agent's first turn, because it is the fact that explains everything after it: the
+       * suite ran against the default branch's code as well as the agent's, and a failure
+       * in a file the diff never touched is a real failure of the merged tree rather than
+       * a mystery. `rebased` rides along as a field so a run can be found by it without
+       * matching on prose.
+       */
+      ...(replay
+        ? [
+            {
+              type: 'runner.note' as const,
+              ts: new Date().toISOString(),
+              seq: nextSeq(parser),
+              payload: {
+                note:
+                  `replayed the pull request's ${replay.behind === 1 ? 'commit' : 'commits'} onto ` +
+                  `"${replay.branch}" at ${replay.onto.slice(0, 12)} — the branch was ` +
+                  `${replay.behind} commit${replay.behind === 1 ? '' : 's'} behind, and the ` +
+                  'gates read the base this run is pinned to',
+                rebased: true,
+                onto: replay.onto,
+                behind: replay.behind,
+              },
+            },
+          ]
+        : []),
       /**
        * Recorded whether or not history arrived. A review that ran without it is not
        * wrong, but it is a review that could not check what it already knows — and
@@ -1720,6 +1754,12 @@ export async function executeJob(
          */
         ...(draft ? { draft } : {}),
         /**
+         * That the branch was replayed before any of this, so the comment the revision
+         * leaves on the pull request can say so. Absent on a branch that was already up to
+         * date, and absent on every path that is not a revision.
+         */
+        ...(replay ? { rebasedOnto: replay } : {}),
+        /**
          * The agent lens's verdict, so the review that let this patch through is on the
          * pull request it let through rather than only in `runs.detail` — a judgement
          * nobody can see may as well not have happened.
@@ -2145,6 +2185,8 @@ async function publishIfReady(input: {
    * a run whose work is already on the remote, so there is nothing left to push.
    */
   draft?: { branch: string; url: string; headSha: string }
+  /** What the revision was replayed onto before it started — see `revisionComment`. */
+  rebasedOnto?: { branch: string; sha: string; onto: string; behind: number }
   remote: PublishRemote
 }): Promise<void> {
   const note = timelineNote(input.flusher, input.parser)
@@ -2254,6 +2296,10 @@ async function publishIfReady(input: {
       // pull request's own branch and the result is said there, rather than a new branch
       // and a second pull request answering the first (§4.13).
       ...(input.job.changeRequest ? { changeRequest: input.job.changeRequest } : {}),
+      // And that the branch was replayed first, which changes one sentence of the comment
+      // the revision leaves — see `revisionComment` for why that sentence cannot be left
+      // standing as it was.
+      ...(input.rebasedOnto ? { rebasedOnto: input.rebasedOnto } : {}),
       // The credential seam, made once per publish by the caller. `publishPatch` takes it
       // as a parameter so every gate above it can be tested without one (ADR-0009).
       remote: input.remote,
@@ -2495,6 +2541,248 @@ export function reviewerCoincidenceNote(
     `they are one model, any review lens here is a second pass by the model that wrote the ` +
     `patch rather than a second opinion${asked}`
   )
+}
+
+/**
+ * What a revision run is pinned to, or why it is not running — the three answers
+ * `revisionBase` can give.
+ *
+ * `error` and `refusal` are both "this run stops here" and are still two answers, because
+ * they land in the ledger as different outcomes. See below for which is which, and why a
+ * stale branch must not look like a broken worker.
+ */
+export type RevisionBase =
+  | {
+      kind: 'ready'
+      /** What the workspace is pinned to and what the patch will be made against. */
+      baseSha: string
+      /** The merge base, for the pull request's own diff. See `CHANGE_REQUEST_PATH`. */
+      forkPoint?: string
+      /** Absent when the branch was already current, which is a different thing to say. */
+      replay?: { branch: string; sha: string; onto: string; behind: number }
+    }
+  | { kind: 'error'; detail: string }
+  | { kind: 'refusal'; detail: string }
+
+/**
+ * Where a revision starts: the commits that were reviewed, replayed onto the current tip
+ * of the project's default branch.
+ *
+ * **The commits, because the alternative is a second pull request.** This is the whole
+ * difference between revising a pull request and writing a new one. The brief says "you
+ * are revising a pull request you opened" and names the branch; handing that agent a
+ * workspace pinned to the default branch gives it none of the commits it is being asked to
+ * change, so the best it can do is rewrite them from scratch and the result competes with
+ * the pull request it was meant to fix.
+ *
+ * **Replayed, because the base is part of what is under test.** Everything downstream
+ * reads the *pinned* commit, and that is deliberate for the sharpest of them:
+ * `readServices` takes the container's start command from `.ogun/config.yaml` as of the
+ * base rather than from the workspace, because a command the host causes to run inside the
+ * container must not be one the agent wrote. So a branch cut before `services:` was added
+ * to that file starts no database — and every test that touches one fails with
+ * `connect ECONNREFUSED 127.0.0.1:54321`, which the gate reports as `changes-requested`,
+ * which reads as "the patch is bad". It was not. It was untestable, and it stayed
+ * untestable for six weeks and every round anybody spent on it, because nothing in the
+ * loop ever made the base newer. A pull request twenty-nine commits behind its base is not
+ * one with a bad patch; it is one that no amount of revising can fix.
+ *
+ * **A rebase rather than a merge**, which rewrites somebody's commits and therefore needs
+ * saying out loud rather than leaving to the reader: this branch is Ogun's own.
+ * `changes.branch` records publishing it, nobody else's commits are on it, and the push at
+ * the end was already a force-push under a lease. The `review` path — pull requests Ogun
+ * did *not* open — replays nothing, which is where that distinction actually lives. A
+ * merge would also work, at a merge commit per stale round on a branch whose history is
+ * otherwise exactly the agent's work.
+ *
+ * Separated from `executeJob` so that all of it can be tested against a real repository
+ * without a container, a control plane or an agent: the sentences a person reads are as
+ * much the product here as the sha is.
+ */
+export async function revisionBase(input: {
+  changeRequest: { branch: string; headSha: string; number: number }
+  projectSlug: string
+  /** `main` for most projects and `develop` for others. Never assumed, ever. */
+  projectDefaultBranch: string
+  runId: string
+  /** Absent when this runner has no checkout of the project — see below. */
+  localPath?: string
+  scratch: string
+}): Promise<RevisionBase> {
+  const { branch, headSha, number } = input.changeRequest
+  const { localPath, projectDefaultBranch: defaultBranch } = input
+  /**
+   * No checkout of this project, so there is no repository to replay in — and, one step
+   * further, nothing a revision could ever do here.
+   *
+   * Refusing rather than running on the stale branch, because `publishDraft` already
+   * refuses the other end: "a branch is pushed from a worktree of one". A revision's entire
+   * artefact is a push to the pull request's branch and a comment saying so, so a revision
+   * on a runner with no checkout spends a container, an agent and whatever the suite costs
+   * to produce a patch in a scratch directory that nobody is ever told about. Better to say
+   * so in a sentence, before any of it.
+   */
+  if (!localPath) {
+    return {
+      kind: 'error',
+      detail:
+        `this runner has no local checkout of "${input.projectSlug}", and a revision is ` +
+        `pushed from a worktree of one — so nothing this run produced could reach #${number}. ` +
+        'Refusing before spending a container on it. `ogun project add` on this machine fixes it.',
+    }
+  }
+  /**
+   * Host-side, before the container exists. The sandbox has no remote and no credential
+   * (§4.6, ADR-0010); fetching is the runner's job, as pushing is.
+   */
+  try {
+    await gitIn(localPath, ['fetch', 'origin', branch])
+  } catch (err) {
+    return {
+      kind: 'error',
+      detail:
+        `could not fetch "${branch}" for #${number}: ` +
+        redactUrlCredentials(err instanceof Error ? err.message : String(err)),
+    }
+  }
+  /**
+   * Refuse now if somebody has pushed since the review was written.
+   *
+   * The push later uses `--force-with-lease` and would refuse anyway, which is the check
+   * that actually matters because it is atomic. This one exists to refuse *before* an agent
+   * spends twenty minutes on a revision that cannot land — and to say why in a sentence,
+   * rather than as a git error after the work is done.
+   *
+   * **The replay below weakens neither of them, and nothing here may be rewritten to think
+   * it does.** This comparison asks one question — is `origin/<branch>` still the commit the
+   * review was written against — and both sides of it are facts about the remote, which a
+   * local replay cannot touch. Comparing the *replayed* sha instead would read every stale
+   * branch as "somebody pushed" and refuse exactly the revisions this function exists to
+   * enable. The lease has the same shape: `--force-with-lease=refs/heads/<branch>:<headSha>`
+   * asserts what the remote still holds, not that what is being pushed descends from it, so
+   * a replayed push is no more forceful than the force-push a revision always was. What
+   * *would* break it is leasing against the replayed sha — a commit the remote has never
+   * had — or the bare `--force-with-lease`, whose expectation is a remote-tracking ref this
+   * function has just moved with its own fetch.
+   */
+  const tip = await resolveHeadSha(localPath, `origin/${branch}`).catch(() => null)
+  if (tip && tip !== headSha) {
+    return {
+      kind: 'error',
+      detail:
+        `#${number} has moved since the review: "${branch}" is at ${tip.slice(0, 12)}, the ` +
+        `review was written against ${headSha.slice(0, 12)}. Nothing was changed, and nothing ` +
+        'picks this up on its own: a round is keyed to the newest comment rather than to the ' +
+        'head, so pushing to a branch starts no new round. The next comment on the pull ' +
+        'request does.',
+    }
+  }
+  /**
+   * The default branch as the *remote* has it, which is not the same ref as the one the
+   * ordinary (non-revision) path resolves.
+   *
+   * That one reads `projectDefaultBranch` in this checkout — whatever the person at this
+   * machine last pulled. Replaying onto a local branch that is itself a month behind would
+   * answer "bring this up to date" with a tree that is out of date, which is this bug at a
+   * smaller scale and harder to see.
+   *
+   * And the name comes from the project, never from a literal: it is `develop` for at least
+   * one project this control plane dispatches, where a hardcoded `main` would fetch nothing
+   * and replay onto nothing.
+   */
+  try {
+    await gitIn(localPath, ['fetch', 'origin', defaultBranch])
+  } catch (err) {
+    return {
+      kind: 'error',
+      detail:
+        `could not fetch "${defaultBranch}" to bring #${number} up to date: ` +
+        redactUrlCredentials(err instanceof Error ? err.message : String(err)) +
+        '. project.defaultBranch in .ogun/config.yaml names the branch this project merges into.',
+    }
+  }
+  /**
+   * The fork point, read before the replay moves anything, because it answers a different
+   * question than `baseSha`: what this pull request itself changed, as against what this
+   * workspace is pinned to. See `CHANGE_REQUEST_PATH`, whose diff is measured from here.
+   */
+  const forkPoint = await gitIn(localPath, ['merge-base', `origin/${defaultBranch}`, headSha])
+    .then((r) => r.stdout.trim() || undefined)
+    .catch(() => undefined)
+
+  let updated: RebaseOutcome
+  try {
+    updated = await rebaseOntoBase({
+      repo: localPath,
+      scratch: input.scratch,
+      runId: input.runId,
+      head: headSha,
+      base: `origin/${defaultBranch}`,
+      keepRef: `refs/ogun/revise/${number}`,
+    })
+  } catch (err) {
+    return {
+      kind: 'error',
+      detail:
+        `could not replay #${number} onto "${defaultBranch}": ` +
+        redactUrlCredentials(err instanceof Error ? err.message : String(err)),
+    }
+  }
+  /**
+   * A replay that conflicts stops the run, before the agent, naming the files.
+   *
+   * The alternative — carry on from the stale head, which is what this did before — is
+   * worse in both halves. The work would be built on a base that cannot merge, so the pull
+   * request it pushes to cannot merge either; and the gate's verdict on that tree is
+   * evidence about a tree nobody will ever have, which is this function's opening paragraph
+   * wearing a different hat. A conflict is also the one case where the stale base is
+   * *guaranteed* to matter: it means the pull request and the default branch have both
+   * changed the same lines, so the agent would be revising code whose current form it
+   * cannot see.
+   *
+   * The cost is real, and is why this says what to do about it: nothing retries. The round
+   * was keyed to the comment that asked, that key emits once ever, so the pull request
+   * waits for a person to rebase it or to say something new on the thread. Paid gladly
+   * against a container, an agent and a suite spent producing an unmergeable answer — this
+   * refusal lands in the first seconds of the run and it names the files, so the next move
+   * is one `git rebase`.
+   *
+   * A refusal rather than an error, deliberately: nothing went wrong, and no worker is at
+   * fault for a branch that drifted. Errors latch the failure breaker, and three of these
+   * would stop the worker being dispatched at all — one stale pull request turning into a
+   * worker that no longer runs.
+   */
+  if (updated.kind === 'conflict') {
+    const files = updated.files.length
+      ? updated.files.map((f) => `  ${f}`).join('\n')
+      : `  (git staged no conflict; it said: ${updated.detail.slice(-200)})`
+    return {
+      kind: 'refusal',
+      detail:
+        `#${number} cannot be brought up to date: replaying "${branch}" onto "${defaultBranch}" ` +
+        `(${updated.onto.slice(0, 12)}) conflicts in:\n${files}\n` +
+        'Nothing was changed, on the branch or anywhere else. A revision built on a base this ' +
+        'old would produce a pull request that cannot merge and a test run that proves nothing ' +
+        `about the merged tree, so it was not attempted. Rebase "${branch}" by hand, or say ` +
+        'what to do on the thread — nothing retries this on its own, because the round was ' +
+        'keyed to the comment that asked for it.',
+    }
+  }
+  return {
+    kind: 'ready',
+    baseSha: updated.kind === 'rebased' ? updated.sha : headSha,
+    ...(forkPoint ? { forkPoint } : {}),
+    ...(updated.kind === 'rebased'
+      ? {
+          replay: {
+            branch: defaultBranch,
+            sha: updated.sha,
+            onto: updated.onto,
+            behind: updated.behind,
+          },
+        }
+      : {}),
+  }
 }
 
 export function sandboxDowngrade(input: {
