@@ -109,6 +109,144 @@ export async function resolveHeadSha(repo: string, ref: string): Promise<string>
   return stdout.trim()
 }
 
+/**
+ * What `rebaseOntoBase` found, and the three states a caller has to keep apart.
+ *
+ * `current` and `rebased` are both success and are still not the same answer: one of them
+ * moved a pull request's commits to new shas, which is a thing the pull request's own
+ * thread has to be told about and which `current` must not claim.
+ */
+export type RebaseOutcome =
+  /** The head already contains the base. Nothing was replayed and nothing moved. */
+  | { kind: 'current' }
+  /** Replayed. `sha` is the new tip, `behind` is how far the head was. */
+  | { kind: 'rebased'; sha: string; onto: string; behind: number }
+  /** The replay stopped. Nothing moved: the attempt was aborted and thrown away. */
+  | { kind: 'conflict'; onto: string; files: string[]; detail: string }
+
+/**
+ * Replay a branch's commits onto the current tip of its base, host-side, without touching
+ * the checkout a person is working in.
+ *
+ * Written for the revision path (§4.13) and used by nothing else, for a reason worth
+ * stating here rather than only at the call site: this rewrites commits, so it is only
+ * ever correct on a branch Ogun itself published. A pull request somebody else opened —
+ * the `review` path — is read, never replayed.
+ *
+ * **A scratch worktree, not the checkout.** `git rebase` needs a working tree and the only
+ * one this repository has is a person's. `worktree add --detach` is the same instrument
+ * `publishPatch` uses for the same reason, and the same two cleanups apply: `prune` first,
+ * because a runner killed mid-rebase leaves an entry git still believes in and `worktree
+ * add` then refuses the path forever, and `remove --force` after.
+ *
+ * **`RUNNER_IDENTITY`, or the rebase does not run at all.** `GIT_ENV` blanks the global
+ * config, so there is no `user.email` anywhere and the merge backend dies on the first
+ * commit it tries to write — `fatal: empty ident name`, after the conflict check has
+ * already passed. Measured, not assumed. The replayed commits keep their authors; what
+ * this stamps is the committer, which is the same honesty `git am` gets on the way back
+ * in: a person reading `git log` can see which commits the harness moved.
+ *
+ * **`rerere.enabled=false`.** Conflict resolutions cached in the host's own repository
+ * would be applied silently here, so a replay would succeed on one machine and conflict on
+ * another, and the resolution nobody reviewed would reach a pull request. A conflict has
+ * to be a conflict on every runner.
+ */
+export async function rebaseOntoBase(input: {
+  /** The project's checkout on this host. The rebase happens in a worktree of it. */
+  repo: string
+  scratch: string
+  runId: string
+  /** The commit to replay — the pull request's head as the review saw it. */
+  head: string
+  /** What to replay it onto, as a ref: `origin/<default branch>`, already fetched. */
+  base: string
+  /**
+   * A ref to point at the result, so that nothing can collect the replayed commits
+   * between here and the push.
+   *
+   * They are otherwise reachable from nothing: the scratch worktree is removed moments
+   * later, and the branch they will become lives on the remote. `git gc` keeps unreachable
+   * objects for two weeks by default so the window is theoretical — but the cost of losing
+   * it is a publish that fails on a missing object after the agent has already run, and
+   * the cost of preventing it is one `update-ref`. It also leaves the tree that was
+   * actually tested where a person can `git log` it, which is worth as much again.
+   */
+  keepRef?: string
+}): Promise<RebaseOutcome> {
+  // `--verify … ^{commit}` because a plain `rev-parse` hands back whatever 40-character
+  // hex string it was given, so the check that the base is really here has to ask for the
+  // commit. The caller fetched it; this is what says the fetch produced what it meant to.
+  const onto = (
+    await gitIn(input.repo, ['rev-parse', '--verify', `${input.base}^{commit}`])
+  ).stdout.trim()
+
+  // Exit 1 is this command's way of saying "no", not a failure.
+  const contains = await gitIn(
+    input.repo,
+    ['merge-base', '--is-ancestor', onto, input.head],
+    { tolerateExit: 1 },
+  )
+  if (contains.code === 0) return { kind: 'current' }
+
+  // For the sentence a person reads. "Twenty-nine commits behind" is the fact that makes
+  // a six-week-old pull request's failures explicable; "was rebased" is not.
+  const behind =
+    Number(
+      (await gitIn(input.repo, ['rev-list', '--count', `${input.head}..${onto}`])).stdout.trim(),
+    ) || 0
+
+  const worktree = join(input.scratch, 'rebase', input.runId)
+  await gitIn(input.repo, ['worktree', 'prune']).catch(() => undefined)
+  await rm(worktree, { recursive: true, force: true })
+  await mkdir(join(input.scratch, 'rebase'), { recursive: true })
+
+  try {
+    await gitIn(input.repo, ['worktree', 'add', '--detach', worktree, input.head])
+    try {
+      await gitIn(worktree, [
+        '-c',
+        'rerere.enabled=false',
+        ...RUNNER_IDENTITY,
+        'rebase',
+        onto,
+      ])
+    } catch (err) {
+      /**
+       * Read before the abort, which throws the index away.
+       *
+       * `-z` for the reason `sweepGateArtifacts` uses it: this list reaches a refusal a
+       * person reads, and a path with a newline in it would otherwise arrive as two paths.
+       * An empty list is possible and is not a lie — a replay can stop for reasons that
+       * stage no conflict at all — which is why `detail` carries git's own words too.
+       */
+      const unmerged = await gitIn(worktree, [
+        'diff',
+        '--name-only',
+        '--diff-filter=U',
+        '-z',
+        ...DIFF_SAFE,
+      ]).catch(() => null)
+      // Or the half-finished rebase state stays in the worktree, and `worktree remove`
+      // below refuses a tree with an operation in progress.
+      await gitIn(worktree, ['rebase', '--abort']).catch(() => undefined)
+      return {
+        kind: 'conflict',
+        onto,
+        files: (unmerged?.stdout ?? '').split('\0').filter(Boolean),
+        detail: (err instanceof Error ? err.message : String(err)).slice(-600),
+      }
+    }
+
+    const sha = (await gitIn(worktree, ['rev-parse', 'HEAD'])).stdout.trim()
+    if (input.keepRef) await gitIn(input.repo, ['update-ref', input.keepRef, sha])
+    return { kind: 'rebased', sha, onto, behind }
+  } finally {
+    await gitIn(input.repo, ['worktree', 'remove', '--force', worktree]).catch(() => undefined)
+    await rm(worktree, { recursive: true, force: true }).catch(() => undefined)
+    await gitIn(input.repo, ['worktree', 'prune']).catch(() => undefined)
+  }
+}
+
 /** Files the agent added but never staged do not appear in `git diff <base>`, so the
  *  grounding check would call a real new test file a hallucination (§5.3). */
 export async function stageAll(workspace: string): Promise<void> {
